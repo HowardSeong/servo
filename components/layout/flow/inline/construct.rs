@@ -575,7 +575,7 @@ impl InlineFormattingContextBuilder {
 /// If the resulting range is empty, no compatible first-letter text was found.
 ///
 /// <https://drafts.csswg.org/css-pseudo/#first-letter-pattern>
-fn first_letter_range(text: &str) -> Range<usize> {
+pub(crate) fn first_letter_range(text: &str) -> Range<usize> {
     enum State {
         /// All characters that precede the `PrecedingWhitespaceAndPunctuation` state.
         Start,

@@ -55,6 +55,7 @@ use webrender_api::units::LayoutPixel;
 use crate::cell::RefOrAtomicRef;
 use crate::display_list::{ClosestFragmentSearch, StackingContextTree, au_rect_to_length_rect};
 use crate::dom::NodeExt;
+use crate::flow::inline::construct::first_letter_range;
 use crate::flow::inline::text_transform::TextTransformationIterator;
 use crate::fragment_tree::{
     BoxFragment, Fragment, FragmentFlags, FragmentTree, SpecificLayoutInfo,
@@ -1024,6 +1025,8 @@ enum InnerOrOuterTextItem {
 
 #[derive(Clone)]
 struct RenderedTextCollectionState {
+    // Consumed by the first eligible text run, including nested inline text.
+    first_letter: Option<ServoArc<ComputedValues>>,
     /// Used to make sure we don't add a `\n` before the first row
     first_table_row: bool,
     /// Used to make sure we don't add a `\t` before the first column
@@ -1044,6 +1047,7 @@ struct RenderedTextCollectionState {
 impl Default for RenderedTextCollectionState {
     fn default() -> Self {
         RenderedTextCollectionState {
+            first_letter: None,
             first_table_row: true,
             first_table_cell: true,
             may_start_with_whitespace: true,
@@ -1145,9 +1149,34 @@ fn collect_rendered_children(
         return;
     };
     if matches!(element.type_id(), Some(LayoutNodeType::Element(LayoutElementType::HTMLSelectElement))) {
+        state.first_letter = None;
         collect_select_text(node, items);
         return;
     }
+    // Mirror the inline formatting context: only a block container can
+    // supply a first-letter style. An atomic inline starts a new context.
+    let first_letter_container = element.style_data().is_some_and(|data| {
+        let data = data.element_data.borrow();
+        let Some(style) = data.styles.get_primary() else {
+            return false;
+        };
+        let display = style.get_box().display;
+        if display.is_inline_flow() || display == Display::Contents {
+            return false;
+        }
+        // A nested block can supply its ancestor's first formatted line.
+        // Atomic inlines and generated leading content interrupt that line.
+        let inherited = state.first_letter.take();
+        if matches!(display.inside(), DisplayInside::Flow | DisplayInside::FlowRoot) &&
+            data.styles.pseudos.get(&PseudoElement::Before).is_none()
+        {
+            state.first_letter = data.styles.pseudos.get(&PseudoElement::FirstLetter).cloned();
+            if state.first_letter.is_none() && display == Display::Block {
+                state.first_letter = inherited;
+            }
+        }
+        true
+    });
     // In closed details only the first direct summary is assigned to the
     // visible slot. Text children have no style of their own to signal this.
     let closed_details = element.local_name() == &local_name!("details") &&
@@ -1163,6 +1192,9 @@ fn collect_rendered_children(
         if closed_details {
             break;
         }
+    }
+    if first_letter_container {
+        state.first_letter = None;
     }
 }
 
@@ -1269,13 +1301,24 @@ fn rendered_text_collection_steps(
                 // collapsed, but they are only removed if the line is the last line of the block,
                 // or it ends with a br element. Soft hyphens should be preserved.
                 let mut transformed_text = String::with_capacity(text_content.len());
-                for iteration in TextTransformationIterator::new(
-                    &text_content,
-                    style,
-                    trim_leading_white_space,
-                    on_word_boundary,
-                ) {
-                    transformed_text.extend(iteration.characters());
+                let mut append = |text: &str, run_style: &ComputedValues| {
+                    let trim = trim_leading_white_space && transformed_text.is_empty();
+                    let boundary = on_word_boundary && transformed_text.is_empty();
+                    for iteration in TextTransformationIterator::new(text, run_style, trim, boundary) {
+                        transformed_text.extend(iteration.characters());
+                    }
+                };
+                let first_letter_run = state.first_letter.as_ref().and_then(|style| {
+                    let range = first_letter_range(&text_content);
+                    (!range.is_empty()).then_some((style, range))
+                });
+                if let Some((first_letter, range)) = first_letter_run {
+                    append(&text_content[..range.start], style);
+                    append(&text_content[range.clone()], first_letter);
+                    append(&text_content[range.end..], style);
+                    state.first_letter = None;
+                } else {
+                    append(&text_content, style);
                 }
 
                 // pre-line collapses spaces, but preserves segment breaks
@@ -1335,6 +1378,7 @@ fn rendered_text_collection_steps(
             }) {
                 return items;
             }
+            state.first_letter = None;
             // Step 5: If node is a br element, then append a string containing a single U+000A
             // LF code point to items.
             state.did_truncate_trailing_white_space = false;
@@ -1494,6 +1538,7 @@ fn rendered_text_collection_steps(
                     LayoutNodeType::Element(LayoutElementType::HTMLTextAreaElement) |
                     LayoutNodeType::Element(LayoutElementType::HTMLMediaElement),
                 ) => {
+                    state.first_letter = None;
                     if display != Display::Block && state.did_truncate_trailing_white_space {
                         items.push(InnerOrOuterTextItem::Text(Cow::Borrowed(" ")));
                         state.did_truncate_trailing_white_space = false;
