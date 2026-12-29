@@ -68,7 +68,12 @@ fn declaration_tree(element: &Element, order: ShadowCascadeOrder) -> Option<DomR
         }
         return element.shadow_root();
     }
+    // A pseudo implemented by a UA shadow node takes its author rules
+    // from the originating element's tree, like a generated pseudo.
     let mut tree = node.containing_shadow_root();
+    if node.implemented_pseudo_element().is_some() {
+        tree = tree?.Host().upcast::<Node>().containing_shadow_root();
+    }
     let mut level = ShadowCascadeOrder::for_same_tree();
     while level < order {
         tree = tree?.Host().upcast::<Node>().containing_shadow_root();

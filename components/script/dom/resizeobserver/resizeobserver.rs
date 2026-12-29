@@ -235,9 +235,7 @@ fn create_and_populate_a_resizeobserverentry(
         (Au::zero(), Au::zero())
     };
 
-    let writing_mode = target
-        .style_without_reflow()
-        .map_or_else(WritingMode::empty, |style| style.writing_mode);
+    let (writing_mode, zoom) = box_coordinate_space(target);
     let (width, height) = if writing_mode.is_horizontal() {
         (content_box_size.inline_size, content_box_size.block_size)
     } else {
@@ -249,8 +247,8 @@ fn create_and_populate_a_resizeobserverentry(
         cx,
         window.upcast(),
         None,
-        padding_left.to_f64_px(),
-        padding_top.to_f64_px(),
+        padding_left.to_f64_px() / zoom,
+        padding_top.to_f64_px() / zoom,
         width,
         height,
     );
@@ -397,6 +395,16 @@ fn calculate_depth_for_node(no_gc: &NoGC, target: &Element) -> ResizeObservation
     ResizeObservationDepth(depth)
 }
 
+fn box_coordinate_space(target: &Element) -> (WritingMode, f64) {
+    let Some(style) = target.style_without_reflow() else {
+        return (WritingMode::empty(), 1.);
+    };
+    // As in Zoom::unzoom, a nested zoom product can underflow to zero.
+    // Keep the CSS pixel division in f64 for fractional observer sizes.
+    let zoom = f64::from(style.effective_zoom.value());
+    (style.writing_mode, if zoom == 0. { 1. } else { zoom })
+}
+
 /// <https://drafts.csswg.org/resize-observer/#calculate-box-size>
 ///
 /// The dimensions of the returned `ResizeObserverSizeImpl` depend on the type of box being
@@ -449,9 +457,13 @@ fn calculate_box_size(
         },
     };
 
-    let writing_mode = target
-        .style_without_reflow()
-        .map_or_else(WritingMode::empty, |style| style.writing_mode);
+    let (writing_mode, zoom) = box_coordinate_space(target);
+    // Layout coordinates already include CSS zoom. Keep the snapped
+    // device pixel dimensions, and expose CSS boxes without zoom.
+    let (width, height) = match observed_box {
+        ResizeObserverBoxOptions::Device_pixel_content_box => (width, height),
+        _ => (width / zoom, height / zoom),
+    };
     let (inline_size, block_size) = if writing_mode.is_horizontal() {
         (width, height)
     } else {

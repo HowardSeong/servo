@@ -3818,6 +3818,14 @@ impl Document {
             self.window()
                 .reflow_for_non_flushing_update_the_rendering_queries(cx);
 
+            // A source inserted in an animation frame or observer callback
+            // may only now have a layout box. Allow one extra layout per
+            // observer depth before publishing sizes.
+            if self.animation_manager.activate_scroll_timelines(cx) {
+                self.window()
+                    .reflow_for_non_flushing_update_the_rendering_queries(cx);
+            }
+
             // Step 16.2.2. Let hadInitialVisibleContentVisibilityDetermination be false.
             // Step 16.2.3. For each element element with 'auto' used value of 'content-visibility':
             // Step 16.2.4. If hadInitialVisibleContentVisibilityDetermination is true, then continue.

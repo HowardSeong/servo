@@ -145,6 +145,16 @@ impl AnimationManager {
 
     /// Geometry queries may flush layout. Never hold the animation lock across them.
     pub(crate) fn sample_scroll_timelines(&self, cx: &mut js::context::JSContext) {
+        self.sample_scroll_progress(cx, false);
+    }
+
+    /// After layout, activate newly resolved timelines without re-sampling
+    /// active effects whose own styles may have changed their scroll range.
+    pub(crate) fn activate_scroll_timelines(&self, cx: &mut js::context::JSContext) -> bool {
+        self.sample_scroll_progress(cx, true)
+    }
+
+    fn sample_scroll_progress(&self, cx: &mut js::context::JSContext, only_inactive: bool) -> bool {
         use crate::dom::scrolltimeline::{progress, resolve};
         use script_bindings::inheritance::Castable;
         use style::values::computed::AnimationTimeline;
@@ -162,7 +172,7 @@ impl AnimationManager {
                     }
                     // A paused effect keeps its last sample even when the named
                     // source changes. Allow a first sample on a newly attached timeline.
-                    if matches!(animation.state, AnimationState::Paused(_))
+                    if (only_inactive || matches!(animation.state, AnimationState::Paused(_)))
                         && animation.scroll_progress.is_some()
                     {
                         continue;
@@ -179,6 +189,7 @@ impl AnimationManager {
                 }
             }
         }
+        let mut changed = false;
         for (key, node, id, timeline, range) in pending {
             let Some(owner) = node.downcast::<crate::dom::element::Element>() else {
                 continue;
@@ -229,8 +240,10 @@ impl AnimationManager {
                 animation.scroll_progress = position;
                 set.dirty = true;
             }
+            changed = true;
             node.dirty(cx.no_gc(), NodeDamage::Style);
         }
+        changed
     }
 
     pub(crate) fn update_for_new_timeline_value(&self, window: &Window, now: f64) {
