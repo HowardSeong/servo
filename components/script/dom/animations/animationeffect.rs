@@ -191,8 +191,20 @@ impl AnimationEffect {
         }
         self.animation.set(animation);
     }
+    // Keep "auto" in the specified timing, but give a progress-driven
+    // animation a finite internal time base for interpolation.
+    fn resolved_timing(&self) -> SpecifiedTimingProperties {
+        let mut timing = self.specified_timing_properties.borrow().clone();
+        if matches!(timing.iteration_duration, IterationDurationOrAuto::Auto)
+            && self.animation.get().is_some_and(|a| a.uses_scroll_clock())
+        {
+            timing.iteration_duration = IterationDurationOrAuto::Duration(1000.);
+        }
+        timing
+    }
+
     pub(crate) fn interval_end(&self) -> f64 {
-        let timing = self.specified_timing_properties.borrow();
+        let timing = self.resolved_timing();
         (timing.end_time() - *timing.start_delay).clamp(0., timing.active_duration())
     }
 
@@ -200,8 +212,7 @@ impl AnimationEffect {
     pub(crate) fn sample_progress(&self) -> Option<f64> {
         let animation = self.animation.get()?;
         let time = animation.local_time()?;
-        self.specified_timing_properties
-            .borrow()
+        self.resolved_timing()
             .sample(time, animation.effective_rate() < 0.)
             .map(|(_, progress)| *progress)
     }
@@ -220,7 +231,7 @@ impl AnimationEffect {
     }
 
     pub(crate) fn end_time(&self) -> f64 {
-        self.specified_timing_properties.borrow().end_time()
+        self.resolved_timing().end_time()
     }
 
     pub(crate) fn new_inherited(window: &Window) -> Self {
@@ -399,7 +410,7 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
     /// <https://drafts.csswg.org/web-animations-1/#dom-animationeffect-getcomputedtiming>
     fn GetComputedTiming(&self, cx: &mut JSContext) -> ComputedEffectTiming<crate::DomTypeHolder> {
         // > Returns the calculated timing properties for this animation effect.
-        let specified_timing_properties = self.specified_timing_properties.borrow();
+        let specified_timing_properties = self.resolved_timing();
 
         // > while getTiming() can return the string auto, getComputedTiming() must return a number
         // > corresponding to the calculated value of the iteration duration as defined in the description

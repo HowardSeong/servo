@@ -1,0 +1,154 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+use super::*;
+use crate::css::css::parser_context_for_document;
+use crate::dom::bindings::codegen::UnionTypes::StringOrTimelineRangeOffsetOrCSSNumericValue as Boundary;
+use crate::dom::cssnumericvalue::CSSNumericValue;
+use cssparser::Parser;
+use js::conversions::{ConversionResult, FromJSValConvertible, ToJSValConvertible};
+use js::gc::HandleValue;
+use js::rust::MutableHandleValue;
+use script_bindings::codegen::GenericBindings::AnimationBinding::TimelineRangeOffset;
+use style::animation::AttachmentRange;
+use style::parser::Parse;
+use style::stylesheets::CssRuleType;
+use style::values::generics::animation::{
+    AnimationRangeEnd, AnimationRangeStart, AnimationRangeValue,
+};
+use style::values::{computed, specified};
+use style_traits::{ParsingMode, ToCss};
+
+fn invalid() -> Error {
+    Error::Type(c"Invalid animation range boundary".to_owned())
+}
+
+fn unit_text(value: &CSSNumericValue) -> Fallible<String> {
+    let unit = value.downcast::<CSSUnitValue>().ok_or_else(invalid)?;
+    Ok(unit.serialize().to_string())
+}
+
+fn boundary_text(boundary: &Boundary) -> Fallible<String> {
+    match boundary {
+        Boundary::String(text) => Ok(text.to_string()),
+        Boundary::CSSNumericValue(value) => unit_text(value),
+        Boundary::TimelineRangeOffset(dict) => {
+            let mut text = dict
+                .rangeName
+                .as_ref()
+                .and_then(|v| v.as_ref())
+                .map(|name| name.to_string())
+                .unwrap_or_default();
+            if let Some(value) = &dict.offset {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(&unit_text(value)?);
+            }
+            Ok(text)
+        },
+    }
+}
+
+impl Animation {
+    // Use Stylo's grammar for both setters and animate(). Unlike CSS style
+    // resolution the script API rejects lengths that require a style context.
+    pub(crate) fn set_attachment(&self, value: &Boundary, start: bool) -> Fallible<()> {
+        let text = boundary_text(value)?;
+        let mut input = Parser::new(&text);
+        let doc = self.global().as_window().Document();
+        let url = doc.url().into_url().into();
+        let context =
+            parser_context_for_document(&doc, CssRuleType::Style, ParsingMode::DEFAULT, &url);
+        let specified = if start {
+            specified::AnimationRangeStart::parse(&context, &mut input)
+                .map_err(|_| invalid())?
+                .0
+        } else {
+            specified::AnimationRangeEnd::parse(&context, &mut input)
+                .map_err(|_| invalid())?
+                .0
+        };
+        input.expect_exhausted().map_err(|_| invalid())?;
+        let offset = specified.lp.compute_without_context().ok_or_else(invalid)?;
+        let boundary = AnimationRangeValue::new(specified.name, offset);
+        let mut slot = self.attachment_range.borrow_mut();
+        let range = slot.get_or_insert_with(|| AttachmentRange {
+            start: computed::AnimationRangeStart::normal(),
+            end: computed::AnimationRangeEnd::normal(),
+        });
+        if start {
+            range.start = AnimationRangeStart(boundary);
+            self.ignore_css_range_start.set(true);
+        } else {
+            range.end = AnimationRangeEnd(boundary);
+            self.ignore_css_range_end.set(true);
+        }
+        Ok(())
+    }
+
+    pub(super) fn update_attachment(
+        &self,
+        cx: &mut JSContext,
+        input: HandleValue,
+        start: bool,
+    ) -> Fallible<()> {
+        let ConversionResult::Success(boundary) =
+            Boundary::from_jsval(cx, input, ()).map_err(|_| Error::JSFailed)?
+        else {
+            return Err(invalid());
+        };
+        self.set_attachment(&boundary, start)?;
+        self.take_css_control();
+        self.sample_clock(cx);
+        self.resample(cx);
+        Ok(())
+    }
+
+    pub(super) fn expose_attachment(
+        &self,
+        cx: &mut JSContext,
+        start: bool,
+        out: MutableHandleValue,
+    ) {
+        self.refresh_css_owner(cx);
+        let value = self.attachment_range.borrow().as_ref().map(|r| {
+            if start {
+                r.start.0.clone()
+            } else {
+                r.end.0.clone()
+            }
+        });
+        let Some(value) = value.filter(|v| !v.is_normal()) else {
+            DOMString::from_static("normal").to_jsval(cx, out);
+            return;
+        };
+        let (number, unit) = if let Some(length) = value.lp.to_length() {
+            (f64::from(length.px()), "px")
+        } else if let Some(percent) = value.lp.to_percentage() {
+            // Move the decimal point on the shortest round-trip spelling of
+            // the f32 ratio before exposing a double to Typed OM.
+            let number = format!("{}e2", percent.0)
+                .parse::<f64>()
+                .unwrap_or_else(|_| f64::from(percent.0) * 100.);
+            (number, "percent")
+        } else {
+            // Mixed calc() offsets need a CSSMathValue to retain both terms.
+            DOMString::from(value.lp.to_css_string()).to_jsval(cx, out);
+            return;
+        };
+        let offset = CSSUnitValue::new(
+            cx,
+            self.global().as_window(),
+            None,
+            Finite::wrap(number),
+            unit,
+        );
+        let result = TimelineRangeOffset::<crate::DomTypeHolder> {
+            rangeName: Some((!value.name.is_none()).then(|| value.name.to_css_string().into())),
+            offset: Some(Dom::from_ref(offset.upcast::<CSSNumericValue>())),
+        };
+        result.to_jsval(cx, out);
+    }
+}

@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+#[path = "attachment.rs"]
+mod attachment;
 #[path = "css_effect.rs"]
 mod css_effect;
 
@@ -71,6 +73,8 @@ pub(crate) struct Animation {
     order: Cell<u64>,
     css_owner: MutNullableDom<crate::dom::element::Element>,
     css_id: Cell<Option<u64>>,
+    ignore_css_range_start: Cell<bool>,
+    ignore_css_range_end: Cell<bool>,
     ignore_css_timeline: Cell<bool>,
     scroll_position: Cell<Option<f64>>,
     scroll_origin: Cell<f64>,
@@ -99,6 +103,8 @@ impl Animation {
         Self {
             css_owner: Default::default(),
             css_id: Cell::new(None),
+            ignore_css_range_start: Cell::new(false),
+            ignore_css_range_end: Cell::new(false),
             ignore_css_timeline: Cell::new(false),
             scroll_position: Cell::new(None),
             scroll_origin: Cell::new(0.),
@@ -186,7 +192,7 @@ impl Animation {
         }
     }
 
-    fn uses_scroll_clock(&self) -> bool {
+    pub(crate) fn uses_scroll_clock(&self) -> bool {
         self.timeline
             .get()
             .is_some_and(|t| t.is::<ScrollTimeline>())
@@ -451,7 +457,10 @@ impl Animation {
                         (!removed
                             && (current
                                 || progress.is_some()
-                                || (self.uses_scroll_clock() && self.start_time.get().is_some())))
+                                || (self.uses_scroll_clock()
+                                    && (self.start_time.get().is_some()
+                                        || (self.has_pending_action()
+                                            && self.pending_play.get())))))
                         .then_some(self),
                     );
                 }
@@ -722,6 +731,22 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
             }
         }
         self.resample(cx);
+    }
+
+    fn RangeStart(&self, cx: &mut JSContext, out: js::rust::MutableHandleValue) {
+        self.expose_attachment(cx, true, out);
+    }
+
+    fn RangeEnd(&self, cx: &mut JSContext, out: js::rust::MutableHandleValue) {
+        self.expose_attachment(cx, false, out);
+    }
+
+    fn SetRangeStart(&self, cx: &mut JSContext, value: js::gc::HandleValue) -> Fallible<()> {
+        self.update_attachment(cx, value, true)
+    }
+
+    fn SetRangeEnd(&self, cx: &mut JSContext, value: js::gc::HandleValue) -> Fallible<()> {
+        self.update_attachment(cx, value, false)
     }
 
     fn GetCurrentTime(&self, cx: &mut JSContext) -> Option<TimeValue> {

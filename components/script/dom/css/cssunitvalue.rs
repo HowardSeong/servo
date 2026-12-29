@@ -80,7 +80,7 @@ impl CSSUnitValue {
         Some(Self::new(cx, window, None, Finite::new(value)?, &unit))
     }
 
-    pub(super) fn serialize(&self) -> DOMString {
+    pub(crate) fn serialize(&self) -> DOMString {
         let suffix = match self.unit.as_str() {
             "number" => "",
             "percent" => "%",

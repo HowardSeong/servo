@@ -5541,14 +5541,15 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             },
             _ => None,
         };
+        let mut boundaries = None;
         let parent_options = match options {
             UnrestrictedDoubleOrKeyframeAnimationOptions::UnrestrictedDouble(value) => {
                 UnrestrictedDoubleOrKeyframeEffectOptions::UnrestrictedDouble(value)
             },
             UnrestrictedDoubleOrKeyframeAnimationOptions::KeyframeAnimationOptions(options) => {
-                UnrestrictedDoubleOrKeyframeEffectOptions::KeyframeEffectOptions(
-                    options.into_inner().parent,
-                )
+                let options = options.into_inner();
+                boundaries = Some((options.rangeStart, options.rangeEnd));
+                UnrestrictedDoubleOrKeyframeEffectOptions::KeyframeEffectOptions(options.parent)
             },
         };
         let effect = KeyframeEffect::Constructor(
@@ -5573,6 +5574,14 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         if let Some(id) = animation_id {
             animation.SetId(id);
+        }
+        if let Some((start, end)) = boundaries {
+            if let Some(start) = start {
+                animation.set_attachment(&start, true)?;
+            }
+            if let Some(end) = end {
+                animation.set_attachment(&end, false)?;
+            }
         }
         animation.Play(cx)?;
         Ok(animation)

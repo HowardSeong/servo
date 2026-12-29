@@ -14,6 +14,8 @@ interface mixin Animatable {
 dictionary KeyframeAnimationOptions : KeyframeEffectOptions {
     DOMString id = "";
     AnimationTimeline? timeline;
+    AnimationRangeBoundary rangeStart;
+    AnimationRangeBoundary rangeEnd;
 };
 
 dictionary GetAnimationsOptions {

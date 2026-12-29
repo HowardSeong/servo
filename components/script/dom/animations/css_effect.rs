@@ -93,7 +93,11 @@ fn snapshot(owner: &Element) -> Vec<CssEffect> {
                 start: animation.started_at - animation.delay - iteration * animation.duration,
                 paused: match animation.state {
                     AnimationState::Paused(_) if !animation.timeline.is_auto() => {
-                        let count = if iterations.is_finite() { iterations } else { 1. };
+                        let count = if iterations.is_finite() {
+                            iterations
+                        } else {
+                            1.
+                        };
                         Some(animation.scroll_progress.unwrap_or(0.) * animation.duration * count)
                     },
                     AnimationState::Paused(progress) => {
@@ -164,7 +168,18 @@ impl Animation {
                     animation
                 };
             animation.css_index.set(index);
-            *animation.attachment_range.borrow_mut() = css.attachment_range;
+            if let Some(mut range) = css.attachment_range {
+                let mut current = animation.attachment_range.borrow_mut();
+                if let Some(previous) = current.as_ref() {
+                    if animation.ignore_css_range_start.get() {
+                        range.start = previous.start.clone();
+                    }
+                    if animation.ignore_css_range_end.get() {
+                        range.end = previous.end.clone();
+                    }
+                }
+                *current = Some(range);
+            }
             let paused = css.paused.is_some();
             if !animation.ignore_css_timeline.get() {
                 if !css.timeline.is_auto() {
@@ -318,15 +333,23 @@ impl Animation {
             return;
         }
         let Some(id) = self.css_id.get() else { return };
-        let Some(owner) = self.css_owner.get() else { return };
+        let Some(owner) = self.css_owner.get() else {
+            return;
+        };
         let node = owner.upcast::<Node>();
         let end = self.GetEffect().map_or_else(
             || self.last_interval_end.get(),
             |effect| effect.interval_end(),
         );
-        node.owner_doc().animation_manager().update_script_animation_boundary(
-            self.global().as_window(), node.to_opaque(), id, finished, end / 1000.,
-        );
+        node.owner_doc()
+            .animation_manager()
+            .update_script_animation_boundary(
+                self.global().as_window(),
+                node.to_opaque(),
+                id,
+                finished,
+                end / 1000.,
+            );
     }
 
     pub(crate) fn take_css_control(&self) {

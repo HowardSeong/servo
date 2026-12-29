@@ -9,6 +9,10 @@ interface Animation : EventTarget {
   constructor(optional AnimationEffect? effect = null,
               optional AnimationTimeline? timeline);
   attribute DOMString id;
+  // WebIDL attributes cannot include dictionaries. The setters convert
+  // to AnimationRangeBoundary in attachment.rs, as animate() does in bindings.
+  [SetterThrows] attribute any rangeStart;
+  [SetterThrows] attribute any rangeEnd;
               attribute AnimationEffect?         effect;
               attribute AnimationTimeline?       timeline;
   [SetterThrows] attribute CSSNumberish? startTime;
@@ -36,3 +40,11 @@ interface Animation : EventTarget {
 enum AnimationReplaceState { "active", "removed", "persisted" };
 
 enum AnimationPlayState { "idle", "running", "paused", "finished" };
+
+// https://drafts.csswg.org/web-animations-2/#dictdef-timelinerangeoffset
+dictionary TimelineRangeOffset {
+    CSSOMString? rangeName;
+    CSSNumericValue offset;
+};
+
+typedef (DOMString or TimelineRangeOffset or CSSNumericValue) AnimationRangeBoundary;
