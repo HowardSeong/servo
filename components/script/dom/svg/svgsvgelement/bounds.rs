@@ -21,12 +21,12 @@ use crate::dom::bindings::codegen::Bindings::SVGUseElementBinding::SVGUseElement
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::characterdata::CharacterData;
-use crate::dom::text::Text;
 use crate::dom::element::Element;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::svg::svgtextcontentelement::{GlyphCell, TextUnit};
+use crate::dom::text::Text;
 use crate::dom::svg::svguseelement::SVGUseElement;
 use html5ever::{LocalName, local_name};
 use js::context::JSContext;
@@ -47,6 +47,8 @@ pub(super) struct GraphicsBounds {
     transforms: FxHashMap<usize, GraphicsTransform>,
     rects: FxHashMap<usize, GraphicsRect>,
     text_units: Vec<TextUnit>,
+    #[ignore_malloc_size_of = "usvg path storage is shared through Arc"]
+    paths: FxHashMap<usize, Box<usvg::Path>>,
     text_ranges: FxHashMap<usize, (usize, usize)>,
 }
 
@@ -71,6 +73,31 @@ impl GraphicsRect {
             local: values(local),
             stroke: values(stroke.unwrap_or(local)),
         }
+    }
+}
+
+impl GraphicsBounds {
+    /// Sample the painted path at the query point in its own coordinate
+    /// system. Testing the bounding box alone would include holes and corners.
+    fn path_contains(path: &usvg::Path, x: f32, y: f32) -> bool {
+        use resvg::tiny_skia::{FillRule, Paint, Pixmap, Transform};
+        let mut pixel = Pixmap::new(1, 1).unwrap();
+        let paint = Paint {
+            anti_alias: false,
+            ..Paint::default()
+        };
+        let transform = Transform::from_translate(0.5 - x, 0.5 - y);
+        if let Some(fill) = path.fill() {
+            let rule = match fill.rule() {
+                usvg::FillRule::EvenOdd => FillRule::EvenOdd,
+                usvg::FillRule::NonZero => FillRule::Winding,
+            };
+            pixel.fill_path(path.data(), &paint, rule, transform, None);
+        }
+        if let Some(stroke) = path.stroke() {
+            pixel.stroke_path(path.data(), &paint, &stroke.to_tiny_skia(), transform, None);
+        }
+        pixel.pixels()[0].alpha() != 0
     }
 }
 
@@ -220,6 +247,7 @@ impl SVGSVGElement {
         let mut transforms = FxHashMap::default();
         let mut rects = FxHashMap::default();
         let mut text_units = Vec::new();
+        let mut paths = FxHashMap::default();
         let mut text_ranges = FxHashMap::<usize, (usize, usize)>::default();
         let mut pending = vec![tree.root()];
         while let Some(group) = pending.pop() {
@@ -235,7 +263,10 @@ impl SVGSVGElement {
                     // Each ancestor covers a contiguous range in logical order.
                     // Store the advances once, even for deeply nested tspans.
                     let text_start = text_units.len();
-                    let mut source = text.chunks().iter().flat_map(|chunk| chunk.text().encode_utf16());
+                    let mut source = text
+                        .chunks()
+                        .iter()
+                        .flat_map(|chunk| chunk.text().encode_utf16());
                     for span in text.layouted() {
                         let start = text_units.len();
                         text_units.extend(span.advances.iter().map(|&advance| TextUnit {
@@ -290,6 +321,11 @@ impl SVGSVGElement {
                 }
                 if let Some(key) = keys.get(node.id()) {
                     transforms.insert(*key, coefficients(node.abs_transform()));
+                    if let usvg::Node::Path(path) = node
+                        && path.is_visible()
+                    {
+                        paths.insert(*key, path.clone());
+                    }
                 }
                 if let Some(key) = keys.get(node.id())
                     && let Some(bounds) = node.abs_bounding_box()
@@ -331,6 +367,7 @@ impl SVGSVGElement {
             size,
             rects,
             text_units,
+            paths,
             text_ranges,
             transforms,
         })
@@ -459,7 +496,10 @@ impl SVGSVGElement {
                     9 | 10 | 13 => 32,
                     other => other,
                 };
-                if units.get(cursor).is_some_and(|unit| unit.code_unit == normalized) {
+                if units
+                    .get(cursor)
+                    .is_some_and(|unit| unit.code_unit == normalized)
+                {
                     cursor += 1;
                 } else if normalized != 32 {
                     return None;
@@ -493,10 +533,81 @@ impl SVGSVGElement {
                     bottom = bottom.max(point.y);
                 }
             }
-            return left.is_finite().then(|| Rect::new(
-                Point2D::new(Au::from_f64_px(left), Au::from_f64_px(top)),
-                Size2D::new(Au::from_f64_px(right - left), Au::from_f64_px(bottom - top)),
-            ));
+            return left.is_finite().then(|| {
+                Rect::new(
+                    Point2D::new(Au::from_f64_px(left), Au::from_f64_px(top)),
+                    Size2D::new(Au::from_f64_px(right - left), Au::from_f64_px(bottom - top)),
+                )
+            });
+        }
+        None
+    }
+
+    pub(crate) fn caret_position_at(
+        &self,
+        cx: &mut JSContext,
+        x: f64,
+        y: f64,
+    ) -> Option<(DomRoot<Node>, u32)> {
+        self.ensure_geometry(cx, true)?;
+        let candidates: Vec<_> = {
+            let cache = self.graphics_bounds.borrow();
+            let geometry = cache.as_ref()?;
+            self.upcast::<Node>()
+                .traverse_preorder(ShadowIncluding::No)
+                .filter(|node| {
+                    let key = node.to_opaque().0;
+                    geometry.text_ranges.contains_key(&key) || geometry.paths.contains_key(&key)
+                })
+                .collect()
+        };
+        for parent in candidates.into_iter().rev() {
+            let key = parent.to_opaque().0;
+            let Some(point) = self
+                .graphics_transform(cx, &parent, true)
+                .and_then(|matrix| matrix.inverse())
+                .and_then(|inverse| inverse.transform_point2d(Point2D::new(x, y)))
+            else {
+                continue;
+            };
+            let cache = self.graphics_bounds.borrow();
+            let geometry = cache.as_ref()?;
+            if let Some(path) = geometry.paths.get(&key) {
+                if GraphicsBounds::path_contains(path, point.x as f32, point.y as f32) {
+                    return Some((parent, 0));
+                }
+                continue;
+            }
+            let &(mut cursor, limit) = geometry.text_ranges.get(&key)?;
+            for child in parent.children() {
+                if let Some(&(_, after)) = geometry.text_ranges.get(&child.to_opaque().0) {
+                    cursor = after;
+                    continue;
+                }
+                let Some(text) = child.downcast::<Text>() else {
+                    continue;
+                };
+                let data = text.upcast::<CharacterData>().data();
+                let mut offset = 0;
+                for ch in data.chars() {
+                    let Some(unit) = geometry.text_units[..limit].get(cursor) else {
+                        break;
+                    };
+                    let width = ch.len_utf16();
+                    if unit.code_unit == ch.encode_utf16(&mut [0; 2])[0] {
+                        if let Some(end) =
+                            unit.cell.and_then(|cell| cell.caret_end(point.x, point.y))
+                        {
+                            return Some((
+                                child.clone(),
+                                offset + if end { width as u32 } else { 0 },
+                            ));
+                        }
+                        cursor += width;
+                    }
+                    offset += width as u32;
+                }
+            }
         }
         None
     }

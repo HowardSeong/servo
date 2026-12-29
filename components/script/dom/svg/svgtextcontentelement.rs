@@ -257,16 +257,21 @@ impl GlyphCell {
     }
 
     fn contains(self, x: f64, y: f64) -> bool {
+        self.caret_end(x, y).is_some()
+    }
+
+    pub(crate) fn caret_end(self, x: f64, y: f64) -> Option<bool> {
         // Test in glyph space so rotated cells do not accept points in
         // the empty corners of their axis-aligned extents.
         let [a, b, c, d, e, f] = self.transform.map(f64::from);
         let determinant = a * d - b * c;
         if determinant == 0.0 {
-            return false;
+            return None;
         }
         let local_x = (d * (x - e) - c * (y - f)) / determinant;
         let local_y = (a * (y - f) - b * (x - e)) / determinant;
-        (0.0..f64::from(self.advance)).contains(&local_x)
-            && (-f64::from(self.ascent)..-f64::from(self.descent)).contains(&local_y)
+        ((0.0..f64::from(self.advance)).contains(&local_x)
+            && (-f64::from(self.ascent)..-f64::from(self.descent)).contains(&local_y))
+        .then_some((local_x >= f64::from(self.advance) * 0.5) != self.rtl)
     }
 }

@@ -163,6 +163,13 @@ impl HTMLTextAreaElement {
         )
     }
 
+    pub(crate) fn editor_text(&self) -> Option<DomRoot<Node>> {
+        self.text_input_widget
+            .borrow()
+            .value_character_data()
+            .map(DomRoot::upcast)
+    }
+
     pub(crate) fn auto_directionality(&self) -> String {
         let value: String = String::from(self.Value());
         HTMLInputElement::directionality_from_value(&value)

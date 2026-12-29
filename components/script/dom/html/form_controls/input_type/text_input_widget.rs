@@ -35,6 +35,10 @@ pub(crate) struct TextInputWidget {
 }
 
 impl TextInputWidget {
+    pub(crate) fn value_character_data(&self) -> Option<DomRoot<CharacterData>> {
+        self.shadow_tree.borrow().as_ref()?.value_character_data()
+    }
+
     pub(crate) fn update_shadow_tree(
         &self,
         cx: &mut JSContext,

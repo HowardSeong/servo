@@ -112,6 +112,19 @@ impl<'a> HitTest<'a> {
         ) {
             search.collect_relevant_children(&hit.fragment, point_in_fragment);
         }
+        if self.flags.contains(HitTestFlags::ClampToTextEnd) {
+            let closest = search.closest?;
+            return closest.dom_position().or_else(|| {
+                let end = closest.fragment.character_range_in_dom_node.end;
+                Some((
+                    closest.node,
+                    closest
+                        .fragment
+                        .run_data
+                        .map_transformed_offset_to_dom_offset(end),
+                ))
+            });
+        }
         search.into_dom_position()
     }
 

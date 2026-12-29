@@ -969,6 +969,16 @@ impl HTMLInputElement {
         self.is_textual_or_password.get()
     }
 
+    pub(crate) fn editor_text(&self) -> Option<DomRoot<Node>> {
+        self.input_type
+            .borrow()
+            .as_specific()
+            .text_input_widget()?
+            .borrow()
+            .value_character_data()
+            .map(DomRoot::upcast)
+    }
+
     fn may_have_embedder_control(&self) -> bool {
         matches!(*self.input_type(), InputType::Color(_)) && !self.is_form_element_disabled()
     }

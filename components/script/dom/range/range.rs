@@ -397,8 +397,16 @@ impl Range {
                 && let Some(parent) = node.GetParentNode()
                 && let Some(svg) = parent.outer_svg_viewport()
             {
-                let from = if node == &*start { self.start_offset() } else { 0 };
-                let to = if node == &*end { self.end_offset() } else { data.Length() };
+                let from = if node == &*start {
+                    self.start_offset()
+                } else {
+                    0
+                };
+                let to = if node == &*end {
+                    self.end_offset()
+                } else {
+                    data.Length()
+                };
                 if let Some(rect) = svg.text_range_rect(cx, node, from, to) {
                     return vec![rect];
                 }

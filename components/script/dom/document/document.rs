@@ -105,8 +105,8 @@ use crate::dom::bindings::callback::{ExceptionHandling, TracedCallback};
 use crate::dom::bindings::codegen::Bindings::AnimationFrameProviderBinding::FrameRequestCallback;
 use crate::dom::bindings::codegen::Bindings::BeforeUnloadEventBinding::BeforeUnloadEvent_Binding::BeforeUnloadEventMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
-    DocumentMethods, DocumentReadyState, DocumentVisibilityState, ElementCreationOptions,
-    NamedPropertyValue,
+    CaretPositionFromPointOptions, DocumentMethods, DocumentReadyState, DocumentVisibilityState,
+    ElementCreationOptions, NamedPropertyValue,
 };
 use crate::dom::bindings::codegen::Bindings::ElementBinding::ScrollLogicalPosition;
 use crate::dom::bindings::codegen::Bindings::EventBinding::Event_Binding::EventMethods;
@@ -212,6 +212,7 @@ use crate::dom::performance::performancecontainertiming::PerformanceContainerTim
 use crate::dom::performance::performanceentry::PerformanceEntry;
 use crate::dom::performance::performancepainttiming::PerformancePaintTiming;
 use crate::dom::processinginstruction::ProcessingInstruction;
+use crate::dom::caretposition::CaretPosition;
 use crate::dom::range::Range;
 use crate::dom::resizeobserver::{ResizeObservationDepth, ResizeObserver};
 use crate::dom::sanitizer::Sanitizer;
@@ -7521,6 +7522,63 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         GetOnreadystatechange,
         SetOnreadystatechange
     );
+
+    /// <https://drafts.csswg.org/cssom-view/#dom-document-caretpositionfrompoint>
+    fn CaretPositionFromPoint(
+        &self,
+        cx: &mut JSContext,
+        x: Finite<f64>,
+        y: Finite<f64>,
+        options: &CaretPositionFromPointOptions,
+    ) -> Option<DomRoot<CaretPosition>> {
+        use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRootMethods;
+        use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
+        use crate::dom::html::htmltextareaelement::HTMLTextAreaElement;
+        use crate::dom::svg::svgsvgelement::SVGSVGElement;
+        use layout_api::HitTestFlags;
+
+        let point = euclid::Point2D::new(*x as f32, *y as f32);
+        let viewport = self.window().viewport_details().size;
+        if !self.has_browsing_context
+            || point.x < 0.0
+            || point.y < 0.0
+            || point.x > viewport.width
+            || point.y > viewport.height
+        {
+            return None;
+        }
+
+        // Use the same fragment and UTF-16 boundary as pointer selection.
+        let hit = self.window().hit_test_from_point_in_viewport(
+            cx,
+            HitTestFlags::IncludeDomPosition | HitTestFlags::ClampToTextEnd,
+            point,
+        )?;
+        let (mut node, mut offset) = hit
+            .node
+            .downcast::<SVGSVGElement>()
+            .and_then(|svg| svg.caret_position_at(cx, *x, *y))
+            .or_else(|| {
+                hit.dom_position_for_selection
+                    .map(|boundary| (boundary.container, boundary.offset))
+            })
+            .unwrap_or((hit.node, 0));
+        while let Some(root) = node.containing_shadow_root() {
+            let host = root.Host();
+            if root.is_user_agent_widget()
+                && (host.is::<HTMLInputElement>() || host.is::<HTMLTextAreaElement>())
+            {
+                node = DomRoot::upcast(host);
+                continue;
+            }
+            if options.shadowRoots.iter().any(|allowed| **allowed == *root) {
+                break;
+            }
+            offset = host.upcast::<Node>().index();
+            node = host.upcast::<Node>().GetParentNode()?;
+        }
+        Some(CaretPosition::new(cx, &node, offset))
+    }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-document-elementfrompoint>
     fn ElementFromPoint(

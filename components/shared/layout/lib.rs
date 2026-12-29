@@ -285,6 +285,8 @@ bitflags! {
     pub struct HitTestFlags: u8 {
         /// Whether to populate [`HitTestResult::dom_position_for_selection`]
         const IncludeDomPosition = 0b0000_0001;
+        /// CSSOM caret queries need the nearest text boundary even below the last line.
+        const ClampToTextEnd = 0b0000_0010;
     }
 }
 
