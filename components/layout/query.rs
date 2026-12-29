@@ -152,6 +152,7 @@ pub(crate) fn process_content_transform(
     })
 }
 
+#[expect(unsafe_code)]
 fn text_range_rects(
     layout_thread: &LayoutThread,
     tree: &StackingContextTree,
@@ -161,16 +162,13 @@ fn text_range_rects(
     use crate::flow::inline::TypesetOrientation;
     // Text runs do not have their own layout box base. Their fragments
     // belong to the containing inline or block, potentially across lines.
-    let Some(parent) = node
+    let parent = node
         .inner_layout_data()
-        .and_then(|data| data.self_box.borrow().as_ref()?.parent())
-    else {
-        return Vec::new();
-    };
+        .and_then(|data| data.self_box.borrow().as_ref()?.parent());
     let mut result = Vec::new();
     let mut nearest_caret: Option<(u32, PhysicalRect<Au>)> = None;
-    parent.with_base(|base| {
-        for container in base.fragments().iter() {
+    let mut collect = |fragments: &[Fragment]| {
+        for container in fragments {
             let Some(origin) =
                 container.cumulative_box_area_rect(BoxAreaType::Content, layout_thread.into())
             else {
@@ -264,7 +262,17 @@ fn text_range_rects(
                     .filter_map(|rect| transform_au_rectangle(rect, transform)),
             );
         }
-    });
+    };
+    if let Some(parent) = parent {
+        parent.with_base(|base| collect(&base.fragments()));
+    } else {
+        // Out-of-flow text can lack a parent box link. The DOM is stable
+        // during a synchronous layout query with script suspended.
+        // SAFETY: No concurrent mutation can invalidate this parent.
+        if let Some(parent) = unsafe { node.dangerous_flat_tree_parent() } {
+            collect(&parent.fragments_for_pseudo(None));
+        }
+    }
     if result.is_empty()
         && let Some((_, caret)) = nearest_caret
     {
