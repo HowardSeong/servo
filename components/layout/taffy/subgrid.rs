@@ -17,7 +17,8 @@ use style_traits::ToCss;
 
 #[derive(Clone, Copy)]
 pub(crate) struct BaselineShift {
-    pub inline: bool,
+    // The owning subgrid can be orthogonal to the measuring grid.
+    pub horizontal: bool,
     pub from_end: bool,
     pub amount: f32,
 }
@@ -269,7 +270,9 @@ impl Subgrid {
         let box_style = style.get_box();
         !box_style.position.is_absolutely_positioned()
             && !box_style.get_container_type().is_size_container_type()
-            && !box_style.get_contain().intersects(Contain::LAYOUT | Contain::PAINT)
+            && !box_style
+                .get_contain()
+                .intersects(Contain::LAYOUT | Contain::PAINT)
     }
 
     pub fn applies(style: &ComputedValues) -> bool {

@@ -276,7 +276,10 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<'_,
             zero_auto(&mut sides.bottom);
         }
         if let Some(shift) = self.baseline_shift {
-            let edge = match (shift.inline, shift.from_end) {
+            let edge = match (
+                shift.horizontal != self.vertical_mode.is_some(),
+                shift.from_end,
+            ) {
                 (true, true) => &mut sides.right,
                 (true, false) => &mut sides.left,
                 (false, true) => &mut sides.bottom,
@@ -660,7 +663,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle
     #[inline]
     fn align_self(&self) -> Option<taffy::AlignSelf> {
         if let Some(shift) = self.baseline_shift
-            && !shift.inline
+            && shift.horizontal == self.vertical_mode.is_some()
         {
             return Some(if shift.from_end {
                 taffy::AlignSelf::END
@@ -684,7 +687,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle
     #[inline]
     fn justify_self(&self) -> Option<taffy::AlignSelf> {
         if let Some(shift) = self.baseline_shift
-            && shift.inline
+            && shift.horizontal != self.vertical_mode.is_some()
         {
             return Some(if shift.from_end != self.rtl {
                 taffy::AlignSelf::END

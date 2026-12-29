@@ -5,8 +5,10 @@
 //! Expose subgrid descendants to the parent track sizing algorithm. They
 //! participate in measurement only. Their actual layout stays in the subgrid.
 use style::Atom;
+use style::properties::ComputedValues;
 use style::values::generics::grid::GenericGridTemplateComponent;
 use style::values::generics::length::GenericLengthPercentageOrNormal;
+use style::values::specified::align::AlignFlags;
 use taffy::{CoreStyle, GridContainerStyle, Rect};
 
 use super::{TaffyContainer, TaffyItemBox, TaffyItemBoxInner, TaffyStyloStyle};
@@ -14,6 +16,7 @@ use crate::cell::ArcRefCell;
 
 pub(crate) struct Contribution {
     pub owner: usize,
+    pub baseline_alignment: AlignFlags,
     pub node: ArcRefCell<TaffyItemBox>,
     pub column: std::ops::Range<i16>,
     pub row: std::ops::Range<i16>,
@@ -22,6 +25,27 @@ pub(crate) struct Contribution {
     pub constrained_standalone: bool,
     pub edge: bool,
     pub margin: Rect<taffy::LengthPercentageAuto>,
+}
+
+// The parent grid measures a projected descendant, but auto alignment
+// still resolves against its immediate grid, in that grid's writing mode.
+pub(super) fn baseline_alignment(container: &ComputedValues, child: &ComputedValues) -> AlignFlags {
+    let parent = container.get_position();
+    let item = child.get_position();
+    let (alignment, default) =
+        if container.writing_mode.is_vertical() != child.writing_mode.is_vertical() {
+            (
+                item.justify_self.0.value(),
+                parent.justify_items.computed.0.0.value(),
+            )
+        } else {
+            (item.align_self.0.value(), parent.align_items.0.value())
+        };
+    if alignment == AlignFlags::AUTO {
+        default
+    } else {
+        alignment
+    }
 }
 
 fn absolute(value: taffy::LengthPercentage) -> Option<f32> {
@@ -188,6 +212,7 @@ impl TaffyContainer {
                 rows_shared,
                 constrained_standalone,
                 edge: false,
+                baseline_alignment: baseline_alignment(&self.style, &item.style),
                 column: if columns_shared {
                     (cols.start + x as i16)..(cols.start + end_x as i16)
                 } else {
@@ -237,6 +262,7 @@ impl TaffyContainer {
                 rows_shared,
                 constrained_standalone,
                 edge: true,
+                baseline_alignment: AlignFlags::NORMAL,
                 column,
                 row,
                 margin: Rect {

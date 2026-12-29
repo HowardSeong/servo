@@ -409,11 +409,10 @@ impl TaffyContainerContext<'_> {
             let style = self.get_grid_child_style(id.into());
             let mode = style.style.writing_mode;
             let inline = self.vertical_tracks() != mode.is_vertical();
-            let position = style.style.get_position();
-            let align = if inline {
-                position.justify_self.0.value()
+            let align = if id < count {
+                super::contributions::baseline_alignment(self.style, &style.style)
             } else {
-                position.align_self.0.value()
+                self.contributions[id - count].baseline_alignment
             };
             if !matches!(align, AlignFlags::BASELINE | AlignFlags::LAST_BASELINE)
                 || Subgrid::applies(&style.style)
@@ -476,7 +475,7 @@ impl TaffyContainerContext<'_> {
                         (
                             key,
                             BaselineShift {
-                                inline: group.2,
+                                horizontal: group.2 != self.vertical_tracks(),
                                 from_end: group.1,
                                 amount: groups[&group] - distance,
                             },
@@ -644,7 +643,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                 .as_ref()
                 .and_then(|shifts| shifts.get(&std::ptr::from_ref(&**node)))
             {
-                let margin = match (shift.inline, shift.from_end) {
+                let margin = match (shift.horizontal != self.vertical_tracks(), shift.from_end) {
                     (true, true) => &mut result.margin.right,
                     (true, false) => &mut result.margin.left,
                     (false, true) => &mut result.margin.bottom,
