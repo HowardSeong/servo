@@ -578,6 +578,13 @@ impl TaffyContainerContext<'_> {
             &self.content_box_size_override.into(),
             Some(&tracks),
         );
+        if !self.vertical_tracks() && !child.style.writing_mode.is_vertical() {
+            let inset = layout.padding.top + layout.border.top;
+            child.taffy_baselines = taffy::Baselines {
+                first: result.baselines.first.map(|value| value.to_f32_px() + inset),
+                last: result.baselines.last.map(|value| value.to_f32_px() + inset),
+            };
+        }
         child.child_fragments = result.fragments;
         self.child_specific_layout_infos[child_id] = result.specific_layout_info;
     }
@@ -1342,6 +1349,20 @@ impl TaffyContainer {
         // Convert `taffy::Layout` into Servo `Fragment`s
         // with container_ctx.child_specific_layout_infos will also moved to the corresponding `Fragment`s
         // Taffy reports placed items in source order, excluding out-of-flow boxes.
+        // Definite subgrids defer layout until their parent tracks are known.
+        // Replace the synthesized bottom edge only if Taffy used the first
+        // item in the first occupied row as the grid baseline.
+        let mut first_baseline = output.baselines.first;
+        let first_item = match &container_ctx.specific_layout_info {
+            Some(SpecificLayoutInfo::Grid(grid)) if first_baseline.is_some() => grid
+                .info
+                .items
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, area)| area.row_start)
+                .map(|(index, _)| index),
+            _ => None,
+        };
         let mut in_flow_index = 0;
         let fragments_and_rects = self
             .children
@@ -1364,12 +1385,21 @@ impl TaffyContainer {
                 }
 
                 if matches!(child.taffy_level_box, TaffyItemBoxInner::InFlowBox(_)) {
+                    let synthesized = child.taffy_layout.location.y + child.taffy_layout.size.height;
+                    let deferred = first_item == Some(in_flow_index)
+                        && child.taffy_baselines.first.is_none()
+                        && first_baseline == Some(synthesized);
                     container_ctx.finish_grid_item(
                         &mut child,
                         child_id,
                         in_flow_index,
                         output.size.height,
                     );
+                    if deferred {
+                        if let Some(baseline) = child.taffy_baselines.first {
+                            first_baseline = Some(child.taffy_layout.location.y + baseline);
+                        }
+                    }
                     in_flow_index += 1;
                 }
                 let layout = &child.taffy_layout;
@@ -1553,7 +1583,7 @@ impl TaffyContainer {
             },
             content_inline_size_for_table: None,
             baselines: Baselines {
-                first: output.baselines.first.map(|baseline| {
+                first: first_baseline.map(|baseline| {
                     Au::from_f32_px(baseline) - pbm.padding.block_start - pbm.border.block_start
                 }),
                 last: output.baselines.last.map(|baseline| {
