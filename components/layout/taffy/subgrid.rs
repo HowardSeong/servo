@@ -113,6 +113,23 @@ impl Axis {
             .unwrap_or_default()
     }
 
+    /// Restore signed advances after sizing. Absolute positioning
+    /// resolves named and numeric lines from these stored track edges.
+    pub fn restore_edges(&self, tracks: &mut taffy::DetailedGridTracksInfo<Atom>, rtl: bool) {
+        let offset = usize::from(tracks.negative_implicit_tracks);
+        for (track, delta) in tracks.positions.iter_mut().skip(offset)
+            .zip(self.line_adjustments.windows(2))
+        {
+            if rtl {
+                track.start -= delta[1];
+                track.end -= delta[0];
+            } else {
+                track.start += delta[0];
+                track.end += delta[1];
+            }
+        }
+    }
+
     fn project(
         template: &GenericGridTemplateComponent<LengthPercentage, i32>,
         parent: &taffy::DetailedGridTracksInfo<Atom>,

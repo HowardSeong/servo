@@ -1585,6 +1585,18 @@ impl TaffyContainer {
             .collect();
         debug_assert!(out_of_flow_candidates.next().is_none());
 
+        if let Some(grid) = subgrid &&
+            grid.has_clamped_tracks() &&
+            let Some(SpecificLayoutInfo::Grid(details)) = &mut container_ctx.specific_layout_info
+        {
+            if let Some(columns) = &grid.columns {
+                columns.restore_edges(&mut details.info.columns, !writing_mode.is_bidi_ltr());
+            }
+            if let Some(rows) = &grid.rows {
+                rows.restore_edges(&mut details.info.rows, false);
+            }
+        }
+
         IndependentFormattingContextLayoutResult {
             fragments: FragmentChildren(fragments_and_rects),
             content_block_size: if orthogonal_flow {
