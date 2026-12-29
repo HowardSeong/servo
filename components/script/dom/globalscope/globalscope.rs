@@ -555,8 +555,8 @@ impl GlobalScope {
         scope: &ServoUrl,
         registration_id: ServiceWorkerRegistrationId,
         installing_worker: Option<ServiceWorkerId>,
-        _waiting_worker: Option<ServiceWorkerId>,
-        _active_worker: Option<ServiceWorkerId>,
+        waiting_worker: Option<(ServiceWorkerId, ServoUrl)>,
+        active_worker: Option<(ServiceWorkerId, ServoUrl, ServiceWorkerState)>,
     ) -> DomRoot<ServiceWorkerRegistration> {
         // Step 1
         {
@@ -578,9 +578,18 @@ impl GlobalScope {
             new_registration.set_installing(&worker);
         }
 
-        // TODO: 2.7 (waiting worker)
-
-        // TODO: 2.8 (active worker)
+        // Steps 2.7 and 2.8. A new realm can encounter a worker that
+        // finished installing before its registration object was created.
+        if let Some((id, url)) = waiting_worker {
+            let worker = self.get_serviceworker(cx, &url, scope, id);
+            worker.set_state(ServiceWorkerState::Installed);
+            new_registration.set_waiting(&worker);
+        }
+        if let Some((id, url, state)) = active_worker {
+            let worker = self.get_serviceworker(cx, &url, scope, id);
+            worker.set_state(state);
+            new_registration.set_active(&worker);
+        }
 
         // Step 2.9
         self.registration_map
@@ -611,16 +620,22 @@ impl GlobalScope {
         worker_id: ServiceWorkerId,
     ) {
         // Step 4.1: Let objectMap be settingsObject’s service worker object map.
-        let object_map = self.worker_map.borrow();
-
         // Step 4.3: Let workerObj be objectMap[worker].
-        let Some(worker) = object_map.get(&worker_id) else {
+        let Some(worker) = self
+            .worker_map
+            .borrow()
+            .get(&worker_id)
+            .map(|worker| worker.as_rooted())
+        else {
             // Step 4.2: If objectMap[worker] does not exist, then abort these steps.
             self.send_service_worker_state_update_done(worker_id);
             return;
         };
 
         // Step 4.4: Set workerObj’s state to state.
+        for registration in self.registration_map.borrow().values() {
+            registration.worker_state_changed(&worker, &state);
+        }
         worker.set_state(state);
 
         // Step 4.5: Fire an event named statechange at workerObj.

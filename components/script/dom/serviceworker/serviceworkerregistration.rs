@@ -12,7 +12,7 @@ use script_bindings::codegen::GenericBindings::NavigatorBinding::NavigatorMethod
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::reflector::reflect_dom_object;
 use servo_base::id::{ServiceWorkerRegistrationId, WorkerId};
-use servo_constellation_traits::{ScopeThings, WorkerScriptLoadOrigin};
+use servo_constellation_traits::{ScopeThings, ServiceWorkerState, WorkerScriptLoadOrigin};
 use servo_url::ServoUrl;
 use uuid::Uuid;
 
@@ -112,6 +112,44 @@ impl ServiceWorkerRegistration {
 
     pub(crate) fn set_installing(&self, worker: &ServiceWorker) {
         self.installing.set(Some(worker));
+    }
+
+    pub(crate) fn set_waiting(&self, worker: &ServiceWorker) {
+        self.waiting.set(Some(worker));
+    }
+
+    pub(crate) fn set_active(&self, worker: &ServiceWorker) {
+        self.active.set(Some(worker));
+    }
+
+    /// Keep the same worker object while it changes slots. Statechange
+    /// handlers must observe the updated registration synchronously.
+    pub(crate) fn worker_state_changed(&self, worker: &ServiceWorker, state: &ServiceWorkerState) {
+        let installing = self.installing.get().as_deref() == Some(worker);
+        let waiting = self.waiting.get().as_deref() == Some(worker);
+        match state {
+            ServiceWorkerState::Installed if installing => {
+                self.installing.set(None);
+                self.set_waiting(worker);
+            },
+            ServiceWorkerState::Activating | ServiceWorkerState::Activated if installing || waiting => {
+                if installing {
+                    self.installing.set(None);
+                }
+                if waiting {
+                    self.waiting.set(None);
+                }
+                self.set_active(worker);
+            },
+            ServiceWorkerState::Redundant => {
+                for slot in [&self.installing, &self.waiting, &self.active] {
+                    if slot.get().as_deref() == Some(worker) {
+                        slot.set(None);
+                    }
+                }
+            },
+            _ => {},
+        }
     }
 
     pub(crate) fn get_navigation_preload_header_value(&self) -> ByteString {

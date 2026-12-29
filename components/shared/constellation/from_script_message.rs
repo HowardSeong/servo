@@ -112,7 +112,7 @@ pub enum ServiceWorkerManagerMsg {
 
 /// <https://w3c.github.io/ServiceWorker/#dfn-state>
 /// A service worker has an associated state, which is one of:
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
 pub enum ServiceWorkerState {
     /// "parsed".
     /// It is initially "parsed".
@@ -389,9 +389,9 @@ pub struct ServiceWorkerRegistrationInfo {
     /// <https://w3c.github.io/ServiceWorker/#dfn-installing-worker>
     pub installing_worker: Option<ServiceWorkerId>,
     /// <https://w3c.github.io/ServiceWorker/#dfn-waiting-worker>
-    pub waiting_worker: Option<ServiceWorkerId>,
+    pub waiting_worker: Option<(ServiceWorkerId, ServoUrl)>,
     /// <https://w3c.github.io/ServiceWorker/#dfn-active-worker>
-    pub active_worker: Option<ServiceWorkerId>,
+    pub active_worker: Option<(ServiceWorkerId, ServoUrl, ServiceWorkerState)>,
     /// <https://w3c.github.io/ServiceWorker/#service-worker-registration-storage-key>
     pub storage_key: ImmutableOrigin,
     /// <https://w3c.github.io/ServiceWorker/#dfn-scope-url>

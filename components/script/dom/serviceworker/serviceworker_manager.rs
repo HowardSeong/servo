@@ -454,7 +454,7 @@ impl ServiceWorkerManager {
                 // Find the relevant worker in the registration map.
                 let mut url = None;
                 for (scope_url, registration) in self.registrations.iter() {
-                    if let Some(worker) = &registration.installing_worker &&
+                    if let Some(worker) = &registration.waiting_worker &&
                         worker.id == worker_id
                     {
                         url = Some(scope_url.clone());
@@ -694,8 +694,14 @@ impl ServiceWorkerManager {
                     .installing_worker
                     .as_ref()
                     .map(|worker| worker.id),
-                waiting_worker: registration.waiting_worker.as_ref().map(|worker| worker.id),
-                active_worker: registration.active_worker.as_ref().map(|worker| worker.id),
+                waiting_worker: registration
+                    .waiting_worker
+                    .as_ref()
+                    .map(|worker| (worker.id, worker.script_url.clone())),
+                active_worker: registration
+                    .active_worker
+                    .as_ref()
+                    .map(|worker| (worker.id, worker.script_url.clone(), worker.state.clone())),
             });
         if result_handler
             .send(ServiceWorkerAlgorithmResult::MatchServiceWorkerRegistration(info))
@@ -778,11 +784,11 @@ impl ServiceWorkerManager {
                             waiting_worker: registration
                                 .waiting_worker
                                 .as_ref()
-                                .map(|worker| worker.id),
+                                .map(|worker| (worker.id, worker.script_url.clone())),
                             active_worker: registration
                                 .active_worker
                                 .as_ref()
-                                .map(|worker| worker.id),
+                                .map(|worker| (worker.id, worker.script_url.clone(), worker.state.clone())),
                         },
                     )),
                 ));
@@ -847,8 +853,14 @@ impl ServiceWorkerManager {
                     .installing_worker
                     .as_ref()
                     .map(|worker| worker.id),
-                registration.waiting_worker.as_ref().map(|worker| worker.id),
-                registration.active_worker.as_ref().map(|worker| worker.id),
+                registration
+                    .waiting_worker
+                    .as_ref()
+                    .map(|worker| (worker.id, worker.script_url.clone())),
+                registration
+                    .active_worker
+                    .as_ref()
+                    .map(|worker| (worker.id, worker.script_url.clone(), worker.state.clone())),
             )
         };
 
@@ -967,9 +979,7 @@ impl ServiceWorkerManager {
         registration.update_registration_state(RegistrationUpdateTarget::Waiting, Some(new_worker));
 
         // Step 18: Run the Update Registration State algorithm passing registration, "installing" and null as the arguments.
-        // TODO: registration.update_registration_state(RegistrationUpdateTarget::Installing, None);
-        // Note: commenting out for now, because it causes errors in tests,
-        // probably because we are still lacking functionality elsewhere.
+        registration.update_registration_state(RegistrationUpdateTarget::Installing, None);
 
         // Step 20: Wait for all the tasks queued by Update Worker State invoked in this algorithm to have executed.
         // Note: the algorithm will continue in the handler for the ServiceWorkerMsg::FinishInstall message.
