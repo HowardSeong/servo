@@ -57,6 +57,8 @@ struct GraphicsRect {
     viewport: Rect<Au, CSSPixel>,
     local: [f32; 4],
     stroke: [f32; 4],
+    #[ignore_malloc_size_of = "inline coordinates"]
+    clip: Option<[f32; 4]>,
 }
 
 impl GraphicsRect {
@@ -72,8 +74,74 @@ impl GraphicsRect {
             ),
             local: values(local),
             stroke: values(stroke.unwrap_or(local)),
+            clip: None,
         }
     }
+}
+
+fn intersect_bounds([x, y, w, h]: [f32; 4], [u, v, a, b]: [f32; 4]) -> [f32; 4] {
+    let left = x.max(u);
+    let top = y.max(v);
+    let width = (x + w).min(u + a) - left;
+    let height = (y + h).min(v + b) - top;
+    if width <= 0.0 || height <= 0.0 {
+        return [0.0; 4];
+    }
+    [left, top, width, height]
+}
+
+// Clip paths combine their children's silhouettes. Intersect each child's
+// clip before taking the union, then apply any clip on the clipPath itself.
+fn clip_bounds(clip: &usvg::ClipPath, depth: usize) -> Option<usvg::Rect> {
+    fn group_bounds(group: &usvg::Group, depth: usize) -> Option<usvg::Rect> {
+        if depth == 0 {
+            return None;
+        }
+        let bounds = group
+            .children()
+            .iter()
+            .filter_map(|child| {
+                if let usvg::Node::Group(nested) = child {
+                    group_bounds(nested, depth - 1)?.transform(nested.transform())
+                } else {
+                    child.bounding_box()
+                }
+            })
+            .reduce(|a, b| a.join(&b).unwrap_or(a))?;
+        match group.clip_path() {
+            Some(other) => bounds.intersect(&clip_bounds(other, depth - 1)?),
+            None => Some(bounds),
+        }
+    }
+    let bounds = group_bounds(clip.root(), depth)?.transform(clip.transform())?;
+    match clip.clip_path() {
+        Some(other) => bounds.intersect(&clip_bounds(other, depth - 1)?),
+        None => Some(bounds),
+    }
+}
+
+fn legacy_clip(element: &Element, origin: [f32; 4]) -> Option<[f32; 4]> {
+    let value: String = element.GetAttribute("clip".into())?.into();
+    let args = value.trim().strip_prefix("rect(")?.strip_suffix(')')?;
+    let mut lengths = svgtypes::LengthListParser::from(args);
+    let mut offsets = [0.0; 4];
+    for offset in &mut offsets {
+        let length = lengths.next()?.ok()?;
+        if !matches!(
+            length.unit,
+            svgtypes::LengthUnit::None | svgtypes::LengthUnit::Px
+        ) {
+            return None;
+        }
+        *offset = length.number as f32;
+    }
+    let [top, right, bottom, left] = offsets;
+    lengths.next().is_none().then_some([
+        origin[0] + left,
+        origin[1] + top,
+        right - left,
+        bottom - top,
+    ])
 }
 
 impl GraphicsBounds {
@@ -187,6 +255,9 @@ impl SVGSVGElement {
         // needs identifiers for anonymous shapes and groups.
         let mut keys = FxHashMap::default();
         let mut replaced = Vec::new();
+        let mut clip_targets = FxHashMap::default();
+        let mut clip_links = Vec::new();
+        let clip_name = LocalName::from("clip-path");
         let mut viewports = Vec::new();
         let original = self.upcast::<Node>().traverse_preorder(ShadowIncluding::No);
         for (source, clone) in original.zip(copy.traverse_preorder(ShadowIncluding::No)) {
@@ -209,6 +280,16 @@ impl SVGSVGElement {
                     id
                 },
             };
+            if &**element.local_name() == "clipPath" {
+                let nonempty = clone.children().any(|child| child.is::<SVGElement>());
+                clip_targets.insert(id.clone(), nonempty);
+            }
+            if let Some(value) = element.GetAttribute("clip-path".into()) {
+                let value: String = value.into();
+                if let Ok(reference) = svgtypes::FuncIRI::from_str(&value) {
+                    clip_links.push((key, DomRoot::from_ref(element), reference.0.to_owned()));
+                }
+            }
             if matches!(&**element.local_name(), "image" | "foreignObject") {
                 replaced.push(DomRoot::from_ref(element));
             }
@@ -216,6 +297,15 @@ impl SVGSVGElement {
                 viewports.push((clone, key));
             } else {
                 keys.entry(id).or_insert(key);
+            }
+        }
+        // An empty clip can remove the object from the paint tree. Preserve
+        // the unclipped geometry on the measurement copy for getBBox().
+        let mut empty_clips = rustc_hash::FxHashSet::default();
+        for (key, element, reference) in clip_links {
+            if !clip_targets.get(&reference).copied().unwrap_or(false) {
+                element.remove_attribute_by_name(cx, &clip_name);
+                empty_clips.insert(key);
             }
         }
         // Replaced elements occupy their positioning rectangle, independent
@@ -239,6 +329,7 @@ impl SVGSVGElement {
                 "display",
                 "style",
                 "class",
+                "clip-path",
             ] {
                 if let Some(value) = element.GetAttribute(name.into()) {
                     let parsed = if name == "id" {
@@ -379,10 +470,24 @@ impl SVGSVGElement {
                     && let Some(bounds) = node.abs_bounding_box()
                     && let Some(local) = node.bounding_box()
                 {
-                    rects.insert(
-                        *key,
-                        GraphicsRect::from_bounds(bounds, local, node.stroke_bounding_box()),
-                    );
+                    let mut rect =
+                        GraphicsRect::from_bounds(bounds, local, node.stroke_bounding_box());
+                    // usvg keeps named groups but wraps a clipped shape in
+                    // an anonymous group whose clip uses the shape's axes.
+                    let clip = match node {
+                        usvg::Node::Group(child) => child.clip_path(),
+                        _ if group.id().is_empty() => group.clip_path(),
+                        _ => None,
+                    };
+                    rect.clip = clip.map(|clip| {
+                        clip_bounds(clip, 64)
+                            .map(|r| [r.x(), r.y(), r.width(), r.height()])
+                            .unwrap_or_default()
+                    });
+                    if empty_clips.contains(key) {
+                        rect.clip = Some([0.0; 4]);
+                    }
+                    rects.insert(*key, rect);
                 }
             }
         }
@@ -772,10 +877,36 @@ impl SVGSVGElement {
         &self,
         cx: &mut JSContext,
         node: &Node,
+        fill: bool,
         stroke: bool,
+        clipped: bool,
     ) -> Option<[f32; 4]> {
         if let Some(rect) = self.graphics_rect(cx, node, false) {
             let mut result = if stroke { rect.stroke } else { rect.local };
+            if fill && stroke {
+                let [x, y, w, h] = rect.local;
+                let [sx, sy, sw, sh] = rect.stroke;
+                let left = x.min(sx);
+                let top = y.min(sy);
+                result = [
+                    left,
+                    top,
+                    (x + w).max(sx + sw) - left,
+                    (y + h).max(sy + sh) - top,
+                ];
+            }
+            if clipped {
+                let element = node.downcast::<Element>()?;
+                if let Some(clip) = rect.clip {
+                    result = intersect_bounds(result, clip);
+                }
+                if let Some(clip) = legacy_clip(element, rect.local) {
+                    result = intersect_bounds(result, clip);
+                }
+                if result == [0.0; 4] {
+                    return Some(result);
+                }
+            }
             // usvg represents <use> positioning as a group transform. Its
             // x/y are geometry in the referencing element's user space.
             if let Some(instance) = node.downcast::<SVGUseElement>() {
