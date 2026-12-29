@@ -91,13 +91,29 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<'_, T> {
         }
         sides
     }
-    fn grid_size<U>(&self, size: taffy::Size<U>) -> taffy::Size<U> {
-        if self.vertical_mode.is_some() {
+
+    fn grid_size<U: taffy::style_helpers::TaffyZero>(
+        &self,
+        size: taffy::Size<U>,
+    ) -> taffy::Size<U> {
+        let mut size = if self.vertical_mode.is_some() {
             size.transpose()
         } else {
             size
+        };
+        // Taffy can use a definite dimension without calling compute_child_layout.
+        // Only the subgrid itself contributes on its standalone axis.
+        if let Some(item) = self.contribution {
+            if !item.columns_shared {
+                size.width = U::ZERO;
+            }
+            if !item.rows_shared {
+                size.height = U::ZERO;
+            }
         }
+        size
     }
+
     pub fn new(style: T, fragment_flags: FragmentFlags) -> Self {
         Self {
             style,
