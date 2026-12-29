@@ -212,6 +212,7 @@ pub struct LayoutThread {
     /// A connected element can lose its scroll frame temporarily (e.g. display:none).
     /// Queries still consult only the current tree. Never keep detached node IDs.
     saved_scroll_offsets: RefCell<FxHashMap<ExternalScrollId, LayoutVector2D>>,
+    pending_scroll_clamps: RefCell<Vec<ExternalScrollId>>,
 
     // A cache that maps image resources specified in CSS (e.g as the `url()` value
     // for `background-image` or `content` properties) to either the final resolved
@@ -819,7 +820,8 @@ impl Layout for LayoutThread {
     fn forget_scroll_offsets(&self, node: style::dom::OpaqueNode) {
         use layout_api::{FragmentType, combine_id_with_fragment_type};
         let mut saved = self.saved_scroll_offsets.borrow_mut();
-        if saved.is_empty() {
+        let mut clamps = self.pending_scroll_clamps.borrow_mut();
+        if saved.is_empty() && clamps.is_empty() {
             return;
         }
         for fragment in [
@@ -828,7 +830,9 @@ impl Layout for LayoutThread {
             FragmentType::AfterPseudoContent,
         ] {
             let id = combine_id_with_fragment_type(node.id(), fragment);
-            saved.remove(&ExternalScrollId(id, self.id.into()));
+            let id = ExternalScrollId(id, self.id.into());
+            saved.remove(&id);
+            clamps.retain(|pending| *pending != id);
         }
     }
 
@@ -975,6 +979,7 @@ impl LayoutThread {
             fragment_tree: Default::default(),
             stacking_context_tree: Default::default(),
             saved_scroll_offsets: Default::default(),
+            pending_scroll_clamps: Default::default(),
             paint_api: config.paint_api,
             stylist: Stylist::new(device, QuirksMode::NoQuirks),
             resolved_images_cache: Default::default(),
@@ -1278,6 +1283,7 @@ impl LayoutThread {
         }
         if let Some(reflow_result) = reflow_result.as_mut() {
             reflow_result.reflow_statistics = reflow_statistics;
+            reflow_result.clamped_scroll_frames = self.pending_scroll_clamps.take();
         }
 
         reflow_result
@@ -1715,7 +1721,10 @@ impl LayoutThread {
             scroll_tree.set_all_scroll_offsets(&saved);
             let active = scroll_tree.scroll_offsets();
             saved.retain(|id, position| {
-                if let Some(offset) = active.get(id) {
+                if let Some(offset) = active.get(id)
+                    && *position != *offset
+                {
+                    self.pending_scroll_clamps.borrow_mut().push(*id);
                     *position = *offset;
                 }
                 *position != LayoutVector2D::zero()

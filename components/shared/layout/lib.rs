@@ -683,6 +683,8 @@ impl RestyleReason {
 /// Information derived from a layout pass that needs to be returned to the script thread.
 #[derive(Default)]
 pub struct ReflowResult {
+    /// Live scroll frames whose positions were clamped while rebuilding layout.
+    pub clamped_scroll_frames: Vec<ExternalScrollId>,
     /// The phases that were run during this reflow.
     pub reflow_phases_run: ReflowPhasesRun,
     pub reflow_statistics: ReflowStatistics,

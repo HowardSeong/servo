@@ -2980,6 +2980,11 @@ impl Window {
             return Default::default();
         };
 
+        // Queue the same scroll events as renderer-initiated movement while
+        // these frame IDs still refer to the layout just returned.
+        for id in reflow_result.clamped_scroll_frames {
+            document.event_handler().handle_scroll_node_update(id);
+        }
         self.handle_accessibility_actions(reflow_result.pending_accessibility_actions, cx);
 
         debug!("script: layout complete");
