@@ -106,12 +106,22 @@ impl HTMLSlotElementMethods<crate::DomTypeHolder> for HTMLSlotElement {
         // Step 2. Let nodesSet be a new ordered set.
         rooted_vec!(let mut nodes_set);
 
+        let root = self
+            .upcast::<Node>()
+            .GetRootNode(&GetRootNodeOptions::empty());
+        let mut previous_slots = Vec::new();
+
         // Step 3. For each node of nodes:
         for element_or_text in nodes.into_iter() {
             rooted!(&in(cx) let node = match element_or_text {
                 ElementOrText::Element(element) => Slottable(Dom::from_ref(element.upcast())),
                 ElementOrText::Text(text) => Slottable(Dom::from_ref(text.upcast())),
             });
+
+            // Ignore duplicate arguments before mutating the previous list.
+            if nodes_set.contains(&*node) {
+                continue;
+            }
 
             // Step 3.1 If node's manual slot assignment refers to a slot,
             // then remove node from that slot's manually assigned nodes.
@@ -122,6 +132,14 @@ impl HTMLSlotElementMethods<crate::DomTypeHolder> for HTMLSlotElement {
                     .position(|value| *value == *node)
                 {
                     manually_assigned_nodes.remove(position);
+                    // Step 5 only visits the destination tree. Reconcile displaced
+                    // slots in other shadow trees once the assignment is complete.
+                    if let Some(previous_root) = slot.upcast::<Node>().containing_shadow_root()
+                        && previous_root.upcast::<Node>() != &*root
+                        && !previous_slots.contains(&slot)
+                    {
+                        previous_slots.push(slot.clone());
+                    }
                 }
             }
 
@@ -129,18 +147,31 @@ impl HTMLSlotElementMethods<crate::DomTypeHolder> for HTMLSlotElement {
             node.set_manual_slot_assignment(Some(self));
 
             // Step 3.3 Append node to nodesSet.
-            if !nodes_set.contains(&*node) {
-                nodes_set.push(node.clone());
-            }
+            nodes_set.push(node.clone());
         }
 
         // Step 4. Set this's manually assigned nodes to nodesSet.
+        let assignment_changed = self
+            .manually_assigned_nodes
+            .borrow()
+            .iter()
+            .ne(nodes_set.iter());
         *self.manually_assigned_nodes.borrow_mut() = nodes_set.iter().cloned().collect();
 
         // Step 5. Run assign slottables for a tree for this's root.
-        self.upcast::<Node>()
-            .GetRootNode(&GetRootNodeOptions::empty())
-            .assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Force);
+        for slot in previous_slots {
+            slot.assign_slottables(cx);
+        }
+        root.assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Force);
+        // Changing a manual list is observable even if its new nodes belong
+        // to a different host. Signal slots are deduplicated per microtask.
+        if assignment_changed &&
+            self.upcast::<Node>()
+                .containing_shadow_root()
+                .is_some_and(|shadow| shadow.SlotAssignment() == SlotAssignmentMode::Manual)
+        {
+            self.signal_a_slot_change(cx);
+        }
     }
 }
 
@@ -440,7 +471,13 @@ impl Slottable {
         // Step 5. If shadow’s slot assignment is "manual", then return the slot in shadow’s descendants whose
         // manually assigned nodes contains slottable, if any; otherwise null.
         if shadow_root.SlotAssignment() == SlotAssignmentMode::Manual {
-            return self.assigned_slot_unrooted(no_gc);
+            // A node retains its manual assignment while detached, even though
+            // its effective assigned slot is cleared when it leaves the host.
+            let slot = self.node().manual_slot_assignment()?;
+            let root = slot
+                .upcast::<Node>()
+                .containing_shadow_root_unrooted(no_gc)?;
+            return (&*root == &*shadow_root).then(|| slot.as_unrooted(no_gc));
         }
 
         // Step 6. Return the first slot in tree order in shadow’s descendants whose
@@ -465,13 +502,6 @@ impl Slottable {
 
     pub(crate) fn assigned_slot(&self) -> Option<DomRoot<HTMLSlotElement>> {
         self.node().assigned_slot()
-    }
-
-    pub(crate) fn assigned_slot_unrooted<'a>(
-        &self,
-        no_gc: &'a NoGC,
-    ) -> Option<UnrootedDom<'a, HTMLSlotElement>> {
-        self.node().assigned_slot_unrooted(no_gc)
     }
 
     pub(crate) fn set_assigned_slot(&self, no_gc: &NoGC, assigned_slot: Option<&HTMLSlotElement>) {
