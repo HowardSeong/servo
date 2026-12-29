@@ -27,7 +27,10 @@ use style_traits::{ParsingMode, ToCss};
 
 use crate::css::css::parser_context_for_document;
 use crate::dom::Window;
-use crate::dom::bindings::codegen::UnionTypes::UnrestrictedDoubleOrString;
+use crate::dom::bindings::codegen::UnionTypes::{
+    UnrestrictedDoubleOrCSSNumericValue as ComputedTime, UnrestrictedDoubleOrString,
+};
+use crate::dom::cssunitvalue::CSSUnitValue;
 
 /// <https://drafts.csswg.org/web-animations-1/#animationeffect>
 #[dom_struct]
@@ -191,6 +194,29 @@ impl AnimationEffect {
     pub(crate) fn interval_end(&self) -> f64 {
         let timing = self.specified_timing_properties.borrow();
         (timing.end_time() - *timing.start_delay).clamp(0., timing.active_duration())
+    }
+
+    // Sampling a frame must not allocate the typed JavaScript timing dictionary.
+    pub(crate) fn sample_progress(&self) -> Option<f64> {
+        let animation = self.animation.get()?;
+        let time = animation.local_time()?;
+        self.specified_timing_properties
+            .borrow()
+            .sample(time, animation.effective_rate() < 0.)
+            .map(|(_, progress)| *progress)
+    }
+
+    fn computed_time(&self, cx: &mut JSContext, time: f64) -> ComputedTime {
+        if let Some(percent) = self
+            .animation
+            .get()
+            .and_then(|a| a.percent_time(time))
+            .and_then(Finite::new)
+        {
+            let unit = CSSUnitValue::new(cx, &self.window, None, percent, "percent");
+            return ComputedTime::CSSNumericValue(script_bindings::root::DomRoot::upcast(unit));
+        }
+        ComputedTime::UnrestrictedDouble(time)
     }
 
     pub(crate) fn end_time(&self) -> f64 {
@@ -371,7 +397,7 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animationeffect-getcomputedtiming>
-    fn GetComputedTiming(&self) -> ComputedEffectTiming {
+    fn GetComputedTiming(&self, cx: &mut JSContext) -> ComputedEffectTiming<crate::DomTypeHolder> {
         // > Returns the calculated timing properties for this animation effect.
         let specified_timing_properties = self.specified_timing_properties.borrow();
 
@@ -406,27 +432,33 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
                     .is_some_and(|animation| animation.effective_rate() < 0.),
             )
         });
-        ComputedEffectTiming {
-            parent: EffectTiming {
-                delay: specified_timing_properties.start_delay,
-                direction: specified_timing_properties.playback_direction,
-                duration: UnrestrictedDoubleOrString::UnrestrictedDouble(computed_duration),
-                easing: specified_timing_properties
-                    .easing_function
-                    .to_css_string()
-                    .into(),
-                endDelay: specified_timing_properties.end_delay,
-                fill: computed_fill_mode,
-                iterationStart: specified_timing_properties.iteration_start,
-                iterations: specified_timing_properties.iteration_count,
-            },
+        let end = specified_timing_properties.end_time();
+        let active = specified_timing_properties.active_duration();
+        let mut result = ComputedEffectTiming {
+            delay: specified_timing_properties.start_delay,
+            direction: specified_timing_properties.playback_direction,
+            duration: None,
+            easing: specified_timing_properties
+                .easing_function
+                .to_css_string()
+                .into(),
+            endDelay: specified_timing_properties.end_delay,
+            fill: computed_fill_mode,
+            iterationStart: specified_timing_properties.iteration_start,
+            iterations: specified_timing_properties.iteration_count,
             startTime: Some(Finite::wrap(0.)),
-            endTime: Some(specified_timing_properties.end_time()),
-            activeDuration: Some(specified_timing_properties.active_duration()),
-            localTime: Some(local_time),
+            endTime: None,
+            activeDuration: None,
+            localTime: None,
             progress: Some(sample.map(|(_, progress)| progress)),
             currentIteration: Some(sample.map(|(iteration, _)| iteration)),
-        }
+        };
+        drop(specified_timing_properties);
+        result.duration = Some(self.computed_time(cx, computed_duration));
+        result.endTime = Some(self.computed_time(cx, end));
+        result.activeDuration = Some(self.computed_time(cx, active));
+        result.localTime = Some(local_time.map(|time| self.computed_time(cx, *time)));
+        result
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animationeffect-updatetiming>

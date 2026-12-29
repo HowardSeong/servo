@@ -9,8 +9,10 @@ use crate::dom::animationplaybackevent::AnimationPlaybackEvent;
 use crate::dom::bindings::codegen::Bindings::AnimationPlaybackEventBinding::{
     AnimationPlaybackEventInit, AnimationPlaybackEventMethods,
 };
+use crate::dom::bindings::codegen::UnionTypes::DoubleOrCSSNumericValue as TimeValue;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::Dom;
+use crate::dom::cssunitvalue::CSSUnitValue;
 use crate::dom::document::AnimationFrameCallback;
 use crate::dom::keyframeeffect::KeyframeEffect;
 use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
@@ -24,7 +26,6 @@ use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::AnimationBinding::{
     AnimationPlayState, AnimationReplaceState,
 };
-use script_bindings::codegen::GenericBindings::AnimationEffectBinding::AnimationEffectMethods;
 use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::error::{Error, Fallible};
@@ -72,6 +73,8 @@ pub(crate) struct Animation {
     css_id: Cell<Option<u64>>,
     ignore_css_timeline: Cell<bool>,
     scroll_position: Cell<Option<f64>>,
+    scroll_origin: Cell<f64>,
+    scroll_span: Cell<f64>,
     #[no_trace]
     #[ignore_malloc_size_of = "Stylo"]
     attachment_range: DomRefCell<Option<style::animation::AttachmentRange>>,
@@ -98,6 +101,8 @@ impl Animation {
             css_id: Cell::new(None),
             ignore_css_timeline: Cell::new(false),
             scroll_position: Cell::new(None),
+            scroll_origin: Cell::new(0.),
+            scroll_span: Cell::new(100.),
             attachment_range: Default::default(),
             css_controlled: Cell::new(false),
             last_interval_end: Cell::new(0.),
@@ -191,8 +196,63 @@ impl Animation {
         if let Some(timeline) = self.timeline.get()
             && let Some(scroll) = timeline.downcast::<ScrollTimeline>()
         {
-            let range = self.attachment_range.borrow().clone();
-            self.scroll_position.set(scroll.position(cx, range.as_ref()));
+            let Some((offset, extent)) = scroll.geometry(cx) else {
+                self.scroll_position.set(None);
+                return;
+            };
+            let range = self.attachment_range.borrow();
+            if let Some(range) = range.as_ref() {
+                let (start, end) = range.bounds(extent);
+                self.scroll_origin.set(start / extent * 100.);
+                self.scroll_span.set((end - start) / extent * 100.);
+                self.scroll_position
+                    .set(Some(range.progress(offset, extent)));
+            } else {
+                self.scroll_origin.set(0.);
+                self.scroll_span.set(100.);
+                self.scroll_position.set(Some(offset / extent));
+            }
+        }
+    }
+
+    pub(crate) fn percent_time(&self, time: f64) -> Option<f64> {
+        self.uses_scroll_clock()
+            .then(|| time / self.end_time() * self.scroll_span.get())
+    }
+
+    fn expose_time(&self, cx: &mut JSContext, time: f64, start: bool) -> Option<TimeValue> {
+        if !self.uses_scroll_clock() {
+            return Finite::new(time).map(TimeValue::Double);
+        }
+        let origin = if start { self.scroll_origin.get() } else { 0. };
+        let percent = Finite::new(self.percent_time(time)? + origin)?;
+        let value = CSSUnitValue::new(cx, self.global().as_window(), None, percent, "percent");
+        Some(TimeValue::CSSNumericValue(
+            script_bindings::root::DomRoot::upcast(value),
+        ))
+    }
+
+    fn resolve_time(&self, value: TimeValue, start: bool) -> Fallible<Finite<f64>> {
+        let invalid = || Error::Type(c"Time unit is incompatible with this timeline".to_owned());
+        let scroll = self.uses_scroll_clock();
+        match value {
+            TimeValue::Double(time) if !scroll => Ok(time),
+            TimeValue::Double(_) => Err(invalid()),
+            TimeValue::CSSNumericValue(value) => {
+                let unit = value.downcast::<CSSUnitValue>().ok_or_else(invalid)?;
+                let scale = match (scroll, unit.unit()) {
+                    (true, "percent") => self.end_time() / self.scroll_span.get(),
+                    (false, "ms") => 1.,
+                    (false, "s") => 1000.,
+                    _ => return Err(invalid()),
+                };
+                let origin = if start && scroll {
+                    self.scroll_origin.get()
+                } else {
+                    0.
+                };
+                Finite::new((unit.number() - origin) * scale).ok_or_else(invalid)
+            },
         }
     }
 
@@ -275,7 +335,11 @@ impl Animation {
         if self.pending_play.get() && self.rate() != 0. {
             if self.uses_scroll_clock() && self.hold_time.get().is_none() {
                 // A new scroll-driven animation starts at the origin of its range.
-                self.start_time.set(Some(if self.rate() < 0. { self.end_time() } else { 0. }));
+                self.start_time.set(Some(if self.rate() < 0. {
+                    self.end_time()
+                } else {
+                    0.
+                }));
             } else if let (Some(now), Some(time)) = (self.timeline_time(), self.hold_time.get()) {
                 // Stylo already sampled the transition from its style-change time.
                 // Resolve the promise on this frame without restarting its clock.
@@ -295,6 +359,12 @@ impl Animation {
 
     fn play_state(&self) -> AnimationPlayState {
         let Some(time) = self.local_time() else {
+            if self.uses_scroll_clock()
+                && (self.start_time.get().is_some()
+                    || (self.has_pending_action() && self.pending_play.get()))
+            {
+                return AnimationPlayState::Running;
+            }
             return AnimationPlayState::Idle;
         };
         if self.has_pending_action() && !self.pending_play.get()
@@ -368,11 +438,7 @@ impl Animation {
         if let Some(effect) = self.associated_effect.get() {
             if let Some(keyframes) = effect.downcast::<KeyframeEffect>() {
                 let removed = self.ReplaceState() == AnimationReplaceState::Removed;
-                let progress = effect
-                    .GetComputedTiming()
-                    .progress
-                    .flatten()
-                    .map(|value| *value);
+                let progress = effect.sample_progress();
                 use script_bindings::codegen::GenericBindings::KeyframeEffectBinding::KeyframeEffectMethods;
                 if let Some(target) = keyframes.GetTarget() {
                     let current = self.local_time().is_some_and(|time| {
@@ -382,9 +448,11 @@ impl Animation {
                     target.update_relevant_animation(
                         cx.no_gc(),
                         self.order(),
-                        (!removed && (current || progress.is_some() ||
-                            (self.uses_scroll_clock() && self.start_time.get().is_some())))
-                            .then_some(self),
+                        (!removed
+                            && (current
+                                || progress.is_some()
+                                || (self.uses_scroll_clock() && self.start_time.get().is_some())))
+                        .then_some(self),
                     );
                 }
                 if self.css_id.get().is_none() || self.css_controlled.get() {
@@ -424,7 +492,7 @@ impl Animation {
             None,
             name.into(),
             &AnimationPlaybackEventInit {
-                currentTime: self.GetCurrentTime(),
+                currentTime: self.local_time().and_then(Finite::new),
                 timelineTime: self.timeline_time().and_then(Finite::new),
                 ..Default::default()
             },
@@ -656,11 +724,12 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         self.resample(cx);
     }
 
-    fn GetCurrentTime(&self) -> Option<Finite<f64>> {
-        self.local_time().and_then(Finite::new)
+    fn GetCurrentTime(&self, cx: &mut JSContext) -> Option<TimeValue> {
+        self.expose_time(cx, self.local_time()?, false)
     }
-    fn SetCurrentTime(&self, cx: &mut JSContext, time: Option<Finite<f64>>) -> Fallible<()> {
+    fn SetCurrentTime(&self, cx: &mut JSContext, time: Option<TimeValue>) -> Fallible<()> {
         if let Some(time) = time {
+            let time = self.resolve_time(time, false)?;
             self.take_css_control();
             self.seek_css(*time);
             self.seek(*time);
@@ -774,12 +843,17 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         }
         promise
     }
-    fn GetStartTime(&self) -> Option<Finite<f64>> {
-        self.start_time.get().and_then(Finite::new)
+    fn GetStartTime(&self, cx: &mut JSContext) -> Option<TimeValue> {
+        self.expose_time(cx, self.start_time.get()?, true)
     }
-    fn SetStartTime(&self, cx: &mut JSContext, time: Option<Finite<f64>>) {
+    fn SetStartTime(&self, cx: &mut JSContext, time: Option<TimeValue>) -> Fallible<()> {
+        self.sample_clock(cx);
+        let time = time
+            .map(|value| self.resolve_time(value, true))
+            .transpose()?;
         self.take_css_control();
         let previous = self.local_time();
+        self.commit_rate();
         if (self.play_state() == AnimationPlayState::Paused) == time.is_some() {
             self.ignore_css_play_state.set(true);
         }
@@ -791,6 +865,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
             self.seek_css(time);
         }
         self.resample(cx);
+        Ok(())
     }
     fn Play(&self, cx: &mut JSContext) -> Fallible<()> {
         let rate = self.effective_rate();
@@ -821,11 +896,12 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         if self.uses_scroll_clock() && time.is_none() {
             self.hold_time.set(None);
         } else {
-            self.hold_time.set(Some(time.unwrap_or(if rate < 0. && end.is_finite() {
-                end
-            } else {
-                0.
-            })));
+            self.hold_time
+                .set(Some(time.unwrap_or(if rate < 0. && end.is_finite() {
+                    end
+                } else {
+                    0.
+                })));
         }
         self.start_time.set(None);
         self.take_css_control();

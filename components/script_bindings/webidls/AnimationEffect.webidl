@@ -40,11 +40,20 @@ enum FillMode { "none", "forwards", "backwards", "both", "auto" };
 enum PlaybackDirection { "normal", "reverse", "alternate", "alternate-reverse" };
 
 // https://drafts.csswg.org/web-animations-1/#the-computedeffecttiming-dictionary
-dictionary ComputedEffectTiming : EffectTiming {
+typedef (unrestricted double or CSSNumericValue) ComputedAnimationTime;
+dictionary ComputedEffectTiming {
+  double delay = 0;
+  double endDelay = 0;
+  FillMode fill = "auto";
+  double iterationStart = 0.0;
+  unrestricted double iterations = 1.0;
+  ComputedAnimationTime duration;
+  PlaybackDirection direction = "normal";
+  DOMString easing = "linear";
   double               startTime;
-  unrestricted double  endTime;
-  unrestricted double  activeDuration;
-  double?              localTime;
+  ComputedAnimationTime endTime;
+  ComputedAnimationTime activeDuration;
+  ComputedAnimationTime? localTime;
   double?              progress;
   unrestricted double? currentIteration;
 };

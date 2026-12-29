@@ -22,7 +22,102 @@ use crate::dom::worklet::Worklet;
 #[expect(clippy::upper_case_acronyms)]
 pub(crate) struct CSS {}
 
+// Keep constructor validation and the namespace factories on the same unit list.
+macro_rules! css_units {
+    ($callback:ident) => {
+        $callback! {
+            Number => "number",
+            Percent => "percent",
+            Cap => "cap",
+            Ch => "ch",
+            Em => "em",
+            Ex => "ex",
+            Ic => "ic",
+            Lh => "lh",
+            Rcap => "rcap",
+            Rch => "rch",
+            Rem => "rem",
+            Rex => "rex",
+            Ric => "ric",
+            Rlh => "rlh",
+            Vw => "vw",
+            Vh => "vh",
+            Vi => "vi",
+            Vb => "vb",
+            Vmin => "vmin",
+            Vmax => "vmax",
+            Svw => "svw",
+            Svh => "svh",
+            Svi => "svi",
+            Svb => "svb",
+            Svmin => "svmin",
+            Svmax => "svmax",
+            Lvw => "lvw",
+            Lvh => "lvh",
+            Lvi => "lvi",
+            Lvb => "lvb",
+            Lvmin => "lvmin",
+            Lvmax => "lvmax",
+            Dvw => "dvw",
+            Dvh => "dvh",
+            Dvi => "dvi",
+            Dvb => "dvb",
+            Dvmin => "dvmin",
+            Dvmax => "dvmax",
+            Cqw => "cqw",
+            Cqh => "cqh",
+            Cqi => "cqi",
+            Cqb => "cqb",
+            Cqmin => "cqmin",
+            Cqmax => "cqmax",
+            Cm => "cm",
+            Mm => "mm",
+            Q => "q",
+            In => "in",
+            Pt => "pt",
+            Pc => "pc",
+            Px => "px",
+            Deg => "deg",
+            Grad => "grad",
+            Rad => "rad",
+            Turn => "turn",
+            S => "s",
+            Ms => "ms",
+            Hz => "hz",
+            KHz => "khz",
+            Dpi => "dpi",
+            Dpcm => "dpcm",
+            Dppx => "dppx",
+            Fr => "fr",
+        }
+    };
+}
+
+macro_rules! valid_unit {
+    ($($method:ident => $unit:literal),+ $(,)?) => {
+        pub(super) fn is_valid_unit(unit: &str) -> bool {
+            matches!(unit, $($unit)|+)
+        }
+    };
+}
+
+css_units!(valid_unit);
+
+macro_rules! numeric_factories {
+    ($($method:ident => $unit:literal),+ $(,)?) => {
+        $(fn $method(
+            cx: &mut JSContext,
+            window: &Window,
+            value: script_bindings::num::Finite<f64>,
+        ) -> DomRoot<super::cssunitvalue::CSSUnitValue> {
+            super::cssunitvalue::CSSUnitValue::new(cx, window, None, value, $unit)
+        })+
+    };
+}
+
 impl CSSMethods<crate::DomTypeHolder> for CSS {
+    css_units!(numeric_factories);
+
     /// <https://drafts.csswg.org/cssom/#the-css.escape()-method>
     fn Escape(_: &Window, ident: DOMString) -> Fallible<DOMString> {
         let mut escaped = String::new();
@@ -85,11 +180,11 @@ impl CSSMethods<crate::DomTypeHolder> for CSS {
         );
         Err(match result {
             SuccessfullyRegistered => return Ok(()),
-            InvalidName |
-            InvalidSyntax |
-            InvalidInitialValue |
-            NoInitialValue |
-            InitialValueNotComputationallyIndependent => Error::Syntax(Some(
+            InvalidName
+            | InvalidSyntax
+            | InvalidInitialValue
+            | NoInitialValue
+            | InitialValueNotComputationallyIndependent => Error::Syntax(Some(
                 "CSS property value is not computationally independent".into(),
             )),
             AlreadyRegistered => {

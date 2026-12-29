@@ -2,6 +2,11 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use crate::dom::bindings::codegen::Bindings::CSSBinding::CSSMethods;
+use crate::dom::bindings::error::{Error, Fallible};
+use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::str::USVString;
+use crate::dom::window::Window;
 use cssparser::Parser;
 use dom_struct::dom_struct;
 use js::context::JSContext;
@@ -20,7 +25,7 @@ pub(crate) struct CSSStyleValue {
 }
 
 impl CSSStyleValue {
-    fn new_inherited(value: String) -> CSSStyleValue {
+    pub(super) fn new_inherited(value: String) -> CSSStyleValue {
         CSSStyleValue {
             reflector: Reflector::new(),
             value,
@@ -37,8 +42,31 @@ impl CSSStyleValue {
 }
 
 impl CSSStyleValueMethods<crate::DomTypeHolder> for CSSStyleValue {
+    fn Parse(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        property: USVString,
+        text: USVString,
+    ) -> Fallible<DomRoot<Self>> {
+        let window = global
+            .downcast::<Window>()
+            .ok_or(Error::InvalidState(None))?;
+        if !super::css::CSS::Supports(window, property.0.clone().into(), text.0.clone().into()) {
+            return Err(Error::Type(c"Invalid CSS declaration".to_owned()));
+        }
+        if !property.0.starts_with("--")
+            && let Some(unit) = super::cssunitvalue::CSSUnitValue::parse_unit(cx, window, &text.0)
+        {
+            return Ok(DomRoot::upcast(unit));
+        }
+        Ok(Self::new(cx, global, text.0))
+    }
+
     /// <https://drafts.css-houdini.org/css-typed-om-1/#CSSStyleValue-stringification-behavior>
     fn Stringifier(&self) -> DOMString {
+        if let Some(unit) = self.downcast::<super::cssunitvalue::CSSUnitValue>() {
+            return unit.serialize();
+        }
         DOMString::from(&*self.value)
     }
 }

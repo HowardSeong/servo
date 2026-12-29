@@ -5,5 +5,6 @@
 // https://drafts.csswg.org/web-animations-1/#animationtimeline
 [Exposed=Window]
 interface AnimationTimeline {
-  readonly attribute double? currentTime;
+  readonly attribute CSSNumberish? currentTime;
+  readonly attribute CSSNumberish? duration;
 };

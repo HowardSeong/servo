@@ -43,7 +43,11 @@ fn named_axis(element: &Element, name: &TimelineName) -> Option<Axis> {
 
 fn scopes_name(element: &Element, name: &TimelineName) -> bool {
     element.style_without_reflow().is_some_and(|style| {
-        style.get_ui().timeline_scope.value.includes(name.value.atom())
+        style
+            .get_ui()
+            .timeline_scope
+            .value
+            .includes(name.value.atom())
     })
 }
 
@@ -52,7 +56,10 @@ fn resolve_name(element: &Element, name: &TimelineName) -> Option<(DomRoot<Eleme
         return None;
     }
     let mut scope = None;
-    for node in element.upcast::<Node>().inclusive_ancestors(ShadowIncluding::No) {
+    for node in element
+        .upcast::<Node>()
+        .inclusive_ancestors(ShadowIncluding::No)
+    {
         if let Some(ancestor) = node.downcast::<Element>() {
             // Prefer an ancestor declaration even if more sources exist in the scope.
             if let Some(axis) = named_axis(ancestor, name) {
@@ -128,7 +135,27 @@ pub(crate) fn progress(
     axis: ScrollAxis,
     attachment: Option<&style::animation::AttachmentRange>,
 ) -> Option<f64> {
-    let vertical = source.style_without_reflow()?.writing_mode.is_vertical();
+    let (offset, extent) = geometry(cx, source, axis)?;
+    Some(match attachment {
+        Some(attachment) => attachment.progress(offset, extent),
+        None => offset / extent,
+    })
+}
+
+fn geometry(cx: &mut JSContext, source: &Element, axis: ScrollAxis) -> Option<(f64, f64)> {
+    let vertical = source.style(cx)?.writing_mode.is_vertical();
+    // A viewport scroller can have visible overflow. A regular element with
+    // visible overflow has no scroll timeline even if its content is larger.
+    if !source.establishes_scroll_container_without_reflow()
+        && source
+            .upcast::<Node>()
+            .owner_doc()
+            .GetScrollingElement(cx)
+            .as_deref()
+            != Some(source)
+    {
+        return None;
+    }
     let horizontal = match axis {
         ScrollAxis::X => true,
         ScrollAxis::Y => false,
@@ -150,11 +177,7 @@ pub(crate) fn progress(
         return None;
     }
     let extent = f64::from(range);
-    let offset = offset.abs().min(extent);
-    Some(match attachment {
-        Some(attachment) => attachment.progress(offset, extent),
-        None => offset / extent,
-    })
+    Some((offset.abs().min(extent), extent))
 }
 
 impl ScrollTimeline {
@@ -179,6 +202,10 @@ impl ScrollTimeline {
 
     pub(crate) fn matches(&self, source: &Element, axis: ScrollAxis) -> bool {
         self.axis == axis && self.source.as_deref() == Some(source)
+    }
+
+    pub(crate) fn geometry(&self, cx: &mut JSContext) -> Option<(f64, f64)> {
+        geometry(cx, self.source.as_deref()?, self.axis)
     }
 
     pub(crate) fn position(

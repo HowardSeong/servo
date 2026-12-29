@@ -4,6 +4,13 @@
 
 use std::cell::Cell;
 
+use crate::dom::bindings::codegen::UnionTypes::DoubleOrCSSNumericValue as TimeValue;
+use crate::dom::bindings::reflector::DomGlobal;
+use crate::dom::cssunitvalue::CSSUnitValue;
+use crate::dom::scrolltimeline::ScrollTimeline;
+use js::context::JSContext;
+use script_bindings::inheritance::Castable;
+
 use dom_struct::dom_struct;
 use script_bindings::num::Finite;
 use script_bindings::reflector::Reflector;
@@ -59,7 +66,29 @@ impl AnimationTimeline {
 
 impl AnimationTimelineMethods<crate::DomTypeHolder> for AnimationTimeline {
     /// <https://drafts.csswg.org/web-animations-1/#dom-animationtimeline-currenttime>
-    fn GetCurrentTime(&self) -> Option<Finite<f64>> {
-        Finite::new(self.current_time_in_seconds() * 1000.0)
+    fn GetCurrentTime(&self, cx: &mut JSContext) -> Option<TimeValue> {
+        if let Some(scroll) = self.downcast::<ScrollTimeline>() {
+            let percent = Finite::new(scroll.position(cx, None)? * 100.)?;
+            let value = CSSUnitValue::new(cx, self.global().as_window(), None, percent, "percent");
+            return Some(TimeValue::CSSNumericValue(
+                script_bindings::root::DomRoot::upcast(value),
+            ));
+        }
+        Finite::new(self.current_time_in_seconds() * 1000.0).map(TimeValue::Double)
+    }
+
+    /// <https://drafts.csswg.org/web-animations-2/#dom-animationtimeline-duration>
+    fn GetDuration(&self, cx: &mut JSContext) -> Option<TimeValue> {
+        self.downcast::<ScrollTimeline>()?;
+        let value = CSSUnitValue::new(
+            cx,
+            self.global().as_window(),
+            None,
+            Finite::wrap(100.),
+            "percent",
+        );
+        Some(TimeValue::CSSNumericValue(
+            script_bindings::root::DomRoot::upcast(value),
+        ))
     }
 }
