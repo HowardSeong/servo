@@ -190,6 +190,7 @@ impl SVGTextContentElement {
 
 #[derive(MallocSizeOf)]
 pub(crate) struct TextUnit {
+    pub(crate) code_unit: u16,
     pub(crate) advance: f32,
     pub(crate) cell: Option<GlyphCell>,
 }
@@ -227,19 +228,30 @@ impl GlyphCell {
         ]
     }
 
+    pub(crate) fn corners(self, caret_end: Option<bool>) -> [[f64; 2]; 4] {
+        let (start, end) = match caret_end {
+            Some(end) if end != self.rtl => (self.advance, self.advance),
+            Some(_) => (0.0, 0.0),
+            None => (0.0, self.advance),
+        };
+        [
+            self.point(start, -self.ascent),
+            self.point(end, -self.ascent),
+            self.point(start, -self.descent),
+            self.point(end, -self.descent),
+        ]
+    }
+
     fn extent(self) -> [f64; 4] {
         let mut left = f64::INFINITY;
         let mut top = f64::INFINITY;
         let mut right = f64::NEG_INFINITY;
         let mut bottom = f64::NEG_INFINITY;
-        for x in [0.0, self.advance] {
-            for y in [-self.ascent, -self.descent] {
-                let [x, y] = self.point(x, y);
-                left = left.min(x);
-                top = top.min(y);
-                right = right.max(x);
-                bottom = bottom.max(y);
-            }
+        for [x, y] in self.corners(None) {
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x);
+            bottom = bottom.max(y);
         }
         [left, top, right - left, bottom - top]
     }

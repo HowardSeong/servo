@@ -20,6 +20,8 @@ use crate::dom::bindings::codegen::Bindings::SVGLengthBinding::SVGLengthMethods;
 use crate::dom::bindings::codegen::Bindings::SVGUseElementBinding::SVGUseElementMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
+use crate::dom::characterdata::CharacterData;
+use crate::dom::text::Text;
 use crate::dom::element::Element;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeTraits};
@@ -233,10 +235,12 @@ impl SVGSVGElement {
                     // Each ancestor covers a contiguous range in logical order.
                     // Store the advances once, even for deeply nested tspans.
                     let text_start = text_units.len();
+                    let mut source = text.chunks().iter().flat_map(|chunk| chunk.text().encode_utf16());
                     for span in text.layouted() {
                         let start = text_units.len();
                         text_units.extend(span.advances.iter().map(|&advance| TextUnit {
                             advance,
+                            code_unit: source.next().unwrap_or_default(),
                             cell: None,
                         }));
                         for cell in &span.cells {
@@ -419,6 +423,82 @@ impl SVGSVGElement {
         let geometry = cache.as_ref()?;
         let &(start, end) = geometry.text_ranges.get(&node.to_opaque().0)?;
         Some(measure(&geometry.text_units[start..end]))
+    }
+
+    /// Match DOM offsets to the logical UTF-16 stream after SVG whitespace
+    /// processing. Nested spans already have absolute ranges in that stream.
+    pub(crate) fn text_range_rect(
+        &self,
+        cx: &mut JSContext,
+        node: &Node,
+        start: u32,
+        end: u32,
+    ) -> Option<Rect<Au, CSSPixel>> {
+        let parent = node.GetParentNode()?;
+        let transform = self.graphics_transform(cx, &parent, true)?;
+        let cache = self.graphics_bounds.borrow();
+        let geometry = cache.as_ref()?;
+        let &(mut cursor, limit) = geometry.text_ranges.get(&parent.to_opaque().0)?;
+        let units = &geometry.text_units[..limit];
+        for child in parent.children() {
+            if let Some(&(_, after)) = geometry.text_ranges.get(&child.to_opaque().0) {
+                cursor = after;
+                continue;
+            }
+            let Some(text) = child.downcast::<Text>() else {
+                continue;
+            };
+            let data = text.upcast::<CharacterData>().data();
+            let selected = &*child == node;
+            let mut first = cursor;
+            for (index, value) in data.encode_utf16().enumerate() {
+                if selected && index == end as usize {
+                    break;
+                }
+                let normalized = match value {
+                    9 | 10 | 13 => 32,
+                    other => other,
+                };
+                if units.get(cursor).is_some_and(|unit| unit.code_unit == normalized) {
+                    cursor += 1;
+                } else if normalized != 32 {
+                    return None;
+                }
+                if selected && index < start as usize {
+                    first = cursor;
+                }
+            }
+            if !selected {
+                continue;
+            }
+            let (range, caret) = if first < cursor {
+                (first..cursor, None)
+            } else if start != end {
+                return None;
+            } else if cursor < limit {
+                (cursor..cursor + 1, Some(false))
+            } else {
+                (cursor.checked_sub(1)?..cursor, Some(true))
+            };
+            let mut left = f64::INFINITY;
+            let mut top = f64::INFINITY;
+            let mut right = f64::NEG_INFINITY;
+            let mut bottom = f64::NEG_INFINITY;
+            for cell in units.get(range)?.iter().filter_map(|unit| unit.cell) {
+                for [x, y] in cell.corners(caret) {
+                    let point = transform.transform_point2d(Point2D::new(x, y))?;
+                    left = left.min(point.x);
+                    top = top.min(point.y);
+                    right = right.max(point.x);
+                    bottom = bottom.max(point.y);
+                }
+            }
+            return left.is_finite().then(|| Rect::new(
+                Point2D::new(Au::from_f64_px(left), Au::from_f64_px(top)),
+                Size2D::new(Au::from_f64_px(right - left), Au::from_f64_px(bottom - top)),
+            ));
+        }
+        None
     }
 
     fn graphics_rect(

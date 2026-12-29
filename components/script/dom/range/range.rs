@@ -393,6 +393,16 @@ impl Range {
             let Some(data) = node.downcast::<CharacterData>() else {
                 return node.border_boxes(cx);
             };
+            if node.is::<Text>()
+                && let Some(parent) = node.GetParentNode()
+                && let Some(svg) = parent.outer_svg_viewport()
+            {
+                let from = if node == &*start { self.start_offset() } else { 0 };
+                let to = if node == &*end { self.end_offset() } else { data.Length() };
+                if let Some(rect) = svg.text_range_rect(cx, node, from, to) {
+                    return vec![rect];
+                }
+            }
             let range = {
                 let text = data.data();
                 let start_offset = (node == &*start)
