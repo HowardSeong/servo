@@ -113,6 +113,43 @@ enum StepDirection {
     Down,
 }
 
+/// An input's allowed values are offsets from the step base. Compare
+/// positions in step units so tolerance does not grow with the value.
+pub(crate) struct InputStep {
+    base: f64,
+    step: f64,
+    tolerance: f64,
+}
+
+impl InputStep {
+    pub(crate) fn position(&self, value: f64) -> f64 {
+        let position = (value - self.base) / self.step;
+        let nearest = position.round();
+        if (position - nearest).abs() <= self.tolerance {
+            nearest
+        } else {
+            position
+        }
+    }
+
+    pub(crate) fn value_at(&self, index: f64) -> f64 {
+        let value = index.mul_add(self.step, self.base);
+        if value.fract() == 0.0 || !value.is_finite() {
+            return value;
+        }
+        // Round only results of stepping, never a script-provided value.
+        // The sum cannot need more fractional digits than its operands.
+        let places = |number: f64| {
+            number
+                .to_string()
+                .split_once('.')
+                .map_or(0, |(_, fraction)| fraction.len())
+        };
+        let precision = places(self.base).max(places(self.step));
+        format!("{value:.precision$}").parse().unwrap_or(value)
+    }
+}
+
 #[dom_struct]
 pub(crate) struct HTMLInputElement {
     htmlelement: HTMLElement,
@@ -171,7 +208,6 @@ static DEFAULT_INPUT_SIZE: u32 = 20;
 static DEFAULT_MAX_LENGTH: i32 = -1;
 static DEFAULT_MIN_LENGTH: i32 = -1;
 
-#[expect(non_snake_case)]
 impl HTMLInputElement {
     fn new_inherited(
         local_name: LocalName,
@@ -549,34 +585,31 @@ impl HTMLInputElement {
             .or_else(|| self.default_maximum())
     }
 
-    /// when allowed_value_step and minimum both exist, this is the smallest
-    /// value >= minimum that lies on an integer step
-    pub(crate) fn stepped_minimum(&self) -> Option<f64> {
-        match (self.minimum(), self.allowed_value_step()) {
-            (Some(min), Some(allowed_step)) => {
-                let step_base = self.step_base();
-                // how many steps is min from step_base?
-                let nsteps = (min - step_base) / allowed_step;
-                // count that many integer steps, rounded +, from step_base
-                Some(step_base + (allowed_step * nsteps.ceil()))
+    pub(crate) fn input_step(&self) -> Option<InputStep> {
+        Some(InputStep {
+            step: self.allowed_value_step()?,
+            base: self.step_base(),
+            // Floating-point controls permit half a single-precision ULP
+            // in step units. Dates and times use integral calendar units.
+            tolerance: if matches!(
+                *self.input_type(),
+                InputType::Number(_) | InputType::Range(_)
+            ) {
+                f64::from(f32::EPSILON) / 2.0
+            } else {
+                0.0
             },
-            (_, _) => None,
-        }
+        })
     }
 
-    /// when allowed_value_step and maximum both exist, this is the smallest
-    /// value <= maximum that lies on an integer step
+    pub(crate) fn stepped_minimum(&self) -> Option<f64> {
+        let grid = self.input_step()?;
+        Some(grid.value_at(grid.position(self.minimum()?).ceil()))
+    }
+
     pub(crate) fn stepped_maximum(&self) -> Option<f64> {
-        match (self.maximum(), self.allowed_value_step()) {
-            (Some(max), Some(allowed_step)) => {
-                let step_base = self.step_base();
-                // how many steps is max from step_base?
-                let nsteps = (max - step_base) / allowed_step;
-                // count that many integer steps, rounded -, from step_base
-                Some(step_base + (allowed_step * nsteps.floor()))
-            },
-            (_, _) => None,
-        }
+        let grid = self.input_step()?;
+        Some(grid.value_at(grid.position(self.maximum()?).floor()))
     }
 
     /// <https://html.spec.whatwg.org/multipage#concept-input-min-default>
@@ -686,10 +719,9 @@ impl HTMLInputElement {
                 "Input element does not implement `stepDown()` or `stepUp()`".into(),
             )));
         }
-        let step_base = self.step_base();
 
         // Step 2. If the element has no allowed value step, then throw an "InvalidStateError" DOMException.
-        let Some(allowed_value_step) = self.allowed_value_step() else {
+        let Some(grid) = self.input_step() else {
             return Err(Error::InvalidState(Some(
                 "Input element does not have a value step".into(),
             )));
@@ -714,80 +746,45 @@ impl HTMLInputElement {
             }
         }
 
-        // Step 5. If applying the algorithm to convert a string to a number to the string given
-        // by the element's value does not result in an error, then let value be the result of
-        // that algorithm. Otherwise, let value be zero.
-        let mut value: f64 = self
-            .convert_string_to_number(&self.Value().str())
-            .unwrap_or(0.0);
-
-        // Step 6. Let valueBeforeStepping be value.
-        let valueBeforeStepping = value;
-
-        // Step 7. If value subtracted from the step base is not an integral multiple of the allowed value step,
-        // then set value to the nearest value that, when subtracted from the step base, is an integral multiple
-        // of the allowed value step, and that is less than value if the method invoked was the stepDown() method,
-        // and more than value otherwise.
-        if (value - step_base) % allowed_value_step != 0.0 {
-            value = match dir {
-                StepDirection::Down =>
-                // step down a fractional step to be on a step multiple
-                {
-                    let intervals_from_base = ((value - step_base) / allowed_value_step).floor();
-                    intervals_from_base * allowed_value_step + step_base
-                },
-                StepDirection::Up =>
-                // step up a fractional step to be on a step multiple
-                {
-                    let intervals_from_base = ((value - step_base) / allowed_value_step).ceil();
-                    intervals_from_base * allowed_value_step + step_base
-                },
-            };
-        }
-        // Otherwise (value subtracted from the step base is an integral multiple of the allowed value step):
-        else {
-            // Step 7.1 Let n be the argument.
-            // Step 7.2 Let delta be the allowed value step multiplied by n.
-            // Step 7.3 If the method invoked was the stepDown() method, negate delta.
-            // Step 7.4 Let value be the result of adding delta to value.
-            value += match dir {
-                StepDirection::Down => -f64::from(n) * allowed_value_step,
-                StepDirection::Up => f64::from(n) * allowed_value_step,
-            };
-        }
-
-        // Step 8. If the element has a minimum, and value is less than that minimum, then set value to the smallest
-        // value that, when subtracted from the step base, is an integral multiple of the allowed value step, and that
-        // is more than or equal to that minimum.
-        if let Some(min) = minimum &&
-            value < min
+        // An empty field starts at zero, but has no previous value to
+        // preserve if the nearest permitted value is in the other direction.
+        let previous = self.convert_string_to_number(&self.Value().str());
+        let mut count = match dir {
+            StepDirection::Down => -f64::from(n),
+            StepDirection::Up => f64::from(n),
+        };
+        let initial = previous.unwrap_or_default();
+        let mut position = grid.position(initial);
+        // Snapping an unaligned value consumes the first step. Only the
+        // remaining steps constrain the direction after bounds clamping.
+        let mut value = if count == 0.0 {
+            initial
+        } else {
+            if position.fract() != 0.0 {
+                position = if count > 0.0 {
+                    position.ceil()
+                } else {
+                    position.floor()
+                };
+                count -= count.signum();
+            }
+            grid.value_at(position + count)
+        };
+        if let Some(min) = minimum
+            && value < min
         {
             value = self.stepped_minimum().unwrap_or(value);
         }
-
-        // Step 9. If the element has a maximum, and value is greater than that maximum, then set value to the largest
-        // value that, when subtracted from the step base, is an integral multiple of the allowed value step, and that
-        // is less than or equal to that maximum.
-        if let Some(max) = maximum &&
-            value > max
+        if let Some(max) = maximum
+            && value > max
         {
             value = self.stepped_maximum().unwrap_or(value);
         }
-
-        // Step 10. If either the method invoked was the stepDown() method and value is greater than
-        // valueBeforeStepping, or the method invoked was the stepUp() method and value is less than
-        // valueBeforeStepping, then return.
-        match dir {
-            StepDirection::Down => {
-                if value > valueBeforeStepping {
-                    return Ok(());
-                }
-            },
-            StepDirection::Up => {
-                if value < valueBeforeStepping {
-                    return Ok(());
-                }
-            },
+        if !value.is_finite()
+            || previous
+                .is_some_and(|old| (count < 0.0 && value > old) || (count > 0.0 && value < old))
+        {
+            return Ok(());
         }
 
         // Step 11. Let value as string be the result of running the algorithm to convert a number to a string,
@@ -951,14 +948,10 @@ impl HTMLInputElement {
         }
 
         // https://html.spec.whatwg.org/multipage/#the-step-attribute%3Asuffering-from-a-step-mismatch
-        if let Some(step) = self.allowed_value_step() {
-            // TODO: Spec has some issues here, see https://github.com/whatwg/html/issues/5207.
-            // Chrome and Firefox parse values as decimals to get exact results,
-            // we probably should too.
-            let diff = (self.step_base() - value_as_number) % step / value_as_number;
-            if diff.abs() > 1e-12 {
-                failed_flags.insert(ValidationFlags::STEP_MISMATCH);
-            }
+        if let Some(grid) = self.input_step()
+            && grid.position(value_as_number).fract() != 0.0
+        {
+            failed_flags.insert(ValidationFlags::STEP_MISMATCH);
         }
 
         failed_flags

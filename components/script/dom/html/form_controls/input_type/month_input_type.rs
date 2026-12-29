@@ -1,7 +1,6 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
-use std::cmp::Ordering;
 
 use js::context::JSContext;
 use script_bindings::cell::DomRefCell;
@@ -50,14 +49,12 @@ impl SpecificInputType for MonthInputType {
         // > is as follows: Return a valid month string that represents the month
         // > that has input months between it and January 1970.
         let date = OffsetDateTime::UNIX_EPOCH;
-        let years = (input / 12.) as i32;
-        let year = date.year().checked_add(years)?;
-
-        let months = input as i32 - years.checked_mul(12)?;
-        let months = match months.cmp(&0) {
-            Ordering::Less => (12 - months) as u8,
-            Ordering::Equal | Ordering::Greater => months as u8,
-        } + 1;
+        let offset = input.round() as i32;
+        let year = date.year().checked_add(offset.div_euclid(12))?;
+        if year <= 0 {
+            return None;
+        }
+        let months = offset.rem_euclid(12) as u8 + 1;
 
         let date = date
             .replace_year(year)

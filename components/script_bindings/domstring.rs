@@ -798,7 +798,18 @@ impl TracedDOMString {
             // [tc39] Step 2: If x is either +0 or -0, return "0".
             let parsed_value = if val.is_zero() { 0.0_f64 } else { val };
 
-            *self.0.borrow_mut() = DOMStringType::Rust(parsed_value.to_string());
+            let representation =
+                if parsed_value != 0.0 && !(1e-6..1e21).contains(&parsed_value.abs()) {
+                    let scientific = format!("{parsed_value:e}");
+                    if parsed_value.abs() >= 1e21 {
+                        scientific.replace('e', "e+")
+                    } else {
+                        scientific
+                    }
+                } else {
+                    parsed_value.to_string()
+                };
+            *self.0.borrow_mut() = DOMStringType::Rust(representation);
         }
     }
 

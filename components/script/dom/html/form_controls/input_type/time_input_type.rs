@@ -40,9 +40,23 @@ impl SpecificInputType for TimeInputType {
 
     /// <https://html.spec.whatwg.org/multipage/#time-state-(type=time):concept-input-value-string-number>
     fn convert_number_to_string(&self, input: f64) -> Option<DOMString> {
-        OffsetDateTime::from_unix_timestamp_nanos((input * 1e6) as i128)
-            .ok()
-            .map(|value| value.to_time_string().into())
+        // Reduce before converting to a timestamp. A time of day has no
+        // calendar range limit, even when the input spans many millennia.
+        let millis = input.rem_euclid(86_400_000.0).floor() as i128 % 86_400_000;
+        let time = OffsetDateTime::from_unix_timestamp_nanos(millis * 1_000_000).ok()?;
+        if time.millisecond() == 0 {
+            return Some(time.to_time_string().into());
+        }
+        Some(
+            format!(
+                "{:02}:{:02}:{:02}.{:03}",
+                time.hour(),
+                time.minute(),
+                time.second(),
+                time.millisecond()
+            )
+            .into(),
+        )
     }
 
     /// <https://html.spec.whatwg.org/multipage/#time-state-(type=time):concept-input-value-string-date>

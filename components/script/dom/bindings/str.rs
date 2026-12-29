@@ -203,7 +203,8 @@ impl ToInputValueString for OffsetDateTime {
                 self.second(),
                 self.millisecond()
             )
-            .trim_end_matches(['.', '0'])
+            .trim_end_matches('0')
+            .trim_end_matches('.')
             .to_owned()
         }
     }

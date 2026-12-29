@@ -208,18 +208,14 @@ impl SpecificInputType for RangeInputType {
                 fval = min;
             }
             // https://html.spec.whatwg.org/multipage/#range-state-(type=range):suffering-from-a-step-mismatch
-            // Spec does not describe this in a way that lends itself to
-            // reproducible handling of floating-point rounding;
-            // Servo may fail a WPT test because .1 * 6 == 6.000000000000001
-            if let Some(allowed_value_step) = input.allowed_value_step() {
-                let step_base = input.step_base();
-                let steps_from_base = (fval - step_base) / allowed_value_step;
+            if let Some(grid) = input.input_step() {
+                let steps_from_base = grid.position(fval);
                 if steps_from_base.fract() != 0.0 {
                     // not an integer number of steps, there's a mismatch
                     // round the number of steps...
                     let int_steps = round_halves_positive(steps_from_base);
                     // and snap the value to that rounded value...
-                    fval = int_steps * allowed_value_step + step_base;
+                    fval = grid.value_at(int_steps);
 
                     // but if after snapping we're now outside min..max
                     // we have to adjust! (adjusting to min last because
