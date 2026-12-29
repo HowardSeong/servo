@@ -125,7 +125,7 @@ impl SVGElement {
     // Filter primitives, gradients and other SVG descendants may change
     // without generating CSS style damage. Invalidate the enclosing image
     // for those changes too. Detached serialization copies have no cache.
-    fn invalidate_enclosing_images(&self, no_gc: &NoGC) {
+    pub(super) fn invalidate_enclosing_images(&self, no_gc: &NoGC) {
         let node = self.upcast::<Node>();
         if !node.is_connected() {
             return;

@@ -247,7 +247,7 @@ impl SVGSVGElement {
         cx: &mut JSContext,
         size: Option<Size2D<Au, CSSPixel>>,
     ) -> Option<GraphicsBounds> {
-        let copy = self.image_copy(cx)?;
+        let copy = self.image_copy(cx, false)?;
         let root = copy.downcast::<Element>()?;
         if let Some(size) = size {
             for (name, value) in [

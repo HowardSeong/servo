@@ -116,7 +116,7 @@ impl SVGSVGElement {
         )
     }
 
-    fn image_copy(&self, cx: &mut JSContext) -> Option<DomRoot<Node>> {
+    fn image_copy(&self, cx: &mut JSContext, for_paint: bool) -> Option<DomRoot<Node>> {
         let document_fragment = self.owner_document().CreateDocumentFragment(cx);
         let cloned_node = Node::clone(
             cx,
@@ -134,14 +134,14 @@ impl SVGSVGElement {
             return None;
         }
         self.uses_text_fonts.set(false);
-        self.resolve_document_context(cx, &cloned_node);
+        self.resolve_document_context(cx, &cloned_node, for_paint);
         self.process_use_elements(cx, &cloned_node);
         Some(cloned_node)
     }
 
     /// Returns whether layout must consume a new serialization result.
     pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut JSContext) -> bool {
-        let Some(cloned_node) = self.image_copy(cx) else {
+        let Some(cloned_node) = self.image_copy(cx, true) else {
             *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
             return true;
         };
@@ -206,7 +206,7 @@ impl SVGSVGElement {
     // The standalone SVG rasterizer cannot see custom properties
     // inherited from the embedding document. Keep the live attributes
     // intact and materialize their computed values on the image copy.
-    fn resolve_document_context(&self, cx: &mut JSContext, copy: &Node) {
+    fn resolve_document_context(&self, cx: &mut JSContext, copy: &Node, for_paint: bool) {
         let document = self.owner_document();
         let original = self.upcast::<Node>().traverse_preorder(ShadowIncluding::No);
         for (source, target) in original.zip(copy.traverse_preorder(ShadowIncluding::No)) {
@@ -217,6 +217,11 @@ impl SVGSVGElement {
             let Some(target) = target.downcast::<Element>() else {
                 continue;
             };
+            if let Some(image) =
+                source.downcast::<crate::dom::svg::svgimageelement::SVGImageElement>()
+            {
+                image.resolve_image_copy(cx, target, for_paint);
+            }
             if matches!(&**source.local_name(), "text" | "tspan" | "textPath") {
                 self.request_text_fonts(source);
                 // The standalone SVG has no access to stylesheets outside the

@@ -123,6 +123,7 @@ pub(crate) struct HTMLImageElement {
     current_request: AtomicRefCell<Box<ImageRequest>>,
     pending_request: DomRefCell<Option<Box<ImageRequest>>>,
     form_owner: MutNullableDom<HTMLFormElement>,
+    svg_owner: MutNullableDom<crate::dom::svg::svgimageelement::SVGImageElement>,
     source_set: DomRefCell<SourceSet>,
     /// <https://html.spec.whatwg.org/multipage/#concept-img-dimension-attribute-source>
     /// Always non-null after construction.
@@ -446,7 +447,18 @@ impl HTMLImageElement {
         self.process_image_that_finished_loading();
     }
 
+    pub(crate) fn set_svg_owner(
+        &self,
+        owner: Option<&crate::dom::svg::svgimageelement::SVGImageElement>,
+    ) {
+        self.svg_owner.set(owner);
+    }
+
     fn fire_event_including_host(&self, cx: &mut JSContext, event: Atom) {
+        if let Some(owner) = self.svg_owner.get() {
+            owner.image_finished(cx, self, event);
+            return;
+        }
         // https://html.spec.whatwg.org/multipage/#image-button-state-(type=image)
         // This is the case for an `<input type="image">` where in the shadow
         // tree of that `<input>` element we use an `<img>`
@@ -861,7 +873,7 @@ impl HTMLImageElement {
                     let has_src_attribute = this.upcast::<Element>().has_attribute(&local_name!("src"));
 
                     if has_src_attribute || this.uses_srcset_or_picture() {
-                        this.upcast::<EventTarget>().fire_event(cx, atom!("error"));
+                        this.fire_event_including_host(cx, atom!("error"));
                     }
                 }));
 
@@ -904,7 +916,7 @@ impl HTMLImageElement {
                     // Step 13.4.2. If maybe omit events is not set or previousURL is not equal to
                     // selected source, then fire an event named error at the img element.
                     // TODO: Add missing `maybe omit events` flag and previousURL.
-                    this.upcast::<EventTarget>().fire_event(cx, atom!("error"));
+                    this.fire_event_including_host(cx, atom!("error"));
                 }));
 
             // Step 13.5. Return.
@@ -1409,6 +1421,7 @@ impl HTMLImageElement {
             form_owner: Default::default(),
             generation: Default::default(),
             source_set: DomRefCell::new(SourceSet::new()),
+            svg_owner: Default::default(),
             dimension_attribute_source: Default::default(),
             last_selected_source: DomRefCell::new(None),
             image_decode_promises: DomRefCell::new(vec![]),
