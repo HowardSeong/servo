@@ -22,6 +22,7 @@ pub struct TaffyStyloStyle<'grid, T: Deref<Target = ComputedValues>> {
     pub style: T,
     pub vertical_mode: Option<style::logical_geometry::WritingMode>,
     pub measuring_inline: bool,
+    pub span_correction: taffy::Size<f32>,
     pub placed: Option<&'grid taffy::DetailedGridItemsInfo>,
     pub contribution: Option<&'grid crate::taffy::contributions::Contribution>,
     pub subgrid: Option<&'grid crate::taffy::subgrid::Subgrid>,
@@ -29,6 +30,55 @@ pub struct TaffyStyloStyle<'grid, T: Deref<Target = ComputedValues>> {
 }
 
 impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<'_, T> {
+    // Box alignment on a shared axis is always stretch. Map the
+    // parent's alignment axis into the child's own writing mode first.
+    fn inherits_axis(&self, inline: bool) -> bool {
+        if self.style.get_box().display.inside()
+            != style::values::specified::box_::DisplayInside::Grid
+        {
+            return false;
+        }
+        let orthogonal = self.vertical_mode.is_some() != self.style.writing_mode.is_vertical();
+        let position = self.style.get_position();
+        let template = if inline != orthogonal {
+            &position.grid_template_columns
+        } else {
+            &position.grid_template_rows
+        };
+        matches!(template, stylo::GenericGridTemplateComponent::Subgrid(_))
+    }
+
+    fn item_margins(&self) -> taffy::Rect<taffy::LengthPercentageAuto> {
+        let margin_styles = self.style.get_margin();
+        self.grid_sides(taffy::Rect {
+            left: convert::margin(&margin_styles.margin_left),
+            right: convert::margin(&margin_styles.margin_right),
+            top: convert::margin(&margin_styles.margin_top),
+            bottom: convert::margin(&margin_styles.margin_bottom),
+        })
+    }
+
+    pub(crate) fn applied_correction(&self, delta: taffy::Size<f32>) -> taffy::Size<f32> {
+        if delta == taffy::Size::ZERO {
+            return delta;
+        }
+        let sides = self.item_margins();
+        let amount = |side: taffy::LengthPercentageAuto, value| {
+            if matches!(
+                side.expand(),
+                taffy::ExpandedLengthPercentageAuto::Length(_)
+            ) {
+                value
+            } else {
+                0.
+            }
+        };
+        taffy::Size {
+            width: amount(sides.right, delta.width),
+            height: amount(sides.bottom, delta.height),
+        }
+    }
+
     fn grid_sides<U>(&self, sides: taffy::Rect<U>) -> taffy::Rect<U> {
         let Some(mode) = self.vertical_mode else {
             return sides;
@@ -52,6 +102,7 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<'_, T> {
             subgrid: None,
             vertical_mode: None,
             measuring_inline: false,
+            span_correction: taffy::Size::ZERO,
             placed: None,
             contribution: None,
             fragment_flags,
@@ -180,13 +231,19 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<'_,
         if let Some(item) = self.contribution {
             return item.margin;
         }
-        let margin_styles = self.style.get_margin();
-        self.grid_sides(taffy::Rect {
-            left: convert::margin(&margin_styles.margin_left),
-            right: convert::margin(&margin_styles.margin_right),
-            top: convert::margin(&margin_styles.margin_top),
-            bottom: convert::margin(&margin_styles.margin_bottom),
-        })
+        let mut sides = self.item_margins();
+        let correction = self.span_correction;
+        for (side, delta) in [
+            (&mut sides.right, correction.width),
+            (&mut sides.bottom, correction.height),
+        ] {
+            if delta > 0.
+                && let taffy::ExpandedLengthPercentageAuto::Length(value) = side.expand()
+            {
+                *side = taffy::LengthPercentageAuto::length(value + delta);
+            }
+        }
+        sides
     }
 
     #[inline]
@@ -540,11 +597,24 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle
 
     #[inline]
     fn align_self(&self) -> Option<taffy::AlignSelf> {
+        // An auto-aligned measurement item does not inherit align-items
+        // from the outer grid. Keep explicit stretch for aspect ratios.
+        if self.contribution.is_some()
+            && self.style.get_position().align_self.0.value() == stylo::AlignFlags::AUTO
+        {
+            return Some(taffy::AlignSelf::START);
+        }
+        if self.inherits_axis(false) {
+            return Some(taffy::AlignSelf::STRETCH);
+        }
         convert::self_alignment(self.style.get_position().align_self.0)
     }
 
     #[inline]
     fn justify_self(&self) -> Option<taffy::AlignSelf> {
+        if self.inherits_axis(true) {
+            return Some(taffy::AlignSelf::STRETCH);
+        }
         convert::self_alignment(self.style.get_position().justify_self.0)
     }
 }

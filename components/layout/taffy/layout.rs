@@ -139,12 +139,15 @@ impl TaffyContainerContext<'_> {
     }
 
     fn collect_contributions(&mut self, grid: &TaffyContainer, input: taffy::LayoutInput) {
-        if self.style.writing_mode.is_vertical()
-            || !self.style.writing_mode.is_bidi_ltr()
-            || !grid
-                .children
-                .iter()
-                .any(|node| Subgrid::applies(&node.borrow().style))
+        let correct_spans = self.subgrid.is_some_and(Subgrid::has_clamped_tracks);
+        let project_children =
+            !self.style.writing_mode.is_vertical() && self.style.writing_mode.is_bidi_ltr();
+        if !correct_spans
+            && (!project_children
+                || !grid
+                    .children
+                    .iter()
+                    .any(|node| Subgrid::applies(&node.borrow().style)))
         {
             return;
         }
@@ -167,6 +170,9 @@ impl TaffyContainerContext<'_> {
                 return;
             };
             self.placed.push(Some(area.clone()));
+            if !project_children {
+                continue;
+            }
             let Some(sub) = context.grid_container() else {
                 continue;
             };
@@ -199,7 +205,7 @@ impl TaffyContainerContext<'_> {
                 self.contributions.truncate(before);
             }
         }
-        if self.contributions.is_empty() {
+        if self.contributions.is_empty() && !correct_spans {
             self.placed.clear();
         }
     }
@@ -350,7 +356,15 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
         }
         let id = usize::from(node_id);
         if let Some(node) = self.source_child_nodes.get(id) {
-            node.borrow_mut().taffy_layout = *layout;
+            let mut result = *layout;
+            // The sizing inset is not part of the fragment's CSS margins.
+            if let (Some(grid), Some(Some(area))) = (self.subgrid, self.placed.get(id)) {
+                let item = taffy::LayoutGridContainer::get_grid_child_style(self, node_id);
+                let correction = item.applied_correction(grid.span_correction(area));
+                result.margin.right -= correction.width;
+                result.margin.bottom -= correction.height;
+            }
+            node.borrow_mut().taffy_layout = result;
         }
     }
 
@@ -663,6 +677,9 @@ impl taffy::LayoutGridContainer for TaffyContainerContext<'_> {
         let mut wrapper = TaffyStyloStyle::new(stylo_style, fragment_flags);
         wrapper.vertical_mode = self.vertical_tracks().then_some(self.style.writing_mode);
         wrapper.placed = self.placed.get(id).and_then(Option::as_ref);
+        if let (Some(grid), Some(area)) = (self.subgrid, wrapper.placed) {
+            wrapper.span_correction = grid.span_correction(area);
+        }
         wrapper.contribution = contribution;
         wrapper
     }

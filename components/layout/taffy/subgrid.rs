@@ -153,6 +153,7 @@ impl Axis {
                 TrackBreadth::Breadth(breadth),
             )));
         }
+        line_adjustments.push(adjustment);
         Some(Self {
             gap,
             line_adjustments,
@@ -170,6 +171,33 @@ impl Axis {
 }
 
 impl Subgrid {
+    pub fn has_clamped_tracks(&self) -> bool {
+        [&self.columns, &self.rows]
+            .into_iter()
+            .flatten()
+            .any(|axis| {
+                axis.line_adjustments
+                    .last()
+                    .is_some_and(|value| *value < 0.)
+            })
+    }
+
+    // Taffy stores a negative breadth as zero. For spanning items, the
+    // signed advances within the span must still reduce available space.
+    pub fn span_correction(&self, area: &taffy::DetailedGridItemsInfo) -> taffy::Size<f32> {
+        let correction = |axis: &Option<Axis>, start: u16, end: u16| {
+            let Some(axis) = axis else { return 0. };
+            if end <= start + 1 || usize::from(end) > axis.line_adjustments.len() {
+                return 0.;
+            }
+            axis.adjustment(start, 0) - axis.adjustment(end, 0)
+        };
+        taffy::Size {
+            width: correction(&self.columns, area.column_start, area.column_end),
+            height: correction(&self.rows, area.row_start, area.row_end),
+        }
+    }
+
     pub fn applies(style: &ComputedValues) -> bool {
         let position = style.get_position();
         matches!(
