@@ -18,7 +18,8 @@ interface HTMLObjectElement : HTMLElement {
           attribute DOMString width;
   [CEReactions]
           attribute DOMString height;
-  //readonly attribute Document? contentDocument;
+  readonly attribute Document? contentDocument;
+  Document? getSVGDocument();
   //readonly attribute WindowProxy? contentWindow;
 
   readonly attribute boolean willValidate;

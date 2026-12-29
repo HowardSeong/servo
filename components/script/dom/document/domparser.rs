@@ -125,40 +125,50 @@ impl DOMParserMethods<crate::DomTypeHolder> for DOMParser {
                 document
             },
             Text_xml | Application_xml | Application_xhtml_xml | Image_svg_xml => {
-                // Step 2. Let document be a new Document, whose content type is type
-                // and URL is this's relevant global object's associated Document's URL.
-                let document = Document::new(
-                    cx,
-                    &self.window,
-                    HasBrowsingContext::No,
-                    Some(url.clone()),
-                    None,
-                    doc.origin().clone(),
-                    None,
-                    IsHTMLDocument::NonHTMLDocument,
-                    Some(content_type),
-                    None,
-                    DocumentActivity::Inactive,
-                    loader,
-                    None,
-                    None,
-                    false,
-                    false,
-                    Some(doc.insecure_requests_policy()),
-                    doc.has_trustworthy_ancestor_or_current_origin(),
-                    doc.custom_element_reaction_stack(),
-                    doc.creation_sandboxing_flag_set(),
-                    doc.pipeline_id(),
-                    doc.image_cache(),
-                );
-                // Step switch-1. Create an XML parser parser, associated with document,
-                // and with XML scripting support disabled.
-                ServoParser::parse_xml_document(cx, &document, Some(compliant_string), url, None);
-                document.update_the_current_document_readiness(cx, DocumentReadyState::Complete);
-                document
+                parse_inactive_xml(cx, &doc, url, content_type, loader, compliant_string)
             },
         };
         // Step 4. Return document.
         Ok(document)
     }
+}
+
+/// Parse a non-navigable XML document without executing embedded scripts.
+pub(crate) fn parse_inactive_xml(
+    cx: &mut js::context::JSContext,
+    doc: &Document,
+    url: servo_url::ServoUrl,
+    content_type: data_url::mime::Mime,
+    loader: DocumentLoader,
+    markup: crate::dom::bindings::str::DOMString,
+) -> DomRoot<Document> {
+    let document = Document::new(
+        cx,
+        doc.window(),
+        HasBrowsingContext::No,
+        Some(url.clone()),
+        None,
+        doc.origin().clone(),
+        None,
+        IsHTMLDocument::NonHTMLDocument,
+        Some(content_type),
+        None,
+        DocumentActivity::Inactive,
+        loader,
+        None,
+        None,
+        false,
+        false,
+        Some(doc.insecure_requests_policy()),
+        doc.has_trustworthy_ancestor_or_current_origin(),
+        doc.custom_element_reaction_stack(),
+        doc.creation_sandboxing_flag_set(),
+        doc.pipeline_id(),
+        doc.image_cache(),
+    );
+    // Step switch-1. Create an XML parser parser, associated with document,
+    // and with XML scripting support disabled.
+    ServoParser::parse_xml_document(cx, &document, Some(markup), url, None);
+    document.update_the_current_document_readiness(cx, DocumentReadyState::Complete);
+    document
 }
