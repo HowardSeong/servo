@@ -69,6 +69,9 @@ pub(crate) struct Animation {
     css_owner: MutNullableDom<crate::dom::element::Element>,
     css_id: Cell<Option<u64>>,
     css_controlled: Cell<bool>,
+    // Script sampling and overriding animation-play-state are independent.
+    ignore_css_play_state: Cell<bool>,
+    last_css_paused: Cell<bool>,
     css_index: Cell<usize>,
     needs_free_order: Cell<bool>,
     id: DomRefCell<DOMString>,
@@ -86,6 +89,8 @@ impl Animation {
             css_owner: Default::default(),
             css_id: Cell::new(None),
             css_controlled: Cell::new(false),
+            ignore_css_play_state: Cell::new(false),
+            last_css_paused: Cell::new(false),
             css_index: Cell::new(0),
             needs_free_order: Cell::new(false),
             id: Default::default(),
@@ -182,6 +187,10 @@ impl Animation {
             .map_or(0., |effect| effect.end_time())
     }
 
+    fn has_pending_action(&self) -> bool {
+        self.pending_frame.get().is_some()
+    }
+
     fn queue_action(&self, play: bool) {
         self.pending_play.set(play);
         if self.pending_frame.get().is_some() {
@@ -233,7 +242,10 @@ impl Animation {
         if self.pending_play.get() && self.rate() != 0. {
             if let (Some(now), Some(time)) = (self.timeline_time(), self.hold_time.get()) {
                 self.start_time.set(Some(now - time / self.rate()));
-                self.hold_time.set(None);
+                // Preserve a seek to or past the playback boundary while play was pending.
+                if (self.rate() > 0. && time < self.end_time()) || (self.rate() < 0. && time > 0.) {
+                    self.hold_time.set(None);
+                }
             }
         }
         self.settle_ready(cx, false);
@@ -244,8 +256,8 @@ impl Animation {
         let Some(time) = self.local_time() else {
             return AnimationPlayState::Idle;
         };
-        if self.Pending() && !self.pending_play.get()
-            || !self.Pending() && self.start_time.get().is_none()
+        if self.has_pending_action() && !self.pending_play.get()
+            || !self.has_pending_action() && self.start_time.get().is_none()
         {
             return AnimationPlayState::Paused;
         }
@@ -273,7 +285,7 @@ impl Animation {
     pub(crate) fn tick(&self, cx: &mut JSContext) {
         self.tick_frame.set(None);
         // Clamp natural playback at the boundary, leaving explicit seeks intact.
-        if self.play_state() == AnimationPlayState::Finished && !self.Pending() {
+        if self.play_state() == AnimationPlayState::Finished && !self.has_pending_action() {
             self.hold_time.set(Some(if self.rate() < 0. {
                 0.
             } else {
@@ -285,7 +297,7 @@ impl Animation {
     }
     pub(crate) fn resample(&self, cx: &mut JSContext) {
         let done = self.play_state() == AnimationPlayState::Finished;
-        if done && !self.Pending() {
+        if done && !self.has_pending_action() {
             if !self.finish_notified.get() && !self.finish_queued.replace(true) {
                 self.global().enqueue_microtask(
                     cx,
@@ -377,7 +389,7 @@ impl Animation {
 
     fn notify_finish(&self, cx: &mut JSContext) {
         self.finish_queued.set(false);
-        if self.Pending()
+        if self.has_pending_action()
             || self.play_state() != AnimationPlayState::Finished
             || self.finish_notified.replace(true)
         {
@@ -433,7 +445,7 @@ impl Animation {
                 .iter()
                 .filter_map(|animation| {
                     if animation.css_id.get().is_some()
-                        || animation.Pending()
+                        || animation.has_pending_action()
                         || animation.play_state() != AnimationPlayState::Finished
                         || animation.GetTimeline().is_none()
                         || !animation.finish_notified.get()
@@ -584,6 +596,10 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
             self.take_css_control();
             self.seek_css(*time);
             self.seek(*time);
+            if self.has_pending_action() && !self.pending_play.get() {
+                self.commit_rate();
+                self.clear_pending(cx, false);
+            }
             self.resample(cx);
         } else if self.local_time().is_some() {
             return Err(Error::Type(
@@ -617,7 +633,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
     }
     fn UpdatePlaybackRate(&self, cx: &mut JSContext, value: Finite<f64>) {
         self.take_css_control();
-        if self.Pending() {
+        if self.has_pending_action() {
             self.pending_rate.set(Some(*value));
             self.resample(cx);
             return;
@@ -641,8 +657,12 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         {
             return Err(Error::InvalidState(None));
         }
+        let was_paused = self.play_state() == AnimationPlayState::Paused;
+        let previous = self.ignore_css_play_state.get();
         self.pending_rate.set(Some(rate));
-        self.Play(cx)
+        self.Play(cx)?;
+        self.ignore_css_play_state.set(previous || was_paused);
+        Ok(())
     }
     fn PlaybackRate(&self) -> Finite<f64> {
         Finite::wrap(self.rate())
@@ -670,8 +690,9 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         }
         promise
     }
-    fn Pending(&self) -> bool {
-        self.pending_frame.get().is_some()
+    fn Pending(&self, cx: &mut JSContext) -> bool {
+        self.refresh_css_owner(cx);
+        self.has_pending_action()
     }
     fn Ready(&self, cx: &mut JSContext) -> RootedPromise {
         self.refresh_css_owner(cx);
@@ -680,7 +701,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         }
         let promise = Promise::new(cx, &self.global());
         *self.ready.borrow_mut() = Some(promise.to_traced());
-        if !self.Pending() {
+        if !self.has_pending_action() {
             promise.resolve_native(cx, self);
         }
         promise
@@ -691,6 +712,9 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
     fn SetStartTime(&self, cx: &mut JSContext, time: Option<Finite<f64>>) {
         self.take_css_control();
         let previous = self.local_time();
+        if (self.play_state() == AnimationPlayState::Paused) == time.is_some() {
+            self.ignore_css_play_state.set(true);
+        }
         self.start_time.set(time.map(|value| *value));
         self.hold_time
             .set(if time.is_none() { previous } else { None });
@@ -712,15 +736,16 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
                 true
             }
         });
+        if rate < 0. && time.is_none() && !end.is_finite() {
+            return Err(Error::InvalidState(None));
+        }
+        self.ignore_css_play_state.set(true);
         if time.is_some()
             && self.start_time.get().is_some()
-            && !self.Pending()
+            && !self.has_pending_action()
             && self.pending_rate.get().is_none()
         {
             return Ok(());
-        }
-        if rate < 0. && time.is_none() && !end.is_finite() {
-            return Err(Error::InvalidState(None));
         }
         if self.needs_free_order.replace(false) {
             self.order.set(Self::next_order());
@@ -738,7 +763,9 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         Ok(())
     }
     fn Pause(&self, cx: &mut JSContext) -> Fallible<()> {
-        if self.hold_time.get().is_some() && !self.Pending() {
+        if self.hold_time.get().is_some() && !self.has_pending_action() {
+            self.take_css_control();
+            self.ignore_css_play_state.set(true);
             return Ok(());
         }
         let initial = if self.effective_rate() < 0. {
@@ -750,6 +777,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
             return Err(Error::InvalidState(None));
         }
         self.take_css_control();
+        self.ignore_css_play_state.set(true);
         self.queue_action(false);
         self.hold_time
             .set(Some(self.local_time().unwrap_or(initial)));

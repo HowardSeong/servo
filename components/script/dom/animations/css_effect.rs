@@ -148,6 +148,14 @@ impl Animation {
                     animation
                 };
             animation.css_index.set(index);
+            let paused = css.paused.is_some();
+            let changed = animation.last_css_paused.replace(paused) != paused;
+            if animation.css_controlled.get() && changed && !animation.ignore_css_play_state.get() {
+                animation.hold_time.set(animation.local_time());
+                animation.start_time.set(None);
+                animation.queue_action(!paused);
+                animation.resample(cx);
+            }
             if !animation.css_controlled.get()
                 && let Some(effect) = animation.GetEffect()
             {
@@ -168,7 +176,7 @@ impl Animation {
                 );
                 if let Some(time) = css.paused {
                     if animation.start_time.get().is_some()
-                        || (animation.Pending() && animation.pending_play.get())
+                        || (animation.has_pending_action() && animation.pending_play.get())
                     {
                         animation.queue_action(false);
                     }
@@ -280,7 +288,9 @@ impl Animation {
             }
             if let Some(animation) = set.animations.iter_mut().find(|a| a.script_id == id) {
                 animation.started_at = now + animation.delay - time / 1000.;
-                if animation.started_at > now {
+                if animation.started_at > now
+                    && !matches!(animation.state, AnimationState::Paused(_))
+                {
                     animation.state = AnimationState::Pending;
                 }
                 return;
