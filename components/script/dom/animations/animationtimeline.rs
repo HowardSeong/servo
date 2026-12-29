@@ -68,7 +68,7 @@ impl AnimationTimelineMethods<crate::DomTypeHolder> for AnimationTimeline {
     /// <https://drafts.csswg.org/web-animations-1/#dom-animationtimeline-currenttime>
     fn GetCurrentTime(&self, cx: &mut JSContext) -> Option<TimeValue> {
         if let Some(scroll) = self.downcast::<ScrollTimeline>() {
-            let percent = Finite::new(scroll.position(cx, None)? * 100.)?;
+            let percent = Finite::new(scroll.position(cx)? * 100.)?;
             let value = CSSUnitValue::new(cx, self.global().as_window(), None, percent, "percent");
             return Some(TimeValue::CSSNumericValue(
                 script_bindings::root::DomRoot::upcast(value),

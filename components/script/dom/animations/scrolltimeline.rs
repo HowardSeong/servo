@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use crate::dom::viewtimeline::{Insets, ViewGeometry, ViewTimeline};
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::gc::HandleObject;
@@ -12,6 +13,7 @@ use script_bindings::inheritance::Castable;
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use script_bindings::root::{Dom, DomRoot};
 use style::values::computed::{AnimationTimeline as CssTimeline, ScrollAxis as Axis, TimelineName};
+use style::values::computed::{LengthPercentageOrAuto, ViewTimelineInset};
 use style::values::specified::animation::Scroller;
 use time::Duration;
 
@@ -29,16 +31,35 @@ pub(crate) struct ScrollTimeline {
     axis: ScrollAxis,
 }
 
-fn named_axis(element: &Element, name: &TimelineName) -> Option<Axis> {
+fn css_insets(inset: ViewTimelineInset) -> Insets {
+    [inset.start, inset.end].map(|v| match v {
+        LengthPercentageOrAuto::Auto => None,
+        LengthPercentageOrAuto::LengthPercentage(length) => Some(length),
+    })
+}
+
+fn named_axis(element: &Element, name: &TimelineName) -> Option<(Axis, Option<Insets>)> {
     let style = element.style_without_reflow()?;
     let ui = style.get_ui();
-    let index = ui
+    if let Some(index) = ui
         .scroll_timeline_name_iter()
         .enumerate()
         .filter(|(_, candidate)| candidate.value == name.value)
         .map(|(index, _)| index)
+        .last()
+    {
+        return Some((ui.scroll_timeline_axis_mod(index), None));
+    }
+    let index = ui
+        .view_timeline_name_iter()
+        .enumerate()
+        .filter(|(_, candidate)| candidate.value == name.value)
+        .map(|(index, _)| index)
         .last()?;
-    Some(ui.scroll_timeline_axis_mod(index))
+    Some((
+        ui.view_timeline_axis_mod(index),
+        Some(css_insets(ui.view_timeline_inset_mod(index))),
+    ))
 }
 
 fn scopes_name(element: &Element, name: &TimelineName) -> bool {
@@ -51,7 +72,10 @@ fn scopes_name(element: &Element, name: &TimelineName) -> bool {
     })
 }
 
-fn resolve_name(element: &Element, name: &TimelineName) -> Option<(DomRoot<Element>, Axis)> {
+fn resolve_name(
+    element: &Element,
+    name: &TimelineName,
+) -> Option<(DomRoot<Element>, (Axis, Option<Insets>))> {
     if name.value.is_none() {
         return None;
     }
@@ -110,9 +134,9 @@ pub(crate) fn resolve(
     cx: &mut JSContext,
     owner: &Element,
     timeline: &CssTimeline,
-) -> Option<(DomRoot<Element>, ScrollAxis)> {
+) -> Option<(DomRoot<Element>, ScrollAxis, Option<Insets>)> {
     let node = owner.upcast::<Node>();
-    let (source, axis) = match timeline {
+    let (source, (axis, insets)) = match timeline {
         CssTimeline::Timeline(name) => resolve_name(owner, name)?,
         CssTimeline::Scroll(function) => {
             let source = match function.scroller {
@@ -129,8 +153,12 @@ pub(crate) fn resolve(
                     .or_else(|| node.owner_doc().GetScrollingElement(cx))?
                 },
             };
-            (source, function.axis)
+            (source, (function.axis, None))
         },
+        CssTimeline::View(function) => (
+            DomRoot::from_ref(owner),
+            (function.axis, Some(css_insets(function.inset.clone()))),
+        ),
         _ => return None,
     };
     let axis = match axis {
@@ -139,7 +167,21 @@ pub(crate) fn resolve(
         Axis::Block => ScrollAxis::Block,
         Axis::Inline => ScrollAxis::Inline,
     };
-    Some((source, axis))
+    Some((source, axis, insets))
+}
+
+pub(crate) fn range_progress(offset: f64, start: f64, end: f64) -> f64 {
+    if start == end {
+        if offset < start {
+            -1.
+        } else if offset > end {
+            2.
+        } else {
+            1.
+        }
+    } else {
+        (offset - start) / (end - start)
+    }
 }
 
 pub(crate) fn progress(
@@ -187,6 +229,13 @@ fn geometry(cx: &mut JSContext, source: &Element, axis: ScrollAxis) -> Option<(f
 }
 
 impl ScrollTimeline {
+    pub(crate) fn new_inherited(source: Option<&Element>, axis: ScrollAxis) -> Self {
+        Self {
+            timeline: AnimationTimeline::new_inherited(Duration::ZERO),
+            source: source.map(Dom::from_ref),
+            axis,
+        }
+    }
     pub(crate) fn new(
         cx: &mut JSContext,
         window: &Window,
@@ -196,11 +245,7 @@ impl ScrollTimeline {
     ) -> DomRoot<Self> {
         reflect_dom_object_with_proto(
             cx,
-            Box::new(Self {
-                timeline: AnimationTimeline::new_inherited(Duration::ZERO),
-                source: source.map(Dom::from_ref),
-                axis,
-            }),
+            Box::new(Self::new_inherited(source, axis)),
             window,
             proto,
         )
@@ -210,16 +255,22 @@ impl ScrollTimeline {
         self.axis == axis && self.source.as_deref() == Some(source)
     }
 
-    pub(crate) fn geometry(&self, cx: &mut JSContext) -> Option<(f64, f64)> {
-        geometry(cx, self.source.as_deref()?, self.axis)
+    pub(crate) fn geometry(&self, cx: &mut JSContext) -> Option<(f64, f64, Option<ViewGeometry>)> {
+        if let Some(view) = self.downcast::<ViewTimeline>() {
+            let geometry = view.measure(cx)?;
+            let extent = geometry.end - geometry.start;
+            return (extent > 0.).then_some((
+                geometry.offset - geometry.start,
+                extent,
+                Some(geometry),
+            ));
+        }
+        let (offset, extent) = geometry(cx, self.source.as_deref()?, self.axis)?;
+        Some((offset, extent, None))
     }
-
-    pub(crate) fn position(
-        &self,
-        cx: &mut JSContext,
-        attachment: Option<&style::animation::AttachmentRange>,
-    ) -> Option<f64> {
-        progress(cx, self.source.as_deref()?, self.axis, attachment)
+    pub(crate) fn position(&self, cx: &mut JSContext) -> Option<f64> {
+        let (offset, extent, _) = self.geometry(cx)?;
+        Some(offset / extent)
     }
 }
 
@@ -237,7 +288,10 @@ impl ScrollTimelineMethods<crate::DomTypeHolder> for ScrollTimeline {
         Self::new(cx, window, proto, source.as_deref(), options.axis)
     }
 
-    fn GetSource(&self) -> Option<DomRoot<Element>> {
+    fn GetSource(&self, cx: &mut JSContext) -> Option<DomRoot<Element>> {
+        if let Some(view) = self.downcast::<ViewTimeline>() {
+            return view.source(cx);
+        }
         self.source.as_ref().map(|source| source.as_rooted())
     }
 

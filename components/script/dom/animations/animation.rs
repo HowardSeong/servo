@@ -202,17 +202,21 @@ impl Animation {
         if let Some(timeline) = self.timeline.get()
             && let Some(scroll) = timeline.downcast::<ScrollTimeline>()
         {
-            let Some((offset, extent)) = scroll.geometry(cx) else {
+            let Some((offset, extent, view)) = scroll.geometry(cx) else {
                 self.scroll_position.set(None);
                 return;
             };
             let range = self.attachment_range.borrow();
             if let Some(range) = range.as_ref() {
-                let (start, end) = range.bounds(extent);
+                let (start, end) = view
+                    .as_ref()
+                    .map_or_else(|| range.bounds(extent), |geometry| geometry.bounds(range));
                 self.scroll_origin.set(start / extent * 100.);
                 self.scroll_span.set((end - start) / extent * 100.);
                 self.scroll_position
-                    .set(Some(range.progress(offset, extent)));
+                    .set(Some(crate::dom::scrolltimeline::range_progress(
+                        offset, start, end,
+                    )));
             } else {
                 self.scroll_origin.set(0.);
                 self.scroll_span.set(100.);
@@ -225,6 +229,10 @@ impl Animation {
     /// effect spans the range, that last sample still belongs to the effect.
     pub(crate) fn at_scroll_endpoint(&self) -> bool {
         self.uses_scroll_clock()
+            && !self
+                .timeline
+                .get()
+                .is_some_and(|t| t.is::<crate::dom::types::ViewTimeline>())
             && self.scroll_position.get() == Some(1.)
             && self.scroll_origin.get() + self.scroll_span.get() == 100.
             && self.effective_rate().abs() == 1.

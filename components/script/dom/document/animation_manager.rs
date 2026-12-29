@@ -185,8 +185,25 @@ impl AnimationManager {
             };
             let position = match &timeline {
                 AnimationTimeline::Timeline(name) if name.value.is_none() => Some(0.),
-                _ => resolve(cx, owner, &timeline)
-                    .and_then(|(source, axis)| progress(cx, &source, axis, Some(&range))),
+                _ => {
+                    resolve(cx, owner, &timeline).and_then(|(source, axis, insets)| match insets {
+                        Some(values) => {
+                            let view = crate::dom::types::ViewTimeline::measure_for(
+                                cx, &source, axis, &values,
+                            )?;
+                            if view.end <= view.start {
+                                return None;
+                            }
+                            let (start, end) = view.bounds(&range);
+                            Some(crate::dom::scrolltimeline::range_progress(
+                                view.offset - view.start,
+                                start,
+                                end,
+                            ))
+                        },
+                        None => progress(cx, &source, axis, Some(&range)),
+                    })
+                },
             };
             {
                 let mut sets = self.sets.sets.write();
