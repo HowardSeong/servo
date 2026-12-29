@@ -312,11 +312,9 @@ impl IndependentFormattingContext {
     ) -> InlineContentSizesResult {
         // Size containment measures the principal box as if it were empty.
         // Outer sizing still applies explicit dimensions, padding and borders.
-        if self
-            .style()
-            .get_box()
-            .get_container_type()
-            .is_size_container_type()
+        let box_style = self.style().get_box();
+        if (box_style.get_container_type().is_size_container_type() ||
+            box_style.get_contain().contains(style::values::specified::Contain::INLINE_SIZE))
             && crate::container_queries::allows_size_containment(self.style())
             && !self.is_replaced()
         {
@@ -595,11 +593,9 @@ impl IndependentFormattingContext {
         );
         // Descendants still paint and overflow, but cannot enlarge the auto
         // block size of a two-axis size container.
-        if self
-            .style()
-            .get_box()
-            .get_container_type()
-            .contains(style::values::computed::ContainerType::SIZE)
+        let box_style = self.style().get_box();
+        if (box_style.get_container_type().contains(style::values::computed::ContainerType::SIZE) ||
+            box_style.get_contain().contains(style::values::specified::Contain::BLOCK_SIZE))
             && crate::container_queries::allows_size_containment(self.style())
             && !self.is_replaced()
         {

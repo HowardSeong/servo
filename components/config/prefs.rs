@@ -65,6 +65,10 @@ pub fn set(preferences: Preferences) {
         preferences.layout_css_subgrid_enabled
     );
     stylo_static_prefs::set_pref!(
+        "layout.css.contain.enabled",
+        preferences.layout_css_contain_enabled
+    );
+    stylo_static_prefs::set_pref!(
         "layout.css.container-queries.enabled",
         preferences.layout_css_container_queries_enabled
     );
@@ -360,6 +364,7 @@ pub struct Preferences {
     pub layout_css_backdrop_filter_enabled: bool,
     // feature: CSS Multicol | #22397 | Web/CSS/Guides/Multicol_layout
     pub layout_css_columns_enabled: bool,
+    pub layout_css_contain_enabled: bool,
     pub layout_css_container_queries_enabled: bool,
     pub layout_css_subgrid_enabled: bool,
     pub layout_css_ellipse_corners_enabled: bool,
@@ -622,9 +627,10 @@ impl Preferences {
             largest_contentful_paint_enabled: false,
             layout_animations_test_enabled: false,
             layout_css_anchor_positioning_enabled: false,
-            layout_css_aspect_ratio_enabled: false,
+            layout_css_aspect_ratio_enabled: true,
             layout_css_backdrop_filter_enabled: false,
             layout_css_columns_enabled: false,
+            layout_css_contain_enabled: true,
             layout_css_container_queries_enabled: true,
             layout_css_subgrid_enabled: false,
             layout_css_ellipse_corners_enabled: false,

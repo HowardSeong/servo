@@ -35,7 +35,7 @@ use style::values::generics::box_::Perspective;
 use style::values::generics::position::{GenericAspectRatio, PreferredRatio};
 use style::values::generics::transform::{GenericRotate, GenericScale, GenericTranslate};
 use style::values::specified::align::AlignFlags;
-use style::values::specified::{Overflow, WillChangeBits, box_ as stylo};
+use style::values::specified::{Contain, Overflow, WillChangeBits, box_ as stylo};
 use unicode_bidi::Level;
 use webrender_api as wr;
 use webrender_api::units::LayoutTransform;
@@ -313,6 +313,19 @@ pub(crate) struct OverflowDirection {
     pub rightward: bool,
     /// Whether block-end or inline-end direction is [PhysicalSide::Bottom].
     pub downward: bool,
+}
+
+// Layout and paint containment apply to atomic boxes and table cells,
+// but not to ordinary inline boxes or internal table tracks.
+fn layout_or_paint_containment(style: &ComputedValues, flags: FragmentFlags) -> Contain {
+    let display = style.get_box().display;
+    if style.is_inline_box(flags) ||
+        (display.outside() == stylo::DisplayOutside::InternalTable &&
+            display.inside() != stylo::DisplayInside::TableCell)
+    {
+        return Contain::empty();
+    }
+    *style.get_box().get_contain() & (Contain::LAYOUT | Contain::PAINT)
 }
 
 pub(crate) trait ComputedValuesExt {
@@ -648,6 +661,14 @@ impl ComputedValuesExt for ComputedValues {
         }
 
         let mut overflow = AxesOverflow::from(self);
+        if layout_or_paint_containment(self, fragment_flags).contains(Contain::PAINT) {
+            if overflow.x == Overflow::Visible {
+                overflow.x = Overflow::Clip;
+            }
+            if overflow.y == Overflow::Visible {
+                overflow.y = Overflow::Clip;
+            }
+        }
 
         // From <https://www.w3.org/TR/css-overflow-4/#overflow-control>:
         // "On replaced elements, the used values of all computed values other than visible is clip."
@@ -722,11 +743,12 @@ impl ComputedValuesExt for ComputedValues {
         //    used value of the contain property, such as content-visibility:
         //    hidden.
         //
-        // TODO: Support `mask-image`, `mask-border-source`, and `contain`.
+        // TODO: Support `mask-image` and `mask-border-source`.
         let effects = self.get_effects();
         let overflow = self.effective_overflow(fragment_flags);
         if !matches!(overflow.x, Overflow::Visible | Overflow::Clip) ||
             !matches!(overflow.y, Overflow::Visible | Overflow::Clip) ||
+            layout_or_paint_containment(self, fragment_flags).contains(Contain::PAINT) ||
             effects.opacity < 1.0 ||
             !effects.filter.0.is_empty() ||
             !effects.clip.is_auto() ||
@@ -783,7 +805,8 @@ impl ComputedValuesExt for ComputedValues {
 
         // Size query containers isolate their contents from surrounding floats
         // and collapsing margins, without becoming positioned containing blocks.
-        self.get_box().get_container_type().is_size_container_type()
+        self.get_box().get_container_type().is_size_container_type() ||
+            !layout_or_paint_containment(self, fragment_flags).is_empty()
     }
 
     /// Whether or not the `overflow` value of this style establishes a scroll container.
@@ -920,8 +943,7 @@ impl ComputedValuesExt for ComputedValues {
             return true;
         }
 
-        // TODO: We need to handle CSS Contain here.
-        false
+        !layout_or_paint_containment(self, fragment_flags).is_empty()
     }
 
     /// Returns true if this style establishes a containing block for absolute
@@ -1017,8 +1039,7 @@ impl ComputedValuesExt for ComputedValues {
             return true;
         }
 
-        // TODO: We need to handle CSS Contain here.
-        false
+        !layout_or_paint_containment(self, fragment_flags).is_empty()
     }
 
     /// Return true if this style indicates that a box should be in the top layer.

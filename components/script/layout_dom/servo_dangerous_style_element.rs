@@ -531,7 +531,8 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
             let old_box = old.get_box();
             let new_box = new.get_box();
 
-            if old_box.get_container_type() != new_box.get_container_type() ||
+            if old_box.get_contain() != new_box.get_contain() ||
+                old_box.get_container_type() != new_box.get_container_type() ||
                 old_box.display != new_box.display ||
                 old_box.float != new_box.float ||
                 old_box.position != new_box.position
