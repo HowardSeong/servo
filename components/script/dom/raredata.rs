@@ -43,6 +43,8 @@ pub(crate) struct NodeRareData {
     /// This is None if the node is not in a shadow tree or
     /// if it is a ShadowRoot.
     pub(crate) containing_shadow_root: Option<Dom<ShadowRoot>>,
+    /// Iterators stay registered with their root even if it changes document.
+    pub(crate) iterators: Option<crate::dom::bindings::weakref::DOMTracker<crate::dom::nodeiterator::NodeIterator>>,
     /// Registered observers for this node.
     pub(crate) mutation_observers: Vec<RegisteredObserver>,
     /// Lazily-generated Unique Id for this node.

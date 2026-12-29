@@ -761,6 +761,22 @@ impl Node {
 }
 
 impl Node {
+    pub(crate) fn register_node_iterator(&self, iterator: &crate::dom::nodeiterator::NodeIterator) {
+        use crate::dom::bindings::weakref::DOMTracker;
+        self.ensure_rare_data().iterators.get_or_insert_with(DOMTracker::new)
+            .track(iterator);
+    }
+
+    fn notify_iterators_before_removal(&self, no_gc: &NoGC, parent: &Node) {
+        // Only strict ancestors can be roots of affected iterators.
+        for ancestor in parent.inclusive_ancestors_unrooted(no_gc, ShadowIncluding::No) {
+            let data = ancestor.get_rare_data().borrow();
+            if let Some(iterators) = data.as_ref().and_then(|rare| rare.iterators.as_ref()) {
+                iterators.for_each(|iterator| iterator.before_removal(self));
+            }
+        }
+    }
+
     fn ensure_rare_data(&self) -> RefMut<'_, Box<NodeRareData>> {
         let mut rare_data = self.rare_data.borrow_mut();
         if rare_data.is_none() {
@@ -1510,8 +1526,8 @@ impl Node {
         }
         document.live_range_pre_remove_steps(cx.no_gc(), node, &old_parent, &mut lazy_index);
 
-        // TODO Step 10. For each NodeIterator object iterator whose root’s node document is node’s
-        // node document: run the NodeIterator pre-remove steps given node and iterator.
+        // Step 10.
+        node.notify_iterators_before_removal(cx.no_gc(), &old_parent);
 
         // Step 11. Let oldPreviousSibling be node’s previous sibling.
         let old_previous_sibling = node.prev_sibling.get();
@@ -3295,7 +3311,8 @@ impl Node {
             document.live_range_pre_remove_steps(cx.no_gc(), node, parent, &mut lazy_index);
         }
 
-        // TODO: Step 4. Pre-removing steps for node iterators
+        // Step 4.
+        node.notify_iterators_before_removal(cx.no_gc(), parent);
 
         // Step 5.
         let old_previous_sibling = node.GetPreviousSibling();
