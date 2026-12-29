@@ -66,6 +66,20 @@ where
             element_data.damage = RestyleDamage::reconstruct();
         }
 
+        // A change between visible and clip does not change the formatting
+        // context, but it can transfer viewport overflow between html and body.
+        // BoxTree::viewport_overflow assigns the propagation flag at construction.
+        let previous_overflow = if layout_element.is_root() ||
+            layout_element.is_body_element_of_html_element_root()
+        {
+            element_data.styles.get_primary().map(|style| {
+                let box_style = style.get_box();
+                (box_style.overflow_x, box_style.overflow_y)
+            })
+        } else {
+            None
+        };
+
         recalc_style_at(
             self,
             context,
@@ -73,6 +87,13 @@ where
             &mut element_data,
             note_child,
         );
+        if let Some(previous) = previous_overflow &&
+            let Some(style) = element_data.styles.get_primary() &&
+            previous != (style.get_box().overflow_x, style.get_box().overflow_y)
+        {
+            element_data.damage |= RestyleDamage::from_bits_retain(LayoutDamage::BoxDamage.bits());
+        }
+
         // CSS changes inside an inline SVG can change the serialized
         // presentation values without changing the outer SVG box.
         if had_style_data && dangerous_style_element.is_svg_element() &&
