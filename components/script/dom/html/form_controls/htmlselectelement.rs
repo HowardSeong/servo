@@ -31,6 +31,9 @@ use crate::dom::bindings::codegen::Bindings::HTMLSelectElementBinding::HTMLSelec
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::GenericBindings::CharacterDataBinding::CharacterData_Binding::CharacterDataMethods;
 use crate::dom::bindings::codegen::GenericBindings::HTMLOptGroupElementBinding::HTMLOptGroupElement_Binding::HTMLOptGroupElementMethods;
+use crate::dom::bindings::codegen::Bindings::HTMLSlotElementBinding::HTMLSlotElement_Binding::HTMLSlotElementMethods;
+use crate::dom::bindings::codegen::UnionTypes::ElementOrText;
+use crate::dom::html::htmlslotelement::HTMLSlotElement;
 use crate::dom::bindings::codegen::UnionTypes::{
     HTMLElementOrLong, HTMLOptionElementOrHTMLOptGroupElement,
 };
@@ -141,6 +144,10 @@ pub(crate) struct HTMLSelectElement {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 struct ShadowTree {
     selected_option: Dom<Text>,
+    select_box: Dom<Element>,
+    list_box: Dom<Element>,
+    slot: Dom<HTMLSlotElement>,
+    rows: Cell<u32>,
 }
 
 impl UAShadowRoot<ShadowTree> for HTMLSelectElement {
@@ -178,11 +185,24 @@ impl UAShadowRoot<ShadowTree> for HTMLSelectElement {
             .AppendChild(cx, chevron_container.upcast::<Node>())
             .unwrap();
 
+        // Keep a stable slot as the inheritance parent of the options, even
+        // when their list is hidden behind a collapsed select.
+        let list_box = self.create_element_in_ua_shadowroot(cx, local_name!("div"));
+        let slot = self.create_element_in_ua_shadowroot(cx, local_name!("slot"));
+        let slot = DomRoot::downcast::<HTMLSlotElement>(slot).unwrap();
+        slot.upcast::<Element>().set_string_attribute(cx, &local_name!("style"), "display: contents".into());
+        list_box.upcast::<Node>().AppendChild(cx, slot.upcast()).unwrap();
+        shadow_root.upcast::<Node>().AppendChild(cx, list_box.upcast()).unwrap();
+
         let _ = self
             .shadow_tree
             .safe_borrow_mut(cx.no_gc())
             .insert(ShadowTree {
                 selected_option: text.as_traced(),
+                select_box: select_box.as_traced(),
+                list_box: list_box.as_traced(),
+                slot: slot.as_traced(),
+                rows: Cell::new(0),
             });
     }
 
@@ -450,6 +470,16 @@ impl HTMLSelectElement {
 
     pub(crate) fn update_shadow_tree(&self, cx: &mut JSContext) {
         let shadow_tree = self.shadow_tree(cx);
+        let rows = self.display_size();
+        if shadow_tree.rows.replace(rows) != rows {
+            let (summary, list) = if rows > 1 {
+                ("display:none", format!("overflow:auto; height:{}lh; max-height:100%", rows))
+            } else {
+                (SELECT_BOX_STYLE, "display:none".to_string())
+            };
+            shadow_tree.select_box.set_string_attribute(cx, &local_name!("style"), summary.into());
+            shadow_tree.list_box.set_string_attribute(cx, &local_name!("style"), list.into());
+        }
 
         let selected_options = self.selected_options(cx.no_gc());
         let selected_options_count = selected_options.len();
@@ -506,16 +536,16 @@ impl HTMLSelectElement {
         if !self.may_have_embedder_control() || event.is_composing {
             return false;
         }
-        if (event.modifiers.is_empty() && matches!(&event.key, Key::Character(c) if c == " ")) ||
+        if self.display_size() == 1 && ((event.modifiers.is_empty() && matches!(&event.key, Key::Character(c) if c == " ")) ||
             (event.modifiers == Modifiers::ALT &&
-                matches!(event.key, Key::Named(NamedKey::ArrowDown | NamedKey::ArrowUp)))
+                matches!(event.key, Key::Named(NamedKey::ArrowDown | NamedKey::ArrowUp))))
         {
             if !event.repeat {
                 self.show_menu(cx);
             }
             return true;
         }
-        if !event.modifiers.is_empty() || self.Multiple() {
+        if !event.modifiers.is_empty() || (self.Multiple() && self.display_size() == 1) {
             return false;
         }
         let Key::Named(key) = event.key else {
@@ -547,6 +577,25 @@ impl HTMLSelectElement {
             self.handle_embedder_response(cx, vec![index]);
         }
         true
+    }
+
+    pub(crate) fn activate_list_item(&self, cx: &mut JSContext, option: &HTMLOptionElement, extend: bool) {
+        if self.display_size() <= 1 || self.is_form_element_disabled() ||
+            option.is_option_disabled(cx.no_gc()) {
+            return;
+        }
+        let mut selection = Vec::new();
+        for (index, item) in self.list_of_options(cx.no_gc()).enumerate() {
+            let selected = if self.Multiple() && extend {
+                item.Selected() != (*item == option)
+            } else {
+                *item == option
+            };
+            if selected {
+                selection.push(index);
+            }
+        }
+        self.handle_embedder_response(cx, selection);
     }
 
     pub(crate) fn show_menu(&self, cx: &mut JSContext) {
@@ -1062,6 +1111,11 @@ impl VirtualMethods for HTMLSelectElement {
         }
 
         self.update_shadow_tree(cx);
+        let items = self.upcast::<Node>().children()
+            .filter_map(DomRoot::downcast::<Element>)
+            .map(ElementOrText::Element)
+            .collect();
+        self.shadow_tree(cx).slot.Assign(cx, items);
     }
 
     fn parse_plain_attribute(&self, local_name: &LocalName, value: DOMString) -> AttrValue {
@@ -1085,7 +1139,7 @@ impl VirtualMethods for HTMLSelectElement {
         }
 
         // https://html.spec.whatwg.org/multipage/#select-open-picker
-        if event.IsTrusted() &&
+        if self.display_size() == 1 && event.IsTrusted() &&
             !self
                 .upcast::<HTMLElement>()
                 .is_form_element_disabled(cx.no_gc()) &&

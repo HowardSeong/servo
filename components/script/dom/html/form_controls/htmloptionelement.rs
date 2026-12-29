@@ -7,6 +7,10 @@ use std::convert::TryInto;
 use std::rc::Rc;
 
 use dom_struct::dom_struct;
+use embedder_traits::MouseButton;
+use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
+use crate::dom::bindings::codegen::Bindings::MouseEventBinding::MouseEventMethods;
+use crate::dom::types::{Event, MouseEvent};
 use html5ever::{LocalName, Prefix, QualName, local_name, ns};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
@@ -549,6 +553,17 @@ impl HTMLOptionElementMethods<crate::DomTypeHolder> for HTMLOptionElement {
 impl VirtualMethods for HTMLOptionElement {
     fn super_type(&self) -> Option<&dyn VirtualMethods> {
         Some(self.upcast::<HTMLElement>() as &dyn VirtualMethods)
+    }
+
+    fn handle_event(&self, cx: &mut JSContext, event: &Event) {
+        self.super_type().unwrap().handle_event(cx, event);
+        if event.IsTrusted() && *event.type_() == *"mousedown" &&
+            let Some(mouse) = event.downcast::<MouseEvent>() &&
+            mouse.button() == MouseButton::Primary &&
+            let Some(select) = self.cached_nearest_ancestor_select()
+        {
+            select.activate_list_item(cx, self, mouse.CtrlKey() || mouse.MetaKey());
+        }
     }
 
     fn attribute_mutated(
