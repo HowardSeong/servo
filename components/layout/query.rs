@@ -47,8 +47,9 @@ use style::values::computed::{Float, Size};
 use style::values::generics::font::LineHeight;
 use style::values::generics::position::AspectRatio;
 use style::values::specified::GenericGridTemplateComponent;
-use style::values::specified::box_::DisplayInside;
+use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use style_traits::{CSSPixel, ParsingMode, ToCss};
+use web_atoms::{local_name, ns};
 use webrender_api::units::LayoutPixel;
 
 use crate::cell::RefOrAtomicRef;
@@ -982,12 +983,7 @@ pub fn get_the_text_steps(node: ServoLayoutNode<'_>) -> String {
 
     // Step 3: For each child node node of element:
     let mut state = Default::default();
-    for child in node.dom_children() {
-        // Step 1: Let current be the list resulting in running the rendered text collection steps with node.
-        let mut current = rendered_text_collection_steps(child, &mut state, TextContext::Html);
-        // Step 2: For each item item in current, append item to results.
-        results.append(&mut current);
-    }
+    collect_rendered_children(node, &mut state, TextContext::Html, &mut results);
 
     let mut output = String::new();
     for item in results {
@@ -1067,6 +1063,109 @@ enum TextContext {
     SvgText,
 }
 
+// Options may be nested in arbitrary light DOM wrappers. Visit them in
+// document order without recursing through unstyled descendants.
+fn walk_select_descendants<'dom>(
+    root: ServoLayoutNode<'dom>,
+    mut descend: impl FnMut(ServoLayoutNode<'dom>) -> bool,
+) {
+    let mut pending = Vec::new();
+    let mut parent = root;
+    loop {
+        let start = pending.len();
+        pending.extend(parent.dom_children());
+        pending[start..].reverse();
+        loop {
+            let Some(child) = pending.pop() else {
+                return;
+            };
+            if descend(child) {
+                parent = child;
+                break;
+            }
+        }
+    }
+}
+
+// Native selects paint their own UI. Their light DOM options have no layout
+// boxes, but contribute the option text irrespective of selection or label.
+fn collect_select_text(node: ServoLayoutNode<'_>, items: &mut Vec<InnerOrOuterTextItem>) {
+    walk_select_descendants(node, |child| {
+        let Some(element) = child.as_element() else {
+            return false;
+        };
+        match element.type_id() {
+            Some(LayoutNodeType::Element(LayoutElementType::HTMLOptionElement)) => {
+                items.push(InnerOrOuterTextItem::RequiredLineBreakCount(1));
+                items.push(InnerOrOuterTextItem::Text(Cow::Owned(option_text(child))));
+                items.push(InnerOrOuterTextItem::RequiredLineBreakCount(1));
+                false
+            },
+            Some(LayoutNodeType::Element(LayoutElementType::HTMLOptGroupElement)) => {
+                // Even an empty group separates adjacent text.
+                items.push(InnerOrOuterTextItem::RequiredLineBreakCount(1));
+                true
+            },
+            Some(LayoutNodeType::Element(LayoutElementType::HTMLSelectElement)) => false,
+            _ => true,
+        }
+    });
+}
+
+/// <https://html.spec.whatwg.org/multipage/#collect-option-text>
+fn option_text(node: ServoLayoutNode<'_>) -> String {
+    let mut text = String::new();
+    let mut space = false;
+    walk_select_descendants(node, |child| {
+        if child.is_text_node() {
+            for ch in child.text_content().chars() {
+                if ch.is_ascii_whitespace() {
+                    space = !text.is_empty();
+                } else {
+                    if space {
+                        text.push(' ');
+                        space = false;
+                    }
+                    text.push(ch);
+                }
+            }
+        }
+        child.as_element().is_some_and(|element| element.local_name() != &local_name!("script"))
+    });
+    text
+}
+
+fn collect_rendered_children(
+    node: ServoLayoutNode<'_>,
+    state: &mut RenderedTextCollectionState,
+    context: TextContext,
+    items: &mut Vec<InnerOrOuterTextItem>,
+) {
+    let Some(element) = node.as_element() else {
+        return;
+    };
+    if matches!(element.type_id(), Some(LayoutNodeType::Element(LayoutElementType::HTMLSelectElement))) {
+        collect_select_text(node, items);
+        return;
+    }
+    // In closed details only the first direct summary is assigned to the
+    // visible slot. Text children have no style of their own to signal this.
+    let closed_details = element.local_name() == &local_name!("details") &&
+        node.as_html_element().is_some() &&
+        element.attribute(&ns!(), &local_name!("open")).is_none();
+    for child in node.dom_children() {
+        if closed_details && !child.as_html_element().is_some_and(|summary| {
+            summary.local_name() == &local_name!("summary")
+        }) {
+            continue;
+        }
+        items.append(&mut rendered_text_collection_steps(child, state, context));
+        if closed_details {
+            break;
+        }
+    }
+}
+
 /// <https://html.spec.whatwg.org/multipage/#rendered-text-collection-steps>
 #[expect(unsafe_code)]
 fn rendered_text_collection_steps(
@@ -1100,30 +1199,6 @@ fn rendered_text_collection_steps(
                         LayoutNodeType::Element(LayoutElementType::HTMLMediaElement),
                     ) => {
                         return items;
-                    },
-                    // Select/Option/OptGroup elements are handled a bit differently.
-                    // Basically: a Select can only contain Options or OptGroups, while
-                    // OptGroups may also contain Options. Everything else gets ignored.
-                    Some(LayoutNodeType::Element(LayoutElementType::HTMLOptGroupElement)) => {
-                        if let Some(grandparent_node) =
-                            unsafe { parent_node.dangerous_dom_parent() }
-                        {
-                            // The grandparent might not be an element (for example a `Document`
-                            // or a shadow root), and layout can't represent those node types,
-                            // so check for an element before asking for its type.
-                            let grandparent_is_select = grandparent_node.as_element().is_some() &&
-                                matches!(
-                                    grandparent_node.type_id(),
-                                    Some(LayoutNodeType::Element(
-                                        LayoutElementType::HTMLSelectElement
-                                    ))
-                                );
-                            if !grandparent_is_select {
-                                return items;
-                            }
-                        } else {
-                            return items;
-                        }
                     },
                     Some(LayoutNodeType::Element(LayoutElementType::HTMLSelectElement)) => {
                         return items;
@@ -1159,22 +1234,10 @@ fn rendered_text_collection_steps(
                     return items;
                 }
 
-                // Step 3: If node is not being rendered, then return items. For the purpose of this step,
-                // the following elements must act as described if the computed value of the 'display'
-                // property is not 'none':
+                // Native select descendants are collected independently above.
                 let display = style.get_box().display;
                 if display == Display::None {
-                    match parent_element.type_id() {
-                        // Even if set to Display::None, Option/OptGroup elements need to
-                        // be rendered.
-                        Some(
-                            LayoutNodeType::Element(LayoutElementType::HTMLOptGroupElement) |
-                            LayoutNodeType::Element(LayoutElementType::HTMLOptionElement),
-                        ) => {},
-                        _ => {
-                            return items;
-                        },
-                    }
+                    return items;
                 }
 
                 let text_content = node.text_content();
@@ -1262,6 +1325,16 @@ fn rendered_text_collection_steps(
             }
         },
         Some(LayoutNodeType::Element(LayoutElementType::HTMLBRElement)) => {
+            let Some(data) = node.as_element().and_then(|element| element.style_data()) else {
+                return items;
+            };
+            let element_data = data.element_data.borrow();
+            if element_data.styles.get_primary().is_none_or(|style| {
+                style.get_box().display == Display::None ||
+                    style.get_inherited_box().visibility != Visibility::Visible
+            }) {
+                return items;
+            }
             // Step 5: If node is a br element, then append a string containing a single U+000A
             // LF code point to items.
             state.did_truncate_trailing_white_space = false;
@@ -1286,7 +1359,7 @@ fn rendered_text_collection_steps(
                 node.type_id(),
                 Some(LayoutNodeType::Element(LayoutElementType::SVGSVGElement))
             );
-            if (svg_root || context != TextContext::Html) && style.get_box().display == Display::None {
+            if style.get_box().display == Display::None {
                 return items;
             }
             let context = if svg_root {
@@ -1308,8 +1381,8 @@ fn rendered_text_collection_steps(
                 // If the element is not visible, then we'll immediately render all children,
                 // skipping all other processing.
                 // We can't just stop here since a child can override a parents visibility.
-                for child in node.dom_children() {
-                    items.append(&mut rendered_text_collection_steps(child, state, context));
+                if !matches!(element.type_id(), Some(LayoutNodeType::Element(LayoutElementType::HTMLSelectElement))) {
+                    collect_rendered_children(node, state, context, &mut items);
                 }
                 return items;
             }
@@ -1362,7 +1435,7 @@ fn rendered_text_collection_steps(
                 },
                 // Step 9: If node's used value of 'display' is block-level or 'table-caption',
                 // then append 1 (a required line break count) at the beginning and end of items.
-                Display::Block => {
+                _ if display.outside() == DisplayOutside::Block => {
                     surrounding_line_breaks = 1;
                 },
                 Display::TableCaption => {
@@ -1430,9 +1503,7 @@ fn rendered_text_collection_steps(
                 _ => {
                     // Now we can finally iterate over all children, appending whatever
                     // they produce to items.
-                    for child in node.dom_children() {
-                        items.append(&mut rendered_text_collection_steps(child, state, context));
-                    }
+                    collect_rendered_children(node, state, context, &mut items);
                 },
             }
 
