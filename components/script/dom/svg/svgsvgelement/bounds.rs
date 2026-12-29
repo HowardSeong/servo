@@ -219,6 +219,31 @@ impl SVGSVGElement {
                 if let usvg::Node::Group(child) = node {
                     pending.push(child);
                 }
+                if let usvg::Node::Text(text) = node {
+                    // A tspan may cross positioning chunks or contain other
+                    // spans. Combine shaped glyph cells before transforming
+                    // into viewport space, preserving the local getBBox.
+                    let mut spans = FxHashMap::<usize, usvg::Rect>::default();
+                    for span in text.layouted() {
+                        for id in &span.tspan_ids {
+                            if let Some(key) = keys.get(id) {
+                                let cells = span.cell_bounds.to_rect();
+                                spans
+                                    .entry(*key)
+                                    .and_modify(|bounds| {
+                                        *bounds = bounds.join(&cells).unwrap_or(*bounds)
+                                    })
+                                    .or_insert(cells);
+                            }
+                        }
+                    }
+                    for (key, local) in spans {
+                        if let Some(bounds) = local.transform(text.abs_transform()) {
+                            transforms.insert(key, coefficients(text.abs_transform()));
+                            rects.insert(key, GraphicsRect::from_bounds(bounds, local, None));
+                        }
+                    }
+                }
                 if let Some(key) = markers.get(node.id()) {
                     transforms.insert(*key, coefficients(group.abs_transform()));
                     if let Some(bounds) = group.abs_bounding_box()
