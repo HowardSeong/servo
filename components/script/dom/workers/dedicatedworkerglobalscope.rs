@@ -1026,6 +1026,11 @@ impl DedicatedWorkerGlobalScope {
         let pipeline_id = self.upcast::<GlobalScope>().pipeline_id();
         let task = Box::new(task!(forward_error_to_worker_object: move |cx| {
             let worker = worker.root();
+            // Like queued messages, errors from interrupted evaluation must
+            // not reach the parent after it has terminated this worker.
+            if worker.is_terminated() {
+                return;
+            }
             let global = worker.global();
 
             // Step 7.2.2. Set notHandled to the result of firing an event named error at workerObject, using ErrorEvent,
