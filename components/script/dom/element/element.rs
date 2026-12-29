@@ -5892,6 +5892,9 @@ impl VirtualMethods for Element {
             return;
         }
 
+        self.owner_window()
+            .layout()
+            .forget_scroll_offsets(self.upcast::<Node>().to_opaque());
         self.fullscreen_removing_steps(cx);
 
         self.unregister_current_id_and_name_attribute(cx);

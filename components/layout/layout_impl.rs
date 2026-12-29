@@ -209,6 +209,10 @@ pub struct LayoutThread {
     /// The [`StackingContextTree`] cached from previous layouts.
     stacking_context_tree: RefCell<Option<StackingContextTree>>,
 
+    /// A connected element can lose its scroll frame temporarily (e.g. display:none).
+    /// Queries still consult only the current tree. Never keep detached node IDs.
+    saved_scroll_offsets: RefCell<FxHashMap<ExternalScrollId, LayoutVector2D>>,
+
     // A cache that maps image resources specified in CSS (e.g as the `url()` value
     // for `background-image` or `content` properties) to either the final resolved
     // image data, or an error if the image cache failed to load/decode the image.
@@ -781,6 +785,9 @@ impl Layout for LayoutThread {
             .paint_info
             .scroll_tree
             .set_all_scroll_offsets(scroll_states);
+        for (&id, &offset) in &offsets {
+            self.remember_scroll_offset(id, offset);
+        }
 
         // Accessibility node bounds are relative to the viewport origin, so a renderer scroll
         // makes every one of them stale without any reflow occurring. Requesting an accessibility
@@ -794,6 +801,22 @@ impl Layout for LayoutThread {
             };
 
             self.set_force_accessibility_update_if_active();
+        }
+    }
+
+    fn forget_scroll_offsets(&self, node: style::dom::OpaqueNode) {
+        use layout_api::{FragmentType, combine_id_with_fragment_type};
+        let mut saved = self.saved_scroll_offsets.borrow_mut();
+        if saved.is_empty() {
+            return;
+        }
+        for fragment in [
+            FragmentType::FragmentBody,
+            FragmentType::BeforePseudoContent,
+            FragmentType::AfterPseudoContent,
+        ] {
+            let id = combine_id_with_fragment_type(node.id(), fragment);
+            saved.remove(&ExternalScrollId(id, self.id.into()));
         }
     }
 
@@ -939,6 +962,7 @@ impl LayoutThread {
             box_tree: Default::default(),
             fragment_tree: Default::default(),
             stacking_context_tree: Default::default(),
+            saved_scroll_offsets: Default::default(),
             paint_api: config.paint_api,
             stylist: Stylist::new(device, QuirksMode::NoQuirks),
             resolved_images_cache: Default::default(),
@@ -1655,9 +1679,6 @@ impl LayoutThread {
         };
 
         let mut stacking_context_tree = self.stacking_context_tree.borrow_mut();
-        let old_scroll_offsets = stacking_context_tree
-            .as_ref()
-            .map(|tree| tree.paint_info.scroll_tree.scroll_offsets());
 
         // This will be done during `StackingContextTree::new` below
         self.need_containing_block_calculation.set(false);
@@ -1674,14 +1695,19 @@ impl LayoutThread {
             &self.debug,
         );
 
-        // When a new StackingContextTree is built, it contains a freshly built
-        // ScrollTree. We want to preserve any existing scroll offsets in that tree,
-        // adjusted by any new scroll constraints.
-        if let Some(old_scroll_offsets) = old_scroll_offsets {
-            new_stacking_context_tree
-                .paint_info
-                .scroll_tree
-                .set_all_scroll_offsets(&old_scroll_offsets);
+        // Reapply saved positions only to existing scroll frames, then remember
+        // clamped offsets so growing the content cannot resurrect an old position.
+        let mut saved = self.saved_scroll_offsets.borrow_mut();
+        if !saved.is_empty() {
+            let scroll_tree = &mut new_stacking_context_tree.paint_info.scroll_tree;
+            scroll_tree.set_all_scroll_offsets(&saved);
+            let active = scroll_tree.scroll_offsets();
+            saved.retain(|id, position| {
+                if let Some(offset) = active.get(id) {
+                    *position = *offset;
+                }
+                *position != LayoutVector2D::zero()
+            });
         }
 
         if self.debug.is_enabled(DiagnosticsLoggingOption::ScrollTree) {
@@ -1801,6 +1827,15 @@ impl LayoutThread {
         true
     }
 
+    fn remember_scroll_offset(&self, id: ExternalScrollId, offset: LayoutVector2D) {
+        let mut saved = self.saved_scroll_offsets.borrow_mut();
+        if offset == LayoutVector2D::zero() {
+            saved.remove(&id);
+        } else {
+            saved.insert(id, offset);
+        }
+    }
+
     fn set_scroll_offset_from_script(
         &self,
         external_scroll_id: ExternalScrollId,
@@ -1820,6 +1855,7 @@ impl LayoutThread {
                 ScrollType::Script,
             )
         {
+            self.remember_scroll_offset(external_scroll_id, offset);
             self.paint_api.scroll_node_to_offset(
                 self.webview_id,
                 self.id.into(),

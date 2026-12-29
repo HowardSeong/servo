@@ -358,6 +358,9 @@ pub trait Layout {
     /// not exist in the tree.
     fn scroll_offset(&self, id: ExternalScrollId) -> Option<LayoutVector2D>;
 
+    /// Forget offsets retained across changes to the scrollable boxes of a connected node.
+    fn forget_scroll_offsets(&self, node: OpaqueNode);
+
     /// Returns true if this layout needs to produce a new display list for rendering updates.
     fn needs_new_display_list(&self) -> bool;
 
