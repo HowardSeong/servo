@@ -2,8 +2,13 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use crate::dom::bindings::root::MutNullableDom;
+use crate::dom::element::AttributeMutation;
+use crate::dom::element::attributes::storage::AttrRef;
+use crate::dom::svg::svgstringlist::SVGStringList;
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix};
+use js::context::JSContext;
 use stylo_dom::ElementState;
 
 use crate::dom::bindings::codegen::Bindings::SVGGraphicsElementBinding::{
@@ -22,6 +27,8 @@ use crate::dom::svg::svgsvgelement::SVGSVGElement;
 #[dom_struct]
 pub(crate) struct SVGGraphicsElement {
     svgelement: SVGElement,
+    extensions: MutNullableDom<SVGStringList>,
+    languages: MutNullableDom<SVGStringList>,
 }
 
 impl SVGGraphicsElement {
@@ -64,18 +71,49 @@ impl SVGGraphicsElement {
         document: &Document,
     ) -> SVGGraphicsElement {
         SVGGraphicsElement {
+            extensions: Default::default(),
+            languages: Default::default(),
             svgelement: SVGElement::new_inherited_with_state(state, tag_name, prefix, document),
         }
     }
 }
 
 impl VirtualMethods for SVGGraphicsElement {
+    fn attribute_mutated(
+        &self,
+        cx: &mut JSContext,
+        attr: AttrRef<'_>,
+        mutation: AttributeMutation,
+    ) {
+        let list = match &**attr.local_name() {
+            "requiredExtensions" => self.extensions.get(),
+            "systemLanguage" => self.languages.get(),
+            _ => None,
+        };
+        if let Some(list) = list {
+            list.invalidate();
+        }
+        self.super_type()
+            .unwrap()
+            .attribute_mutated(cx, attr, mutation);
+    }
+
     fn super_type(&self) -> Option<&dyn VirtualMethods> {
         Some(self.upcast::<SVGElement>() as &dyn VirtualMethods)
     }
 }
 
 impl SVGGraphicsElementMethods<crate::DomTypeHolder> for SVGGraphicsElement {
+    fn RequiredExtensions(&self, cx: &mut JSContext) -> DomRoot<SVGStringList> {
+        self.extensions
+            .or_init(|| SVGStringList::new(cx, self.upcast(), "requiredExtensions"))
+    }
+
+    fn SystemLanguage(&self, cx: &mut JSContext) -> DomRoot<SVGStringList> {
+        self.languages
+            .or_init(|| SVGStringList::new(cx, self.upcast(), "systemLanguage"))
+    }
+
     /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGGraphicsElement__getCTM>
     fn GetCTM(&self, cx: &mut js::context::JSContext) -> Option<DomRoot<DOMMatrix>> {
         self.coordinate_matrix(cx, false)

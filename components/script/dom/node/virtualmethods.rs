@@ -74,6 +74,9 @@ use crate::dom::node::{
 use crate::dom::shadowroot::shadowroot::ShadowRoot;
 use crate::dom::svg::svgaelement::SVGAElement;
 use crate::dom::svg::svgcircleelement::SVGCircleElement;
+use crate::dom::svg::svgdescelement::SVGDescElement;
+use crate::dom::svg::svgmetadataelement::SVGMetadataElement;
+use crate::dom::svg::svgswitchelement::SVGSwitchElement;
 use crate::dom::svg::svgdefselement::SVGDefsElement;
 use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::svg::svgellipseelement::SVGEllipseElement;
@@ -438,6 +441,9 @@ pub(crate) fn vtable_for(node: &Node) -> &dyn VirtualMethods {
             SVGGraphicsElementTypeId::SVGSymbolElement,
         ))) => node.downcast::<SVGSymbolElement>().unwrap() as &dyn VirtualMethods,
         NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGGraphicsElement(
+            SVGGraphicsElementTypeId::SVGSwitchElement,
+        ))) => node.downcast::<SVGSwitchElement>().unwrap() as &dyn VirtualMethods,
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGGraphicsElement(
             SVGGraphicsElementTypeId::SVGDefsElement,
         ))) => node.downcast::<SVGDefsElement>().unwrap() as &dyn VirtualMethods,
         NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGGradientElement(
@@ -448,6 +454,12 @@ pub(crate) fn vtable_for(node: &Node) -> &dyn VirtualMethods {
         ))) => node.downcast::<SVGRadialGradientElement>().unwrap() as &dyn VirtualMethods,
         NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGMarkerElement)) => {
             node.downcast::<SVGMarkerElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGDescElement)) => {
+            node.downcast::<SVGDescElement>().unwrap() as &dyn VirtualMethods
+        },
+        NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGMetadataElement)) => {
+            node.downcast::<SVGMetadataElement>().unwrap() as &dyn VirtualMethods
         },
         NodeTypeId::Element(ElementTypeId::SVGElement(SVGElementTypeId::SVGStopElement)) => {
             node.downcast::<SVGStopElement>().unwrap() as &dyn VirtualMethods

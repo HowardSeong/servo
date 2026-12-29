@@ -5,6 +5,7 @@
 // https://svgwg.org/svg2-draft/struct.html#InterfaceSVGSymbolElement
 [Exposed=Window]
 interface SVGSymbolElement : SVGGraphicsElement {
+  [SameObject] readonly attribute SVGAnimatedRect viewBox;
 };
 
 //SVGSymbolElement includes SVGFitToViewBox;

@@ -19,4 +19,9 @@ interface SVGGraphicsElement : SVGElement {
   [NewObject] DOMMatrix? getScreenCTM();
 };
 
-//SVGGraphicsElement includes SVGTests;
+interface mixin SVGTests {
+  [SameObject] readonly attribute SVGStringList requiredExtensions;
+  [SameObject] readonly attribute SVGStringList systemLanguage;
+};
+
+SVGGraphicsElement includes SVGTests;

@@ -2,6 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use crate::dom::bindings::codegen::Bindings::SVGSymbolElementBinding::SVGSymbolElementMethods;
+use crate::dom::bindings::root::MutNullableDom;
+use crate::dom::svg::svganimatedrect::SVGAnimatedRect;
 use std::rc::Rc;
 
 use dom_struct::dom_struct;
@@ -18,6 +21,7 @@ use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
 #[dom_struct]
 pub(crate) struct SVGSymbolElement {
     svggraphicselement: SVGGraphicsElement,
+    view_box: MutNullableDom<SVGAnimatedRect>,
 }
 
 impl SVGSymbolElement {
@@ -27,6 +31,7 @@ impl SVGSymbolElement {
         document: &Document,
     ) -> SVGSymbolElement {
         SVGSymbolElement {
+            view_box: Default::default(),
             svggraphicselement: SVGGraphicsElement::new_inherited(local_name, prefix, document),
         }
     }
@@ -46,6 +51,13 @@ impl SVGSymbolElement {
             document,
             proto,
         )
+    }
+}
+
+impl SVGSymbolElementMethods<crate::DomTypeHolder> for SVGSymbolElement {
+    fn ViewBox(&self, cx: &mut js::context::JSContext) -> DomRoot<SVGAnimatedRect> {
+        self.view_box
+            .or_init(|| SVGAnimatedRect::new(cx, self.upcast()))
     }
 }
 

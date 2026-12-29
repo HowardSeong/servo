@@ -224,6 +224,13 @@ impl SVGElementMethods<crate::DomTypeHolder> for SVGElement {
         self.as_element().nonce_value().into()
     }
 
+    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGElement__viewportElement>
+    fn GetViewportElement(&self, no_gc: &NoGC) -> Option<DomRoot<SVGElement>> {
+        // An uninstantiated symbol does not create a viewport in the
+        // source tree. Use the same flat-tree boundary as ownerSVGElement.
+        self.GetOwnerSVGElement(no_gc).map(DomRoot::upcast)
+    }
+
     /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGElement__ownerSVGElement>
     fn GetOwnerSVGElement(&self, no_gc: &NoGC) -> Option<DomRoot<SVGSVGElement>> {
         let mut ancestor = self

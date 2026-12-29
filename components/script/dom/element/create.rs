@@ -91,6 +91,9 @@ use crate::dom::mathml::mathmlanchorelement::MathMLAnchorElement;
 use crate::dom::mathml::mathmlelement::MathMLElement;
 use crate::dom::svg::svgaelement::SVGAElement;
 use crate::dom::svg::svgcircleelement::SVGCircleElement;
+use crate::dom::svg::svgdescelement::SVGDescElement;
+use crate::dom::svg::svgmetadataelement::SVGMetadataElement;
+use crate::dom::svg::svgswitchelement::SVGSwitchElement;
 use crate::dom::svg::svgdefselement::SVGDefsElement;
 use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::svg::svgellipseelement::SVGEllipseElement;
@@ -154,6 +157,9 @@ fn create_svg_element(
         local_name!("text") => make!(SVGTextElement),
         local_name!("tspan") => make!(SVGTSpanElement),
         local_name!("use") => make!(SVGUseElement),
+        ref local if &**local == "desc" => make!(SVGDescElement),
+        ref local if &**local == "metadata" => make!(SVGMetadataElement),
+        ref local if &**local == "switch" => make!(SVGSwitchElement),
         _ => make!(SVGElement),
     }
 }

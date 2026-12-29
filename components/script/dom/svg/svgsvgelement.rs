@@ -25,8 +25,10 @@ use uuid::Uuid;
 use xml5ever::serialize::TraversalScope;
 
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
+use crate::dom::bindings::codegen::Bindings::ElementBinding::ElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::SVGSVGElementBinding::SVGSVGElementMethods;
+use crate::dom::bindings::codegen::UnionTypes::TrustedHTMLOrTrustedScriptOrTrustedScriptURLOrString as TrustedTypeOrString;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::MutNullableDom;
@@ -128,7 +130,7 @@ impl SVGSVGElement {
             error!("Unable to clone SVG tree");
             return None;
         }
-        self.resolve_presentation_variables(cx, &cloned_node);
+        self.resolve_document_context(cx, &cloned_node);
         self.process_use_elements(cx, &cloned_node);
         Some(cloned_node)
     }
@@ -166,7 +168,7 @@ impl SVGSVGElement {
     // The standalone SVG rasterizer cannot see custom properties
     // inherited from the embedding document. Keep the live attributes
     // intact and materialize their computed values on the image copy.
-    fn resolve_presentation_variables(&self, cx: &mut JSContext, copy: &Node) {
+    fn resolve_document_context(&self, cx: &mut JSContext, copy: &Node) {
         let document = self.owner_document();
         let original = self.upcast::<Node>().traverse_preorder(ShadowIncluding::No);
         for (source, target) in original.zip(copy.traverse_preorder(ShadowIncluding::No)) {
@@ -177,6 +179,30 @@ impl SVGSVGElement {
             let Some(target) = target.downcast::<Element>() else {
                 continue;
             };
+            // Both object geometry and rasterization consume this copy. usvg
+            // otherwise uses its own default locale instead of navigator.language.
+            if source.has_attribute(&LocalName::from("systemLanguage"))
+                && let Some(tags) = source.GetAttribute("systemLanguage".into())
+            {
+                let language = crate::dom::navigatorinfo::Language();
+                let language = language.str();
+                let matches = tags.str().split(',').any(|tag| {
+                    let tag = tag.trim_ascii();
+                    tag.get(..language.len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&language))
+                        && (tag.len() == language.len()
+                            || tag.as_bytes().get(language.len()) == Some(&b'-'))
+                });
+                if matches {
+                    target.RemoveAttribute(cx, "systemLanguage".into());
+                } else {
+                    let _ = target.SetAttribute(
+                        cx,
+                        "systemLanguage".into(),
+                        TrustedTypeOrString::String(DOMString::new()),
+                    );
+                }
+            }
             let attributes = source.attrs().borrow();
             let Some(hints) = attributes.presentational_hints() else {
                 continue;
@@ -342,6 +368,19 @@ impl<'dom> LayoutDom<'dom, SVGSVGElement> {
 }
 
 impl SVGSVGElementMethods<crate::DomTypeHolder> for SVGSVGElement {
+    /// <https://svgwg.org/svg2-draft/struct.html#__svg__SVGSVGElement__getElementById>
+    fn GetElementById(&self, id: DOMString) -> Option<DomRoot<Element>> {
+        if id.is_empty() {
+            return None;
+        }
+        // A document-wide id lookup can select a duplicate outside this SVG.
+        self.upcast::<Node>()
+            .traverse_preorder(ShadowIncluding::No)
+            .skip(1)
+            .filter_map(DomRoot::downcast::<Element>)
+            .find(|element| element.get_id().is_some_and(|value| &*value == &*id))
+    }
+
     fn ViewBox(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedRect> {
         self.view_box
             .or_init(|| SVGAnimatedRect::new(cx, self.upcast()))
