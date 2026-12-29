@@ -671,6 +671,11 @@ impl CacheMethods<crate::DomTypeHolder> for Cache {
         self.match_all_for_request(cx, request, options, CacheMatchMode::All)
     }
 
+    /// <https://w3c.github.io/ServiceWorker/#cache-add>
+    fn Add(&self, cx: &mut JSContext, request: RequestOrUSVString) -> RootedPromise {
+        self.AddAll(cx, vec![request])
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#cache-addAll>
     fn AddAll(&self, cx: &mut JSContext, requests: Vec<RequestOrUSVString>) -> RootedPromise {
         let global = self.global();
