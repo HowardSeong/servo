@@ -1125,9 +1125,46 @@ impl InlineFormattingContextLayout<'_> {
         })
     }
 
+    /// Measure adjacent nonwrapping text boxes only up to the first
+    /// overflow. If they won't fit, prefer the normal break before the
+    /// group to an emergency break between its children.
+    fn nowrap_text_overflows(items: &[InlineItem], available: Au) -> bool {
+        let mut depth = 0;
+        let mut advance = Au::zero();
+        for item in items {
+            match item {
+                InlineItem::StartInlineBox(inline) => {
+                    if *inline.borrow().base.style.get_text_wrap_mode() != TextWrapMode::Nowrap {
+                        break;
+                    }
+                    depth += 1;
+                },
+                InlineItem::EndInlineBox(_) if depth > 0 => depth -= 1,
+                InlineItem::OutOfFlowAbsolutelyPositionedBox(..) => {},
+                InlineItem::TextRun(text) if depth > 0 => {
+                    for item in &text.borrow().items {
+                        let TextRunItem::TextSegment(segment) = item else {
+                            return false;
+                        };
+                        for slice in &segment.runs {
+                            advance += slice.total_advance();
+                            if advance - slice.removable_advance() - slice.hangable_advance()
+                                > available
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                },
+                _ => break,
+            }
+        }
+        false
+    }
+
     /// Start laying out a particular [`InlineBox`] into line items. This will push
     /// a new [`InlineBoxContainerState`] onto [`Self::inline_box_state_stack`].
-    fn start_inline_box(&mut self, inline_box: &InlineBox) {
+    fn start_inline_box(&mut self, inline_box: &InlineBox, remaining: &[InlineItem]) {
         // An unwrappable inline still permits a break at its boundary when
         // the common parent allows emergency wrapping.
         let parent = self
@@ -1139,6 +1176,16 @@ impl InlineFormattingContextLayout<'_> {
             && *inline_box.base.style.get_text_wrap_mode() == TextWrapMode::Nowrap
         {
             self.process_soft_wrap_opportunity();
+            if self.current_line.has_content
+                && self.current_line.trailing_removable_white_space > Au::zero()
+                && self.text_wrap_mode == TextWrapMode::Wrap
+                && Self::nowrap_text_overflows(
+                    remaining,
+                    self.containing_block().inline_size() - self.current_line.inline_position,
+                )
+            {
+                self.process_line_break(false, false);
+            }
         }
         let containing_block = self.containing_block();
         let inline_box_state = InlineBoxContainerState::new(
@@ -1218,7 +1265,13 @@ impl InlineFormattingContextLayout<'_> {
             // Nested content also belongs to the enclosing inline. Restore
             // the common ancestor's wrap mode when that box closes too.
             self.current_inline_container_state().has_content.set(true);
-            self.propagate_current_nesting_level_white_space_style();
+            // A collapsed space at the end of a nowrap run belongs to that
+            // run. Keep its policy until the next character is consumed.
+            if self.text_wrap_mode != TextWrapMode::Nowrap
+                || self.current_line_segment.trailing_removable_white_space == Au::zero()
+            {
+                self.propagate_current_nesting_level_white_space_style();
+            }
         }
 
         let pbm_inline_end = inline_box_state.pbm_inline_end();
@@ -2380,7 +2433,7 @@ impl InlineFormattingContext {
             ignore_block_margins_for_stretch,
         };
 
-        for item in self.inline_items.iter() {
+        for (index, item) in self.inline_items.iter().enumerate() {
             // Any new box should flush a pending hard line break.
             if !matches!(item, InlineItem::EndInlineBox(..)) {
                 layout.possibly_flush_deferred_forced_line_break();
@@ -2388,7 +2441,7 @@ impl InlineFormattingContext {
 
             match item {
                 InlineItem::StartInlineBox(inline_box) => {
-                    layout.start_inline_box(&inline_box.borrow());
+                    layout.start_inline_box(&inline_box.borrow(), &self.inline_items[index..]);
                 },
                 InlineItem::EndInlineBox(..) => layout.finish_inline_box(),
                 InlineItem::TextRun(run) => run.borrow().layout_into_line_items(&mut layout),
@@ -3348,8 +3401,10 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
                         || Self::wraps_anywhere(self.constraint_space.style),
                         |(_, anywhere)| *anywhere,
                     )
-                    && *layout_style.style().get_text_wrap_mode() == TextWrapMode::Nowrap
                 {
+                    // Intrinsic width includes emergency breaks at the
+                    // common parent's inline boundaries, including runs
+                    // that contain just one glyph.
                     self.line_break_opportunity();
                 }
                 let padding = layout_style
