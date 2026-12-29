@@ -5429,7 +5429,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         if let Some(id) = animation_id {
             animation.SetId(id);
         }
-        animation.Play(cx);
+        animation.Play(cx)?;
         Ok(animation)
     }
 }

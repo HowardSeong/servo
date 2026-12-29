@@ -19,13 +19,13 @@ interface Animation : EventTarget {
   readonly attribute boolean pending;
   readonly attribute Promise<Animation> ready;
   readonly attribute Promise<Animation> finished;
-  //          attribute EventHandler             onfinish;
-  //          attribute EventHandler             oncancel;
+  attribute EventHandler onfinish;
+  attribute EventHandler oncancel;
   //          attribute EventHandler             onremove;
   undefined cancel();
   [Throws] undefined finish();
-  undefined play();
-  undefined pause();
+  [Throws] undefined play();
+  [Throws] undefined pause();
   undefined updatePlaybackRate(double playbackRate);
   [Throws] undefined reverse();
   // undefined persist();

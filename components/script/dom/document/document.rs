@@ -7840,6 +7840,10 @@ fn update_with_current_instant(marker: &Cell<Option<CrossProcessInstant>>) {
 
 #[derive(JSTraceable, MallocSizeOf)]
 pub(crate) enum AnimationFrameCallback {
+    PlaybackEvent {
+        animation: Dom<crate::dom::animation::Animation>,
+        event: Dom<crate::dom::animationplaybackevent::AnimationPlaybackEvent>,
+    },
     AnimationTick { animation: Dom<crate::dom::animation::Animation> },
     AnimationReady { animation: Dom<crate::dom::animation::Animation> },
     #[cfg(feature = "devtools")]
@@ -7859,6 +7863,9 @@ impl AnimationFrameCallback {
                 let msg = ScriptToDevtoolsControlMsg::FramerateTick(actor_name.clone(), now);
                 let devtools_sender = document.window().as_global_scope().devtools_chan().unwrap();
                 devtools_sender.send(msg).unwrap();
+            },
+            AnimationFrameCallback::PlaybackEvent { ref animation, ref event } => {
+                event.upcast::<Event>().fire(cx, animation.upcast());
             },
             AnimationFrameCallback::AnimationTick { ref animation } => {
                 animation.tick(cx);
