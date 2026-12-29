@@ -23,6 +23,7 @@ pub(crate) struct Contribution {
     pub columns_shared: bool,
     pub rows_shared: bool,
     pub constrained_standalone: bool,
+    pub intrinsic_column: bool,
     pub edge: bool,
     pub margin: Rect<taffy::LengthPercentageAuto>,
 }
@@ -200,6 +201,10 @@ impl TaffyContainer {
             };
             let (x, end_x) = project(physical_x, width, columns_shared)?;
             let (y, end_y) = project(physical_y, height, rows_shared)?;
+            // Row sizing depends on line wrapping inside the subgrid's
+            // content box. Preserve the standalone column insets through
+            // nested projections into the root grid.
+            let include_columns = columns_shared || !constrained_standalone;
             let m = descendant.margin();
             touched[0] |= x == 0;
             touched[1] |= end_x == width;
@@ -211,6 +216,15 @@ impl TaffyContainer {
                 columns_shared,
                 rows_shared,
                 constrained_standalone,
+                intrinsic_column: !vertical
+                    && !columns_shared
+                    && matches!(horizontal, GenericGridTemplateComponent::None)
+                    && position
+                        .grid_auto_columns
+                        .0
+                        .iter()
+                        .all(|track| track.is_initial())
+                    && physical_x.1 == physical_x.0 + 1,
                 edge: false,
                 baseline_alignment: baseline_alignment(&self.style, &item.style),
                 column: if columns_shared {
@@ -224,9 +238,9 @@ impl TaffyContainer {
                     rows.clone()
                 },
                 margin: Rect {
-                    left: length(margin(m.left)? + extra(columns_shared, x == 0, left, dx)),
+                    left: length(margin(m.left)? + extra(include_columns, x == 0, left, dx)),
                     right: length(
-                        margin(m.right)? + extra(columns_shared, end_x == width, right, dx),
+                        margin(m.right)? + extra(include_columns, end_x == width, right, dx),
                     ),
                     top: length(margin(m.top)? + extra(rows_shared, y == 0, top, dy)),
                     bottom: length(
@@ -261,6 +275,7 @@ impl TaffyContainer {
                 columns_shared,
                 rows_shared,
                 constrained_standalone,
+                intrinsic_column: false,
                 edge: true,
                 baseline_alignment: AlignFlags::NORMAL,
                 column,

@@ -698,6 +698,13 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle
         if self.inherits_axis(true) {
             return Some(taffy::AlignSelf::STRETCH);
         }
+        // Let the intrinsic measurement respect the min-content floor of
+        // an implicit auto column instead of stretching to a narrower area.
+        if self.contribution.is_some_and(|item| item.intrinsic_column)
+            && self.style.get_position().justify_self.0.value() == stylo::AlignFlags::AUTO
+        {
+            return Some(taffy::AlignSelf::START);
+        }
         convert::self_alignment(self.style.get_position().justify_self.0)
     }
 }
