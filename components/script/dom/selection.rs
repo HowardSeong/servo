@@ -1753,7 +1753,21 @@ impl<'no_gc> FlatTreeSelection<'no_gc> {
     /// Append the rendered text slice of `character_data` bounded by this selection to `output`.
     fn append_character_data_text(&self, character_data: &CharacterData, output: &mut DOMString) {
         let range = self.range_for_character_data(character_data);
-        let Some(text) = character_data.rendered_text(range) else {
+        let Some(text) = character_data.rendered_text(range).or_else(|| {
+            let node = character_data.upcast::<Node>();
+            let viewport = node.GetParentNode()?.outer_svg_viewport()?;
+            let start = if node == &**self.start.container {
+                self.start.offset
+            } else {
+                0
+            };
+            let end = if node == &**self.end.container {
+                self.end.offset
+            } else {
+                u32::MAX
+            };
+            viewport.selected_text(node, start, end)
+        }) else {
             return;
         };
         output.push_str(&text);

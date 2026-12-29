@@ -11,7 +11,9 @@ use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::num::Finite;
 
 use crate::dom::bindings::codegen::Bindings::DOMPointBinding::DOMPointInit;
+use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::SVGTextContentElementBinding::SVGTextContentElementMethods;
+use crate::dom::bindings::codegen::Bindings::SelectionBinding::SelectionMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::document::Document;
@@ -65,6 +67,34 @@ impl SVGTextContentElementMethods<crate::DomTypeHolder> for SVGTextContentElemen
     fn GetNumberOfChars(&self, cx: &mut JSContext) -> i32 {
         self.measure(cx, |advances| advances.len().min(i32::MAX as usize) as i32)
             .unwrap_or(0)
+    }
+
+    /// <https://svgwg.org/svg2-draft/text.html#__svg__SVGTextContentElement__selectSubString>
+    fn SelectSubString(&self, cx: &mut JSContext, charnum: u32, nchars: u32) -> Fallible<()> {
+        let node = self.upcast::<Node>();
+        let count = self.GetNumberOfChars(cx) as u32;
+        if charnum >= count {
+            return Err(Error::IndexSize(None));
+        }
+        let Some(viewport) = node.outer_svg_viewport() else {
+            return Ok(());
+        };
+        let Some((anchor, start)) = viewport.text_source_position(node, charnum) else {
+            return Ok(());
+        };
+        let end = charnum.saturating_add(nchars).min(count);
+        let (focus, finish) = if end == charnum {
+            (anchor.clone(), start)
+        } else {
+            let Some((focus, last)) = viewport.text_source_position(node, end - 1) else {
+                return Ok(());
+            };
+            (focus, last + 1)
+        };
+        if let Some(selection) = node.owner_doc().GetSelection(cx) {
+            selection.SetBaseAndExtent(cx, &anchor, start, &focus, finish)?;
+        }
+        Ok(())
     }
 
     /// <https://svgwg.org/svg2-draft/text.html#__svg__SVGTextContentElement__getComputedTextLength>

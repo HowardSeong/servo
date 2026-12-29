@@ -20,5 +20,5 @@ interface SVGTextContentElement : SVGGraphicsElement {
   [NewObject, Throws] DOMRect getExtentOfChar(unsigned long charnum);
   [Throws] float getRotationOfChar(unsigned long charnum);
   long getCharNumAtPosition(optional DOMPointInit point = {});
-  // undefined selectSubString(unsigned long charnum, unsigned long nchars);
+  [Throws] undefined selectSubString(unsigned long charnum, unsigned long nchars);
 };

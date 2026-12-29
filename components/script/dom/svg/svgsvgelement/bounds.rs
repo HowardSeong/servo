@@ -77,6 +77,54 @@ impl GraphicsRect {
 }
 
 impl GraphicsBounds {
+    // Match rendered SVG characters to DOM UTF-16 offsets. XML whitespace
+    // collapses before shaping, so a source unit may have no rendered cell.
+    fn consume_unit(&self, cursor: &mut usize, limit: usize, value: u16) -> Option<bool> {
+        let normalized = match value {
+            9 | 10 | 13 => 32,
+            other => other,
+        };
+        if *cursor < limit && self.text_units.get(*cursor)?.code_unit == normalized {
+            *cursor += 1;
+            Some(true)
+        } else if normalized == 32 {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn source_interval(&self, node: &Node, start: u32, end: u32) -> Option<(usize, usize, usize)> {
+        let parent = node.GetParentNode()?;
+        let &(mut cursor, limit) = self.text_ranges.get(&parent.to_opaque().0)?;
+        for child in parent.children() {
+            if let Some(&(_, after)) = self.text_ranges.get(&child.to_opaque().0) {
+                cursor = after;
+                continue;
+            }
+            let Some(text) = child.downcast::<Text>() else {
+                continue;
+            };
+            let data = text.upcast::<CharacterData>().data();
+            let selected = &*child == node;
+            let mut first = cursor;
+            for (index, value) in data.encode_utf16().enumerate() {
+                if selected && index == end as usize {
+                    break;
+                }
+                self.consume_unit(&mut cursor, limit, value)?;
+                if selected && index < start as usize {
+                    first = cursor;
+                }
+            }
+            if !selected {
+                continue;
+            }
+            return Some((first, cursor, limit));
+        }
+        None
+    }
+
     /// Sample the painted path at the query point in its own coordinate
     /// system. Testing the bounding box alone would include holes and corners.
     fn path_contains(path: &usvg::Path, x: f32, y: f32) -> bool {
@@ -462,6 +510,60 @@ impl SVGSVGElement {
         Some(measure(&geometry.text_units[start..end]))
     }
 
+    /// Locate the original DOM node of an addressable character. Only
+    /// descend into spans whose logical range contains the requested unit.
+    pub(crate) fn text_source_position(
+        &self,
+        node: &Node,
+        index: u32,
+    ) -> Option<(DomRoot<Node>, u32)> {
+        let cache = self.graphics_bounds.borrow();
+        let geometry = cache.as_ref()?;
+        let &(mut cursor, mut limit) = geometry.text_ranges.get(&node.to_opaque().0)?;
+        let target = cursor.checked_add(index as usize)?;
+        let mut parent = DomRoot::from_ref(node);
+        'descend: while target < limit {
+            for child in parent.children() {
+                if let Some(&(start, after)) = geometry.text_ranges.get(&child.to_opaque().0) {
+                    if (start..after).contains(&target) {
+                        parent = child;
+                        cursor = start;
+                        limit = after;
+                        continue 'descend;
+                    }
+                    cursor = after;
+                    continue;
+                }
+                if let Some(text) = child.downcast::<Text>() {
+                    let data = text.upcast::<CharacterData>().data();
+                    for (offset, value) in data.encode_utf16().enumerate() {
+                        let current = cursor;
+                        if geometry.consume_unit(&mut cursor, limit, value)? && current == target {
+                            return Some((child.clone(), offset as u32));
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        None
+    }
+
+    /// SVG text has no individual layout fragments. Read its shaped,
+    /// whitespace-normalized units using the same offsets as Range rectangles.
+    pub(crate) fn selected_text(&self, node: &Node, start: u32, end: u32) -> Option<String> {
+        let cache = self.graphics_bounds.borrow();
+        let geometry = cache.as_ref()?;
+        let (first, after, _) = geometry.source_interval(node, start, end)?;
+        let units: Vec<_> = geometry
+            .text_units
+            .get(first..after)?
+            .iter()
+            .map(|unit| unit.code_unit)
+            .collect();
+        Some(String::from_utf16_lossy(&units))
+    }
+
     /// Match DOM offsets to the logical UTF-16 stream after SVG whitespace
     /// processing. Nested spans already have absolute ranges in that stream.
     pub(crate) fn text_range_rect(
@@ -475,72 +577,36 @@ impl SVGSVGElement {
         let transform = self.graphics_transform(cx, &parent, true)?;
         let cache = self.graphics_bounds.borrow();
         let geometry = cache.as_ref()?;
-        let &(mut cursor, limit) = geometry.text_ranges.get(&parent.to_opaque().0)?;
+        let (first, cursor, limit) = geometry.source_interval(node, start, end)?;
         let units = &geometry.text_units[..limit];
-        for child in parent.children() {
-            if let Some(&(_, after)) = geometry.text_ranges.get(&child.to_opaque().0) {
-                cursor = after;
-                continue;
+        let (range, caret) = if first < cursor {
+            (first..cursor, None)
+        } else if start != end {
+            return None;
+        } else if cursor < limit {
+            (cursor..cursor + 1, Some(false))
+        } else {
+            (cursor.checked_sub(1)?..cursor, Some(true))
+        };
+        let mut left = f64::INFINITY;
+        let mut top = f64::INFINITY;
+        let mut right = f64::NEG_INFINITY;
+        let mut bottom = f64::NEG_INFINITY;
+        for cell in units.get(range)?.iter().filter_map(|unit| unit.cell) {
+            for [x, y] in cell.corners(caret) {
+                let point = transform.transform_point2d(Point2D::new(x, y))?;
+                left = left.min(point.x);
+                top = top.min(point.y);
+                right = right.max(point.x);
+                bottom = bottom.max(point.y);
             }
-            let Some(text) = child.downcast::<Text>() else {
-                continue;
-            };
-            let data = text.upcast::<CharacterData>().data();
-            let selected = &*child == node;
-            let mut first = cursor;
-            for (index, value) in data.encode_utf16().enumerate() {
-                if selected && index == end as usize {
-                    break;
-                }
-                let normalized = match value {
-                    9 | 10 | 13 => 32,
-                    other => other,
-                };
-                if units
-                    .get(cursor)
-                    .is_some_and(|unit| unit.code_unit == normalized)
-                {
-                    cursor += 1;
-                } else if normalized != 32 {
-                    return None;
-                }
-                if selected && index < start as usize {
-                    first = cursor;
-                }
-            }
-            if !selected {
-                continue;
-            }
-            let (range, caret) = if first < cursor {
-                (first..cursor, None)
-            } else if start != end {
-                return None;
-            } else if cursor < limit {
-                (cursor..cursor + 1, Some(false))
-            } else {
-                (cursor.checked_sub(1)?..cursor, Some(true))
-            };
-            let mut left = f64::INFINITY;
-            let mut top = f64::INFINITY;
-            let mut right = f64::NEG_INFINITY;
-            let mut bottom = f64::NEG_INFINITY;
-            for cell in units.get(range)?.iter().filter_map(|unit| unit.cell) {
-                for [x, y] in cell.corners(caret) {
-                    let point = transform.transform_point2d(Point2D::new(x, y))?;
-                    left = left.min(point.x);
-                    top = top.min(point.y);
-                    right = right.max(point.x);
-                    bottom = bottom.max(point.y);
-                }
-            }
-            return left.is_finite().then(|| {
-                Rect::new(
-                    Point2D::new(Au::from_f64_px(left), Au::from_f64_px(top)),
-                    Size2D::new(Au::from_f64_px(right - left), Au::from_f64_px(bottom - top)),
-                )
-            });
         }
-        None
+        left.is_finite().then(|| {
+            Rect::new(
+                Point2D::new(Au::from_f64_px(left), Au::from_f64_px(top)),
+                Size2D::new(Au::from_f64_px(right - left), Au::from_f64_px(bottom - top)),
+            )
+        })
     }
 
     pub(crate) fn caret_position_at(
@@ -590,22 +656,20 @@ impl SVGSVGElement {
                 let data = text.upcast::<CharacterData>().data();
                 let mut offset = 0;
                 for ch in data.chars() {
-                    let Some(unit) = geometry.text_units[..limit].get(cursor) else {
-                        break;
-                    };
-                    let width = ch.len_utf16();
-                    if unit.code_unit == ch.encode_utf16(&mut [0; 2])[0] {
-                        if let Some(end) =
-                            unit.cell.and_then(|cell| cell.caret_end(point.x, point.y))
-                        {
-                            return Some((
-                                child.clone(),
-                                offset + if end { width as u32 } else { 0 },
-                            ));
-                        }
-                        cursor += width;
+                    let current = cursor;
+                    let mut matched = false;
+                    for value in ch.encode_utf16(&mut [0; 2]) {
+                        matched |= geometry.consume_unit(&mut cursor, limit, *value)?;
                     }
-                    offset += width as u32;
+                    let width = ch.len_utf16() as u32;
+                    if matched
+                        && let Some(end) = geometry.text_units[current]
+                            .cell
+                            .and_then(|cell| cell.caret_end(point.x, point.y))
+                    {
+                        return Some((child.clone(), offset + if end { width } else { 0 }));
+                    }
+                    offset += width;
                 }
             }
         }
