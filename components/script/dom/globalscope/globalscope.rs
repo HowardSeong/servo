@@ -1071,6 +1071,15 @@ impl GlobalScope {
         );
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#eligible-for-messaging>
+    pub(crate) fn is_eligible_for_messaging(&self) -> bool {
+        if let Some(window) = self.downcast::<Window>() {
+            return window.Document().is_fully_active();
+        }
+        self.downcast::<WorkerGlobalScope>()
+            .is_some_and(|worker| !worker.is_closing())
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-broadcastchannel-postmessage>
     /// Step 7 and following steps.
     pub(crate) fn schedule_broadcast(&self, msg: BroadcastChannelMsg, channel_id: &Uuid) {
@@ -1080,10 +1089,7 @@ impl GlobalScope {
         if let BroadcastChannelState::Managed(router_id, _) =
             &*self.broadcast_channel_state.borrow()
         {
-            // Second, broadcast to other globals via the constellation.
-            //
-            // Note: for globals in the same script-thread,
-            // we could skip the hop to the constellation.
+            // Other event loops still receive messages through the constellation.
             let _ = self.script_to_constellation_chan().send(
                 ScriptToConstellationMessage::ScheduleBroadcast(*router_id, msg),
             );
@@ -1099,90 +1105,82 @@ impl GlobalScope {
         event: BroadcastChannelMsg,
         channel_id: Option<&Uuid>,
     ) {
-        let BroadcastChannelState::Managed(_, channels) = &*self.broadcast_channel_state.borrow()
-        else {
-            return;
-        };
-
-        let BroadcastChannelMsg {
-            data,
-            origin,
-            channel_name,
-        } = event;
-
-        // Step 7, a few preliminary steps.
-
-        // - Check the worker is not closing.
-        if let Some(worker) = self.downcast::<WorkerGlobalScope>() &&
-            worker.is_closing()
-        {
+        if channel_id.is_none() && event.source_agent == BroadcastChannel::agent_id() {
             return;
         }
-
-        // - Check the associated document is fully-active.
-        if let Some(window) = self.downcast::<Window>() &&
-            !window.Document().is_fully_active()
-        {
-            return;
-        }
-
-        // - Check for a case-sensitive match for the name of the channel.
-        let Some(channels) = channels.get(&channel_name.into()) else {
-            return;
-        };
-        channels
-            .iter()
-            .filter(|channel| {
-                // Step 8.
-                // Filter out the sender.
-                if let Some(id) = channel_id {
-                    channel.id() != id
-                } else {
-                    true
+        // Snapshot same-agent destinations at send time, before a handler can
+        // create a later listener. Separate globals may share an event loop.
+        let mut destinations = Vec::new();
+        let name = TracedDOMString::from(event.channel_name);
+        let mut collect = |global: &GlobalScope| {
+            let BroadcastChannelState::Managed(_, channels) =
+                &*global.broadcast_channel_state.borrow()
+            else {
+                return;
+            };
+            if global.origin().immutable() != &event.origin || !global.is_eligible_for_messaging() {
+                return;
+            }
+            if let Some(channels) = channels.get(&name) {
+                for channel in channels {
+                    if Some(channel.id()) != channel_id && !channel.closed() {
+                        destinations.push((channel.as_rooted(), DomRoot::from_ref(global)));
+                    }
                 }
-            })
-            .map(|channel| DomRoot::from_ref(&**channel))
-            // Step 9, sort by creation order,
-            // done by using a queue to store channels in creation order.
-            .for_each(|channel| {
-                let data = data.clone_for_broadcast();
-                let origin = origin.clone();
+            }
+        };
+        collect(self);
+        if channel_id.is_some() && self.is::<Window>() {
+            let ids = with_script_thread(|thread| thread.get_fully_active_document_ids());
+            for id in ids {
+                if let Some(window) = ScriptThread::find_window(id) {
+                    let other = window.upcast::<GlobalScope>();
+                    if !std::ptr::eq(other, self) {
+                        collect(other);
+                    }
+                }
+            }
+        }
+        destinations.sort_unstable_by_key(|(channel, _)| channel.creation_order());
+        for (channel, owner) in destinations {
+            let data = event.data.clone_for_broadcast();
+            let origin = event.origin.clone();
 
-                // Step 10: Queue a task on the DOM manipulation task-source,
-                // to fire the message event
-                let channel = Trusted::new(&*channel);
-                let global = Trusted::new(self);
-                self.task_manager().dom_manipulation_task_source().queue(
-                    task!(process_pending_port_messages: move |cx| {
-                        let destination = channel.root();
-                        let global = global.root();
+            // Step 10: Queue a task on the DOM manipulation task-source,
+            // to fire the message event
+            let channel = Trusted::new(&*channel);
+            let global = Trusted::new(&*owner);
+            owner.task_manager().dom_manipulation_task_source().queue(
+                task!(process_pending_port_messages: move |cx| {
+                    let destination = channel.root();
+                    let global = global.root();
 
-                        // 10.1 Check for closed flag.
-                        if destination.closed() {
-                            return;
-                        }
+                    // 10.1 Check for closed flag.
+                    if destination.closed() {
+                        return;
+                    }
 
-                        rooted!(&in(cx) let mut message = UndefinedValue());
+                    rooted!(&in(cx) let mut message = UndefinedValue());
 
-                        // Step 10.3 StructuredDeserialize(serialized, targetRealm).
-                        if let Ok(ports) = structuredclone::read(cx, &global, data, message.handle_mut()) {
-                            // Step 10.4, Fire an event named message at destination.
-                            MessageEvent::dispatch_jsval(
-                                cx,
-                                destination.upcast(),
-                                &global,
-                                message.handle(),
-                                Some(origin.ascii_serialization()),
-                                None,
-                                ports,
-                            );
-                        } else {
-                            // Step 10.3, fire an event named messageerror at destination.
-                            MessageEvent::dispatch_error(cx, destination.upcast(), &global);
-                        }
-                    })
-                );
-            });
+                    // Step 10.3 StructuredDeserialize(serialized, targetRealm).
+                    if let Ok(ports) = structuredclone::read(cx, &global, data, message.handle_mut()) {
+                        // Step 10.4, Fire an event named message at destination.
+                        MessageEvent::dispatch_jsval(
+                            cx,
+                            destination.upcast(),
+                            &global,
+                            message.handle(),
+                            Some(origin.ascii_serialization()),
+                            None,
+                            ports,
+                        );
+                    } else {
+                        // Step 10.3, fire an event named messageerror at destination.
+                        MessageEvent::dispatch_error(cx, destination.upcast(), &global);
+                    }
+                })
+            );
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#encoding-parsing-a-url>
@@ -1288,7 +1286,7 @@ impl GlobalScope {
         // Note: we are in the task, and running the relevant steps.
 
         // Let finalTargetPort be the MessagePort in whose port message queue the task now finds itself.
-        if let Some((dom_port, PortMessageTask { origin, data })) = should_dispatch {
+        if let Some((dom_port, PortMessageTask { data })) = should_dispatch {
             // Let messageEventTarget be finalTargetPort's message event target.
             let message_event_target = dom_port.upcast();
 
@@ -1302,9 +1300,6 @@ impl GlobalScope {
             let mut realm = enter_auto_realm(cx, self);
             let cx = &mut realm.current_realm();
 
-            // Note: this is necessary, on top of entering the realm above,
-            // for the call to `GlobalScope::incumbent`,
-            // in `MessagePort::post_message_impl` to succeed.
             run_a_script::<DomTypeHolder, _, _>(cx, self, |cx| {
                 // Let deserializeRecord be StructuredDeserializeWithTransfer(serializeWithTransferResult, targetRealm).
                 // Let newPorts be a new frozen array
@@ -1342,7 +1337,7 @@ impl GlobalScope {
                             message_event_target,
                             self,
                             message_clone.handle(),
-                            Some(origin.ascii_serialization()),
+                            None,
                             None,
                             ports,
                         );

@@ -163,16 +163,9 @@ impl MessagePort {
 
         // Step 6, done in MessagePortImpl.
 
-        let incumbent = match GlobalScope::incumbent() {
-            None => unreachable!("postMessage called with no incumbent global"),
-            Some(incumbent) => incumbent,
-        };
-
-        // Step 7
-        let task = PortMessageTask {
-            origin: incumbent.origin().immutable().clone(),
-            data,
-        };
+        // Step 7. MessagePort delivery initializes data and ports only.
+        // Unlike Window.postMessage it does not expose the sender's origin.
+        let task = PortMessageTask { data };
 
         // Have the global proxy this call to the corresponding MessagePortImpl.
         self.global()

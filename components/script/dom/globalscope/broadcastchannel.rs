@@ -21,6 +21,11 @@ use crate::dom::bindings::structuredclone;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 
+thread_local! {
+    static AGENT_ID: Uuid = Uuid::new_v4();
+    static NEXT_ORDER: Cell<u64> = const { Cell::new(0) };
+}
+
 #[dom_struct]
 pub(crate) struct BroadcastChannel {
     eventtarget: EventTarget,
@@ -28,6 +33,7 @@ pub(crate) struct BroadcastChannel {
     closed: Cell<bool>,
     #[no_trace]
     id: Uuid,
+    creation_order: u64,
 }
 
 impl BroadcastChannel {
@@ -53,6 +59,7 @@ impl BroadcastChannel {
             name: name.traced(),
             closed: Default::default(),
             id: Uuid::new_v4(),
+            creation_order: NEXT_ORDER.with(|next| next.replace(next.get() + 1)),
         }
     }
 
@@ -60,6 +67,14 @@ impl BroadcastChannel {
     /// Used for filtering out the sender from the local broadcast.
     pub(crate) fn id(&self) -> &Uuid {
         &self.id
+    }
+
+    pub(crate) fn creation_order(&self) -> u64 {
+        self.creation_order
+    }
+
+    pub(crate) fn agent_id() -> Uuid {
+        AGENT_ID.with(|id| *id)
     }
 
     /// Is this channel closed?
@@ -79,8 +94,15 @@ impl BroadcastChannelMethods<crate::DomTypeHolder> for BroadcastChannel {
         BroadcastChannel::new(cx, global, proto, name)
     }
 
-    /// <https://html.spec.whatwg.org/multipage/#dom-messageport-postmessage>
+    /// <https://html.spec.whatwg.org/multipage/#dom-broadcastchannel-postmessage>
     fn PostMessage(&self, cx: &mut JSContext, message: HandleValue) -> ErrorResult {
+        // An inactive sender must return before checking the channel state or
+        // serializing the message, which can invoke user-defined getters.
+        let global = self.global();
+        if !global.is_eligible_for_messaging() {
+            return Ok(());
+        }
+
         // Step 3, if closed.
         if self.closed.get() {
             return Err(Error::InvalidState(Some(
@@ -91,9 +113,8 @@ impl BroadcastChannelMethods<crate::DomTypeHolder> for BroadcastChannel {
         // Step 6, StructuredSerialize(message).
         let data = structuredclone::write(cx, message, None)?;
 
-        let global = self.global();
-
         let msg = BroadcastChannelMsg {
+            source_agent: Self::agent_id(),
             origin: global.origin().immutable().clone(),
             channel_name: String::from(self.Name()),
             data,
