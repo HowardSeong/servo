@@ -95,7 +95,7 @@ impl Animation {
             return Err(invalid());
         };
         self.set_attachment(&boundary, start)?;
-        self.take_css_control();
+        self.take_css_control(cx);
         self.sample_clock(cx);
         self.resample(cx);
         Ok(())

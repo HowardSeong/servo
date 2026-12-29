@@ -29,7 +29,7 @@ struct CssEffect {
     start: f64,
     paused: Option<f64>,
     delay: f64,
-    duration: f64,
+    duration: Option<f64>,
     iterations: f64,
     fill: FillMode,
     direction: PlaybackDirection,
@@ -66,7 +66,7 @@ fn snapshot(owner: &Element) -> Vec<CssEffect> {
                 start: transition.start_time - transition.delay,
                 paused: None,
                 delay: transition.delay,
-                duration: property.duration,
+                duration: Some(property.duration),
                 iterations: 1.,
                 fill: FillMode::Backwards,
                 direction: PlaybackDirection::Normal,
@@ -106,7 +106,7 @@ fn snapshot(owner: &Element) -> Vec<CssEffect> {
                     _ => None,
                 },
                 delay: animation.delay,
-                duration: animation.duration,
+                duration: (!animation.auto_duration).then_some(animation.duration),
                 iterations,
                 fill: match animation.fill_mode {
                     Fill::Forwards => FillMode::Forwards,
@@ -345,6 +345,9 @@ impl Animation {
                 {
                     animation.queue_action(true);
                 }
+                if animation.uses_scroll_clock() {
+                    animation.update_scroll_hold();
+                }
                 animation.resample(cx);
             }
             active.push(animation);
@@ -422,7 +425,7 @@ impl Animation {
             );
     }
 
-    pub(crate) fn take_css_control(&self) {
+    pub(crate) fn take_css_control(&self, cx: &mut JSContext) {
         let Some(id) = self.css_id.get() else { return };
         if self.css_controlled.replace(true) {
             return;
@@ -450,6 +453,10 @@ impl Animation {
                 }
             }
         }
+        drop(sets);
+        // The first script sample may be outside the fill range. There is
+        // no script block to remove yet, but the CSS sample must disappear.
+        node.dirty(cx.no_gc(), crate::dom::node::NodeDamage::Style);
     }
 
     /// Keep transition reversal and native transition events on the same clock as script seeks.

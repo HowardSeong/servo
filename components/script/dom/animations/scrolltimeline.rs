@@ -12,6 +12,7 @@ use script_bindings::codegen::GenericBindings::ScrollTimelineBinding::{
 use script_bindings::inheritance::Castable;
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use script_bindings::root::{Dom, DomRoot};
+use style::rule_tree::ShadowCascadeOrder;
 use style::selector_parser::PseudoElement;
 use style::values::computed::{AnimationTimeline as CssTimeline, ScrollAxis as Axis, TimelineName};
 use style::values::computed::{LengthPercentageOrAuto, ViewTimelineInset};
@@ -20,10 +21,11 @@ use time::Duration;
 
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::ScrollTimelineBinding::ScrollTimelineMethods;
+use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRoot_Binding::ShadowRootMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::NodeTraits;
-use crate::dom::types::{AnimationTimeline, Element, Node, Window};
+use crate::dom::types::{AnimationTimeline, Element, Node, ShadowRoot, Window};
 
 #[dom_struct]
 pub(crate) struct ScrollTimeline {
@@ -42,7 +44,47 @@ fn css_insets(inset: ViewTimelineInset) -> Insets {
     })
 }
 
+// Map the declaration's cascade level to its tree, as in Stylo's
+// get_shadow_root_for_scoped, using rooted script DOM references.
+fn declaration_tree(element: &Element, order: ShadowCascadeOrder) -> Option<DomRoot<ShadowRoot>> {
+    let node = element.upcast::<Node>();
+    if order < ShadowCascadeOrder::for_same_tree() {
+        let mut level = ShadowCascadeOrder::for_outermost_shadow_tree();
+        let mut slot = node.assigned_slot();
+        while let Some(current) = slot {
+            if level == order {
+                return current.upcast::<Node>().containing_shadow_root();
+            }
+            level.dec();
+            slot = current.upcast::<Node>().assigned_slot();
+        }
+        return element.shadow_root();
+    }
+    let mut tree = node.containing_shadow_root();
+    let mut level = ShadowCascadeOrder::for_same_tree();
+    while level < order {
+        tree = tree?.Host().upcast::<Node>().containing_shadow_root();
+        level.inc();
+    }
+    tree
+}
+
+fn visible_from(reference: Option<&ShadowRoot>, declaration: Option<DomRoot<ShadowRoot>>) -> bool {
+    let Some(declaration) = declaration else {
+        return true;
+    };
+    let mut current = reference.map(DomRoot::from_ref);
+    while let Some(tree) = current {
+        if tree == declaration {
+            return true;
+        }
+        current = tree.Host().upcast::<Node>().containing_shadow_root();
+    }
+    false
+}
+
 fn named_axis(
+    reference: Option<&ShadowRoot>,
     element: &Element,
     name: &TimelineName,
     pseudo: Option<PseudoElement>,
@@ -56,7 +98,13 @@ fn named_axis(
         && let Some(index) = ui
             .scroll_timeline_name_iter()
             .enumerate()
-            .filter(|(_, candidate)| candidate.value == name.value)
+            .filter(|(_, candidate)| {
+                candidate.value == name.value
+                    && visible_from(
+                        reference,
+                        declaration_tree(element, candidate.scope.shadow_order()),
+                    )
+            })
             .map(|(index, _)| index)
             .last()
     {
@@ -65,7 +113,13 @@ fn named_axis(
     let index = ui
         .view_timeline_name_iter()
         .enumerate()
-        .filter(|(_, candidate)| candidate.value == name.value)
+        .filter(|(_, candidate)| {
+            candidate.value == name.value
+                && visible_from(
+                    reference,
+                    declaration_tree(element, candidate.scope.shadow_order()),
+                )
+        })
         .map(|(index, _)| index)
         .last()?;
     Some((
@@ -88,12 +142,14 @@ fn scopes_name(element: &Element, name: &TimelineName) -> bool {
 }
 
 fn resolve_name(
+    cx: &mut JSContext,
     element: &Element,
     name: &TimelineName,
 ) -> Option<(DomRoot<Element>, (Axis, Option<ViewOptions>))> {
     if name.value.is_none() {
         return None;
     }
+    let reference = declaration_tree(element, name.scope.shadow_order());
     let mut scope = None;
     for node in element
         .upcast::<Node>()
@@ -101,7 +157,7 @@ fn resolve_name(
     {
         if let Some(ancestor) = node.downcast::<Element>() {
             // Prefer an ancestor declaration even if more sources exist in the scope.
-            if let Some(axis) = named_axis(ancestor, name, None) {
+            if let Some(axis) = named_axis(reference.as_deref(), ancestor, name, None) {
                 return Some((DomRoot::from_ref(ancestor), axis));
             }
             if scopes_name(ancestor, name) {
@@ -124,13 +180,16 @@ fn resolve_name(
             .inclusive_ancestors(ShadowIncluding::No)
             .last()
     })?;
-    let mut descendants = root.traverse_preorder(ShadowIncluding::No);
-    descendants.next();
+    // A duplicate name resolves to the last matching source in flat tree
+    // order. Nested scopes own their entire subtree, including the root.
+    let no_gc = cx.no_gc();
+    let mut pending = Vec::new();
     let mut found = None;
-    while let Some(descendant) = descendants.peek() {
+    pending.extend(root.first_flat_tree_child_unrooted(no_gc));
+    while let Some(descendant) = pending.pop() {
+        pending.extend(descendant.next_flat_tree_sibling_unrooted(no_gc));
         if let Some(candidate) = descendant.downcast::<Element>() {
             if scopes_name(candidate, name) {
-                descendants.next_skipping_children();
                 continue;
             }
             for pseudo in [
@@ -139,16 +198,13 @@ fn resolve_name(
                 Some(PseudoElement::After),
                 Some(PseudoElement::Marker),
             ] {
-                let Some(axis) = named_axis(candidate, name, pseudo) else {
+                let Some(axis) = named_axis(reference.as_deref(), candidate, name, pseudo) else {
                     continue;
                 };
-                if found.is_some() {
-                    return None;
-                }
                 found = Some((DomRoot::from_ref(candidate), axis));
             }
         }
-        descendants.next();
+        pending.extend(descendant.first_flat_tree_child_unrooted(no_gc));
     }
     found
 }
@@ -249,7 +305,7 @@ pub(crate) fn resolve(
     let mut resolved = None;
     let node = owner.upcast::<Node>();
     let (source, (axis, insets)) = match timeline {
-        CssTimeline::Timeline(name) => resolve_name(owner, name)?,
+        CssTimeline::Timeline(name) => resolve_name(cx, owner, name)?,
         CssTimeline::Scroll(function) => {
             let source = match function.scroller {
                 Scroller::SelfElement => DomRoot::from_ref(owner),

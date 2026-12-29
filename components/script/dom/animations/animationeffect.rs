@@ -183,14 +183,16 @@ impl AnimationEffect {
     pub(crate) fn set_css_timing(
         &self,
         delay: f64,
-        duration: f64,
+        duration: Option<f64>,
         iterations: f64,
         fill: FillMode,
         direction: PlaybackDirection,
     ) {
         let mut timing = self.specified_timing_properties.borrow_mut();
         timing.start_delay = Finite::wrap(delay * 1000.);
-        timing.iteration_duration = IterationDurationOrAuto::Duration(duration * 1000.);
+        timing.iteration_duration = duration.map_or(IterationDurationOrAuto::Auto, |seconds| {
+            IterationDurationOrAuto::Duration(seconds * 1000.)
+        });
         timing.iteration_count = iterations;
         timing.fill_mode = fill;
         timing.playback_direction = direction;
@@ -207,7 +209,7 @@ impl AnimationEffect {
     }
     pub(crate) fn resample(&self, cx: &mut JSContext) {
         if let Some(animation) = self.animation.get() {
-            animation.take_css_control();
+            animation.take_css_control(cx);
             animation.resample(cx);
         }
     }
