@@ -21,6 +21,7 @@ use style::stylesheets::{
     StylesheetInDocument, UrlExtraData,
 };
 
+use super::cssrule::CSSRule;
 use super::cssrulelist::{CSSRuleList, RulesSource};
 use super::stylesheet::StyleSheet;
 use super::stylesheetlist::StyleSheetListOwner;
@@ -50,6 +51,7 @@ pub(crate) struct CSSStyleSheet {
 
     /// <https://drafts.csswg.org/cssom/#concept-css-style-sheet-owner-node>
     owner_node: MutNullableDom<Element>,
+    owner_rule: MutNullableDom<CSSRule>,
 
     /// <https://drafts.csswg.org/cssom/#ref-for-concept-css-style-sheet-css-rules>
     rule_list: MutNullableDom<CSSRuleList>,
@@ -95,6 +97,7 @@ impl CSSStyleSheet {
         CSSStyleSheet {
             stylesheet: StyleSheet::new_inherited(type_, href),
             owner_node: MutNullableDom::new(owner),
+            owner_rule: MutNullableDom::new(None),
             rule_list: MutNullableDom::new(None),
             style_shared_lock: stylesheet.shared_lock.clone(),
             style_stylesheet: DomRefCell::new(stylesheet),
@@ -206,6 +209,10 @@ impl CSSStyleSheet {
         }
     }
 
+    pub(crate) fn set_owner_rule(&self, rule: &CSSRule) {
+        self.owner_rule.set(Some(rule));
+    }
+
     pub(crate) fn set_owner_node(&self, value: Option<&Element>) {
         self.owner_node.set(value);
     }
@@ -294,6 +301,9 @@ impl CSSStyleSheet {
         if let Some(owner) = self.owner_node() {
             owner.stylesheet_list_owner().invalidate_stylesheets(no_gc);
         }
+        if let Some(rule) = self.owner_rule.get() {
+            rule.parent_stylesheet().notify_invalidations(no_gc);
+        }
         for adopter in self.adopters.borrow().iter() {
             adopter.invalidate_stylesheets(no_gc);
         }
@@ -338,9 +348,10 @@ impl CSSStyleSheet {
         }
 
         // Step 4. Set sheet’s CSS rules to rules.
-        // We reset our rule list, which will be initialized properly
-        // at the next getter access.
-        self.rule_list.set(None);
+        if let Some(list) = self.rule_list.get() {
+            let guard = self.style_shared_lock.read();
+            list.replace_rules(sheet.contents(&guard).rules.clone(), &guard);
+        }
 
         // Notify invalidation to update the styles immediately.
         self.notify_invalidations(no_gc);
@@ -354,8 +365,15 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
         window: &Window,
         proto: Option<HandleObject>,
         options: &CSSStyleSheetInit,
-    ) -> DomRoot<Self> {
+    ) -> Fallible<DomRoot<Self>> {
         let doc = window.Document();
+        let document_base = doc.base_url();
+        let base_url = match &options.baseURL {
+            Some(url) => document_base.join(&url.str()).map_err(|_| {
+                Error::NotAllowed(Some("Invalid stylesheet base URL".to_owned()))
+            })?,
+            None => document_base,
+        };
         let shared_lock = doc.style_shared_author_lock().clone();
         let media = Arc::new(shared_lock.wrap(match &options.media {
             MediaListOrString::MediaList(media_list) => media_list.clone_media_list(),
@@ -364,7 +382,7 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
 
         let stylesheet = Arc::new(StyleStyleSheet::from_str(
             "",
-            UrlExtraData(window.get_url().get_arc()),
+            UrlExtraData(base_url.get_arc()),
             Origin::Author,
             media,
             shared_lock,
@@ -390,15 +408,14 @@ impl CSSStyleSheetMethods<crate::DomTypeHolder> for CSSStyleSheet {
             Some(&window.Document()), // constructor_document
         );
 
-        let base_url = options
-            .baseURL
-            .as_ref()
-            .and_then(|url| ServoUrl::parse(&url.str()).ok());
-        // Step 3. Set sheet’s stylesheet base URL to the baseURL attribute value from options.
-        *sheet.stylesheet_base_url.safe_borrow_mut(cx) = base_url;
+        // Freeze the constructor document's base even if its <base> changes.
+        *sheet.stylesheet_base_url.safe_borrow_mut(cx) = Some(base_url);
+        Ok(sheet)
+    }
 
-        // Step 14. Return sheet.
-        sheet
+    /// <https://drafts.csswg.org/cssom/#dom-cssstylesheet-ownerrule>
+    fn GetOwnerRule(&self) -> Option<DomRoot<CSSRule>> {
+        self.owner_rule.get()
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-cssstylesheet-cssrules>

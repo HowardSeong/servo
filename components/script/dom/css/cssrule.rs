@@ -343,10 +343,18 @@ impl CSSRuleMethods<crate::DomTypeHolder> for CSSRule {
 
     /// <https://drafts.csswg.org/cssom/#dom-cssrule-parentstylesheet>
     fn GetParentStyleSheet(&self) -> Option<DomRoot<CSSStyleSheet>> {
-        if self.parent_stylesheet_removed.get() {
-            None
-        } else {
-            Some(DomRoot::from_ref(&*self.parent_stylesheet))
+        // A nested rule keeps its parentRule even when the entire group
+        // is removed. Follow that chain so lazily materialized children of
+        // a detached group cannot report the group's former stylesheet.
+        let mut current = self;
+        loop {
+            if current.parent_stylesheet_removed.get() {
+                return None;
+            }
+            let Some(parent) = current.parent_rule() else {
+                return Some(DomRoot::from_ref(&*self.parent_stylesheet));
+            };
+            current = parent.upcast::<CSSRule>();
         }
     }
 

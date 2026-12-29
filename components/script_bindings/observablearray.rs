@@ -21,10 +21,11 @@ use js::jsapi::{
 };
 use js::jsval::{ObjectValue, PrivateValue, UndefinedValue};
 use js::rust::wrappers2::{
-    GetArrayLength, GetPropertyKeys, JS_DefinePropertyById, JS_DeletePropertyById,
+    FromPropertyDescriptor, GetArrayLength, GetPropertyKeys, JS_DefinePropertyById,
+    JS_DeletePropertyById,
     JS_ForwardGetPropertyTo, JS_ForwardSetPropertyTo, JS_GetElement,
     JS_GetOwnPropertyDescriptorById, JS_HasPropertyById, JS_SetPrototype, NewArrayObject1,
-    SetArrayLength, int_to_jsid,
+    SetArrayLength, ToCompletePropertyDescriptor, int_to_jsid,
 };
 use js::rust::{
     Handle, HandleId, HandleObject, HandleValue, MutableHandle, MutableHandleObject,
@@ -401,7 +402,20 @@ unsafe extern "C" fn define_property(
 
     rooted!(&in(cx) let mut target = ptr::null_mut::<JSObject>());
     get_proxy_target(proxy, target.handle_mut());
-    unsafe { JS_DefinePropertyById(&mut cx, target.handle(), id, desc, result) }
+    // Web IDL forwards ordinary keys via the descriptor object. Validate
+    // its conversion in the current realm before mutating the target.
+    // Completing it fills missing fields with defaults, so use the original
+    // partial descriptor for updates that must retain unspecified fields.
+    rooted!(&in(cx) let mut object = UndefinedValue());
+    rooted!(&in(cx) let mut validated = PropertyDescriptor::default());
+    unsafe {
+        if !FromPropertyDescriptor(&mut cx, desc, object.handle_mut()) ||
+            !ToCompletePropertyDescriptor(&mut cx, object.handle(), validated.handle_mut())
+        {
+            return false;
+        }
+        JS_DefinePropertyById(&mut cx, target.handle(), id, desc, result)
+    }
 }
 
 // https://searchfox.org/firefox-main/rev/c681e91369f59d0efae43bdc465872b855e8b269/dom/bindings/ObservableArrayProxyHandler.cpp#79

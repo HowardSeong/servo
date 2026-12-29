@@ -329,19 +329,21 @@ impl ModuleTree {
             disabled: false,
             media: MediaListOrString::String(DOMString::new()),
         };
-        let sheet = CSSStyleSheet::Constructor(cx, global.as_window(), None, &dictionary);
-
-        // Step 6. Run the steps to synchronously replace the rules of a CSSStyleSheet on sheet
-        // given source.
-        if let Err(error) = sheet.ReplaceSync(cx, USVString::from(source.to_owned())) {
-            // If this throws an exception, catch it, and set script's parse error to that exception,
-            // and return script.
-            rooted!(&in(cx) let mut exception = UndefinedValue());
-            error.to_jsval(cx, global, exception.handle_mut());
-
-            script.set_parse_error(cx.no_gc(), exception.handle());
-            return script;
-        }
+        let sheet = CSSStyleSheet::Constructor(cx, global.as_window(), None, &dictionary)
+            .and_then(|sheet| {
+                // Step 6. Synchronously replace the rules with the module source.
+                sheet.ReplaceSync(cx, USVString::from(source.to_owned()))?;
+                Ok(sheet)
+            });
+        let sheet = match sheet {
+            Ok(sheet) => sheet,
+            Err(error) => {
+                rooted!(&in(cx) let mut exception = UndefinedValue());
+                error.to_jsval(cx, global, exception.handle_mut());
+                script.set_parse_error(cx.no_gc(), exception.handle());
+                return script;
+            },
+        };
 
         // Step 7. Set script's record to the result of CreateDefaultExportSyntheticModule(sheet).
         rooted!(&in(cx) let sheet = ObjectValue(sheet.reflector().get_jsobject().get()));

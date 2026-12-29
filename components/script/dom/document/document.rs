@@ -5252,6 +5252,14 @@ impl Document {
         self.shadow_roots_styles_changed.set(false);
     }
 
+    // Element-owned sheets precede adopted sheets in cascade order.
+    pub(crate) fn owned_stylesheet_count(&self) -> usize {
+        self.stylesheets.borrow()
+            .iter().map(|(sheet, _)| sheet)
+            .take_while(|sheet| !sheet.owner.is_constructed())
+            .count()
+    }
+
     pub(crate) fn stylesheet_count(&self) -> usize {
         self.stylesheets.borrow().len()
     }

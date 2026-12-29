@@ -300,7 +300,9 @@ impl StylesheetContext {
             },
             StylesheetContextSource::Import(import_rule) => {
                 let mut guard = document.style_shared_author_lock().write();
-                import_rule.write_with(&mut guard).stylesheet = ImportSheet::Sheet(stylesheet);
+                let rule = import_rule.write_with(&mut guard);
+                rule.origin_clean = self.origin_clean;
+                rule.stylesheet = ImportSheet::Sheet(stylesheet);
             },
         }
 
@@ -606,6 +608,7 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
         if supports.as_ref().is_some_and(|s| !s.enabled) {
             return Arc::new(lock.wrap(ImportRule {
                 url,
+                origin_clean: false,
                 stylesheet: ImportSheet::new_refused(),
                 supports,
                 layer,
@@ -618,6 +621,7 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
             None => {
                 return Arc::new(lock.wrap(ImportRule {
                     url,
+                    origin_clean: false,
                     stylesheet: ImportSheet::new_refused(),
                     supports,
                     layer,
@@ -628,6 +632,7 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
 
         let import_rule = Arc::new(lock.wrap(ImportRule {
             url,
+            origin_clean: false,
             stylesheet: ImportSheet::new_pending(),
             supports,
             layer,

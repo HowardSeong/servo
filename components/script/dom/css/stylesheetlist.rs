@@ -125,7 +125,11 @@ impl StyleSheetList {
 impl StyleSheetListMethods<crate::DomTypeHolder> for StyleSheetList {
     /// <https://drafts.csswg.org/cssom/#dom-stylesheetlist-length>
     fn Length(&self) -> u32 {
-        self.document_or_shadow_root.stylesheet_count() as u32
+        // DevTools also walks adopted sheets. Limit only the CSSOM view.
+        match &self.document_or_shadow_root {
+            StyleSheetListOwner::Document(doc) => doc.owned_stylesheet_count() as u32,
+            StyleSheetListOwner::ShadowRoot(root) => root.owned_stylesheet_count() as u32,
+        }
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-stylesheetlist-item>
@@ -134,6 +138,7 @@ impl StyleSheetListMethods<crate::DomTypeHolder> for StyleSheetList {
         // cors vulnerability
         self.document_or_shadow_root
             .stylesheet_at(cx, index as usize)
+            .filter(|sheet| !sheet.is_constructed())
             .map(DomRoot::upcast)
     }
 

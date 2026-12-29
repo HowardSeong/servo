@@ -187,6 +187,24 @@ impl ShadowRoot {
         &self.document
     }
 
+    pub(crate) fn clear_adopted_stylesheets(&self, cx: &mut JSContext) {
+        if self.adopted_stylesheets.borrow().is_empty() {
+            return;
+        }
+        use script_bindings::codegen::GenericBindings::ShadowRootBinding::ShadowRoot_Binding;
+        if !ShadowRoot_Binding::clear_adoptedStyleSheets::<crate::DomTypeHolder>(cx, self) {
+            warn!("Could not clear the shadow root's adopted stylesheets");
+        }
+    }
+
+    // Element-owned sheets precede adopted sheets in cascade order.
+    pub(crate) fn owned_stylesheet_count(&self) -> usize {
+        self.author_styles.borrow().stylesheets
+            .iter()
+            .take_while(|sheet| !sheet.owner.is_constructed())
+            .count()
+    }
+
     pub(crate) fn stylesheet_count(&self) -> usize {
         self.author_styles.borrow().stylesheets.len()
     }
@@ -664,8 +682,6 @@ impl VirtualMethods for ShadowRoot {
             s.bind_to_tree(cx, context);
         }
 
-        // TODO(stevennovaryo): Handle adoptedStylesheet to deal with different
-        //                      constructor document.
         if context.tree_connected {
             self.owner_document_unrooted(cx.no_gc())
                 .register_shadow_root(self);

@@ -5201,6 +5201,28 @@ class CGObservableArrayProxyHandlerGenerator(CGThing):
             self.descriptor, "set_indexed_value", setIndexedArgs, self.attr
         ).define()
         return f"""
+/// Clear the existing observable array in its own realm, including the
+/// native deletion callbacks. References retained by script stay live.
+pub fn clear_{self.attr.identifier.name}<D: DomTypes>(cx: &mut JSContext, this: &{self.descriptor.concreteType}) -> bool {{
+    use crate::reflector::DomObject;
+    let mut realm = crate::realms::enter_auto_realm::<D>(cx, this);
+    let mut current = realm.current_realm();
+    let cx = &mut *current;
+    let obj = this.reflector().get_jsobject();
+    rooted!(&in(cx) let mut proxy = ptr::null_mut::<JSObject>());
+    unsafe {{
+        if !crate::observablearray::get_or_create_proxy_object(
+            cx, obj, {python_bool_to_rust(self.descriptor.proxy)}, {memberReservedSlot(self.attr, self.descriptor)},
+            *{namespace}::HANDLER.get(),
+            this as *const {self.descriptor.concreteType} as *const libc::c_void,
+            proxy.handle_mut(),
+        ) {{
+            return false;
+        }}
+    }}
+    crate::observablearray::set_length(cx, proxy.handle(), 0)
+}}
+
 mod {namespace} {{
     use super::*;
 

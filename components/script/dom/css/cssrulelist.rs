@@ -297,6 +297,17 @@ impl CSSRuleList {
         self.dom_rules.borrow_mut().push(MutNullableDom::new(None));
     }
 
+    /// Replacement changes the contents of the existing live list. Old rules
+    /// can still be held by JS, but no longer belong to the sheet.
+    pub(super) fn replace_rules(&self, rules: Arc<Locked<CssRules>>, guard: &SharedRwLockReadGuard) {
+        self.deparent_all();
+        let len = rules.read_with(guard).0.len();
+        *self.rules.borrow_mut() = RulesSource::Rules(rules);
+        let mut entries = self.dom_rules.borrow_mut();
+        entries.clear();
+        entries.resize_with(len, || MutNullableDom::new(None));
+    }
+
     pub(super) fn update_rules(&self, rules: RulesSource, guard: &SharedRwLockReadGuard) {
         let dom_rules = self.dom_rules.borrow();
         match rules {

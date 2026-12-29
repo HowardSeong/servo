@@ -2636,6 +2636,12 @@ impl Node {
         if &*old_doc != document {
             rooted_vec!(let nodes <- node.traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::Yes).map(|node| Dom::from_ref(&**node)));
             for descendant in nodes.iter() {
+                // Unregister constructed sheets before changing the owner.
+                // Deleting each entry validates the remaining sheets against
+                // their original constructor document.
+                if let Some(root) = descendant.downcast::<ShadowRoot>() {
+                    root.clear_adopted_stylesheets(cx);
+                }
                 // Step 3.1. Set inclusiveDescendant’s node document to document.
                 descendant.set_owner_doc(document);
 
