@@ -27,6 +27,12 @@ use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::NodeTraits;
 use crate::dom::types::{AnimationTimeline, Element, Node, ShadowRoot, Window};
 
+#[derive(Default, PartialEq)]
+pub(crate) struct ScrollOptions {
+    pub resolved_axis: Option<ScrollAxis>,
+    pub pseudo: Option<PseudoElement>,
+}
+
 #[dom_struct]
 pub(crate) struct ScrollTimeline {
     timeline: AnimationTimeline,
@@ -34,7 +40,9 @@ pub(crate) struct ScrollTimeline {
     axis: ScrollAxis,
     // A skipped single-axis container may have a different writing mode
     // from the selected source. Keep the public logical axis unchanged.
-    resolved_axis: Option<ScrollAxis>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "Scroll axis and pseudo-element"]
+    options: ScrollOptions,
 }
 
 fn css_insets(inset: ViewTimelineInset) -> Insets {
@@ -94,7 +102,7 @@ fn named_axis(
         None => element.style_without_reflow()?,
     };
     let ui = style.get_ui();
-    if pseudo.is_none()
+    if !matches!(pseudo, Some(PseudoElement::Marker))
         && let Some(index) = ui
             .scroll_timeline_name_iter()
             .enumerate()
@@ -145,11 +153,33 @@ fn resolve_name(
     cx: &mut JSContext,
     element: &Element,
     name: &TimelineName,
-) -> Option<(DomRoot<Element>, (Axis, Option<ViewOptions>))> {
+    target_pseudo: Option<PseudoElement>,
+) -> Option<(
+    DomRoot<Element>,
+    (Axis, Option<ViewOptions>),
+    Option<PseudoElement>,
+)> {
     if name.value.is_none() {
         return None;
     }
     let reference = declaration_tree(element, name.scope.shadow_order());
+    if let Some(pseudo) = target_pseudo {
+        if let Some(axis) = named_axis(reference.as_deref(), element, name, Some(pseudo)) {
+            return Some((DomRoot::from_ref(element), axis, Some(pseudo)));
+        }
+        if element
+            .pseudo_style_without_reflow(pseudo)
+            .is_some_and(|style| {
+                style
+                    .get_ui()
+                    .timeline_scope
+                    .value
+                    .includes(name.value.atom())
+            })
+        {
+            return None;
+        }
+    }
     let mut scope = None;
     for node in element
         .upcast::<Node>()
@@ -158,7 +188,7 @@ fn resolve_name(
         if let Some(ancestor) = node.downcast::<Element>() {
             // Prefer an ancestor declaration even if more sources exist in the scope.
             if let Some(axis) = named_axis(reference.as_deref(), ancestor, name, None) {
-                return Some((DomRoot::from_ref(ancestor), axis));
+                return Some((DomRoot::from_ref(ancestor), axis, None));
             }
             if scopes_name(ancestor, name) {
                 scope = Some(node);
@@ -201,7 +231,7 @@ fn resolve_name(
                 let Some(axis) = named_axis(reference.as_deref(), candidate, name, pseudo) else {
                     continue;
                 };
-                found = Some((DomRoot::from_ref(candidate), axis));
+                found = Some((DomRoot::from_ref(candidate), axis, pseudo));
             }
         }
         pending.extend(descendant.first_flat_tree_child_unrooted(no_gc));
@@ -300,12 +330,16 @@ pub(crate) fn resolve(
     DomRoot<Element>,
     ScrollAxis,
     Option<ViewOptions>,
-    Option<ScrollAxis>,
+    ScrollOptions,
 )> {
-    let mut resolved = None;
+    let mut options = ScrollOptions::default();
     let node = owner.upcast::<Node>();
     let (source, (axis, insets)) = match timeline {
-        CssTimeline::Timeline(name) => resolve_name(cx, owner, name)?,
+        CssTimeline::Timeline(name) => {
+            let (source, timeline, source_pseudo) = resolve_name(cx, owner, name, pseudo)?;
+            options.pseudo = source_pseudo;
+            (source, timeline)
+        },
         CssTimeline::Scroll(function) => {
             let source = match function.scroller {
                 Scroller::SelfElement => DomRoot::from_ref(owner),
@@ -314,7 +348,7 @@ pub(crate) fn resolve(
                 // Use the layout containing block chain, including shadow hosts.
                 Scroller::Nearest => {
                     let source = nearest_scroller(cx, node, false, public_axis(function.axis))?;
-                    resolved = source.resolved;
+                    options.resolved_axis = source.resolved;
                     source.element
                 },
             };
@@ -332,7 +366,7 @@ pub(crate) fn resolve(
         ),
         _ => return None,
     };
-    Some((source, public_axis(axis), insets, resolved))
+    Some((source, public_axis(axis), insets, options))
 }
 
 fn public_axis(axis: Axis) -> ScrollAxis {
@@ -362,18 +396,30 @@ pub(crate) fn progress(
     cx: &mut JSContext,
     source: &Element,
     axis: ScrollAxis,
+    options: &ScrollOptions,
     attachment: Option<&style::animation::AttachmentRange>,
 ) -> Option<f64> {
-    let (offset, extent) = geometry(cx, source, axis)?;
+    let (offset, extent) = geometry(cx, source, axis, options)?;
     Some(match attachment {
         Some(attachment) => attachment.progress(offset, extent),
         None => offset / extent,
     })
 }
 
-fn geometry(cx: &mut JSContext, source: &Element, axis: ScrollAxis) -> Option<(f64, f64)> {
+fn geometry(
+    cx: &mut JSContext,
+    source: &Element,
+    axis: ScrollAxis,
+    options: &ScrollOptions,
+) -> Option<(f64, f64)> {
     source.style(cx)?;
     let node = source.upcast::<Node>();
+    let axis = options.resolved_axis.unwrap_or(axis);
+    if let Some(pseudo) = options.pseudo {
+        let style = source.pseudo_style_without_reflow(pseudo)?;
+        let horizontal = physical_axis(axis, style.writing_mode.is_vertical()) == ScrollAxis::X;
+        return fragment_scroll_frame(cx, node, false, horizontal, Some(pseudo));
+    }
     let viewport = node.owner_doc().GetScrollingElement(cx).as_deref() == Some(source);
     let (overflow, vertical) = if viewport {
         let layout_api::ScrollContainerResponse::Viewport(overflow, mode) = node
@@ -402,11 +448,21 @@ pub(crate) fn scroll_frame(
     viewport: bool,
     horizontal: bool,
 ) -> Option<(f64, f64)> {
+    fragment_scroll_frame(cx, node, viewport, horizontal, None)
+}
+
+fn fragment_scroll_frame(
+    cx: &mut JSContext,
+    node: &Node,
+    viewport: bool,
+    horizontal: bool,
+    pseudo: Option<PseudoElement>,
+) -> Option<(f64, f64)> {
     // scrollHeight and clientHeight round independently to integers.
     // A fractional maximum offset must still produce exactly 100%.
-    let (offset, extent) = node
-        .owner_window()
-        .scroll_timeline_geometry(cx, node, viewport)?;
+    let (offset, extent) =
+        node.owner_window()
+            .scroll_timeline_geometry(cx, node, viewport, pseudo.into())?;
     let (position, range) = if horizontal {
         (offset.x, extent.x)
     } else {
@@ -424,7 +480,7 @@ impl ScrollTimeline {
             timeline: AnimationTimeline::new_inherited(Duration::ZERO),
             source: source.map(Dom::from_ref),
             axis,
-            resolved_axis: None,
+            options: ScrollOptions::default(),
         }
     }
     pub(crate) fn new(
@@ -433,10 +489,10 @@ impl ScrollTimeline {
         proto: Option<HandleObject>,
         source: Option<&Element>,
         axis: ScrollAxis,
-        resolved_axis: Option<ScrollAxis>,
+        options: ScrollOptions,
     ) -> DomRoot<Self> {
         let mut timeline = Self::new_inherited(source, axis);
-        timeline.resolved_axis = resolved_axis;
+        timeline.options = options;
         reflect_dom_object_with_proto(cx, Box::new(timeline), window, proto)
     }
 
@@ -444,11 +500,9 @@ impl ScrollTimeline {
         &self,
         source: &Element,
         axis: ScrollAxis,
-        resolved: Option<ScrollAxis>,
+        options: &ScrollOptions,
     ) -> bool {
-        self.resolved_axis == resolved
-            && self.axis == axis
-            && self.source.as_deref() == Some(source)
+        self.options == *options && self.axis == axis && self.source.as_deref() == Some(source)
     }
 
     pub(crate) fn geometry(&self, cx: &mut JSContext) -> Option<(f64, f64, Option<ViewGeometry>)> {
@@ -461,11 +515,7 @@ impl ScrollTimeline {
                 Some(geometry),
             ));
         }
-        let (offset, extent) = geometry(
-            cx,
-            self.source.as_deref()?,
-            self.resolved_axis.unwrap_or(self.axis),
-        )?;
+        let (offset, extent) = geometry(cx, self.source.as_deref()?, self.axis, &self.options)?;
         Some((offset, extent, None))
     }
     pub(crate) fn position(&self, cx: &mut JSContext) -> Option<f64> {
@@ -485,14 +535,28 @@ impl ScrollTimelineMethods<crate::DomTypeHolder> for ScrollTimeline {
             Some(source) => source.as_ref().map(|element| element.as_rooted()),
             None => window.Document().GetScrollingElement(cx),
         };
-        Self::new(cx, window, proto, source.as_deref(), options.axis, None)
+        Self::new(
+            cx,
+            window,
+            proto,
+            source.as_deref(),
+            options.axis,
+            ScrollOptions::default(),
+        )
     }
 
     fn GetSource(&self, cx: &mut JSContext) -> Option<DomRoot<Element>> {
         if let Some(view) = self.downcast::<ViewTimeline>() {
             return view.source(cx);
         }
-        self.source.as_ref().map(|source| source.as_rooted())
+        let source = self.source.as_ref()?.as_rooted();
+        let node = source.upcast::<Node>();
+        if node.implemented_pseudo_element().is_some()
+            && let Some(root) = node.containing_shadow_root()
+        {
+            return Some(root.Host());
+        }
+        Some(source)
     }
 
     fn Axis(&self) -> ScrollAxis {

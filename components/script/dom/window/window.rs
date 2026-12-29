@@ -3367,12 +3367,13 @@ impl Window {
         cx: &mut JSContext,
         node: &Node,
         viewport: bool,
+        fragment: FragmentType,
     ) -> Option<(Vector2D<f32, LayoutPixel>, Vector2D<f32, LayoutPixel>)> {
         let id = if viewport {
             self.pipeline_id().root_scroll_id()
         } else {
             ExternalScrollId(
-                combine_id_with_fragment_type(node.to_opaque().id(), FragmentType::FragmentBody),
+                combine_id_with_fragment_type(node.to_opaque().id(), fragment),
                 self.pipeline_id().into(),
             )
         };
