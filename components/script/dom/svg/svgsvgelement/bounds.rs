@@ -16,6 +16,7 @@ use style_traits::CSSPixel;
 use super::SVGSVGElement;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::SVGAnimatedLengthBinding::SVGAnimatedLengthMethods;
+use crate::dom::bindings::codegen::Bindings::SVGGraphicsElementBinding::SVGBoundingBoxOptions;
 use crate::dom::bindings::codegen::Bindings::SVGLengthBinding::SVGLengthMethods;
 use crate::dom::bindings::codegen::Bindings::SVGUseElementBinding::SVGUseElementMethods;
 use crate::dom::bindings::inheritance::Castable;
@@ -77,6 +78,17 @@ impl GraphicsRect {
             clip: None,
         }
     }
+}
+
+fn union_bounds([x, y, w, h]: [f32; 4], [u, v, a, b]: [f32; 4]) -> [f32; 4] {
+    let left = x.min(u);
+    let top = y.min(v);
+    [
+        left,
+        top,
+        (x + w).max(u + a) - left,
+        (y + h).max(v + b) - top,
+    ]
 }
 
 fn intersect_bounds([x, y, w, h]: [f32; 4], [u, v, a, b]: [f32; 4]) -> [f32; 4] {
@@ -877,25 +889,31 @@ impl SVGSVGElement {
         &self,
         cx: &mut JSContext,
         node: &Node,
-        fill: bool,
-        stroke: bool,
-        clipped: bool,
+        options: &SVGBoundingBoxOptions,
     ) -> Option<[f32; 4]> {
+        let (fill, stroke) = (options.fill, options.stroke);
         if let Some(rect) = self.graphics_rect(cx, node, false) {
             let mut result = if stroke { rect.stroke } else { rect.local };
             if fill && stroke {
-                let [x, y, w, h] = rect.local;
-                let [sx, sy, sw, sh] = rect.stroke;
-                let left = x.min(sx);
-                let top = y.min(sy);
-                result = [
-                    left,
-                    top,
-                    (x + w).max(sx + sw) - left,
-                    (y + h).max(sy + sh) - top,
-                ];
+                result = union_bounds(rect.local, rect.stroke);
             }
-            if clipped {
+            if options.markers {
+                let cache = self.graphics_bounds.borrow();
+                let marker = cache
+                    .as_ref()?
+                    .paths
+                    .get(&node.to_opaque().0)
+                    .and_then(|path| path.marker_bounds());
+                if let Some(bounds) = marker {
+                    result = union_bounds(
+                        result,
+                        [bounds.x(), bounds.y(), bounds.width(), bounds.height()],
+                    );
+                } else if !fill && !stroke {
+                    return None;
+                }
+            }
+            if options.clipped {
                 let element = node.downcast::<Element>()?;
                 if let Some(clip) = rect.clip {
                     result = intersect_bounds(result, clip);
@@ -917,6 +935,9 @@ impl SVGSVGElement {
                 }
             }
             return Some(result);
+        }
+        if !fill && !stroke {
+            return None;
         }
         let element = node.downcast::<Element>()?;
         let name = &**element.local_name();

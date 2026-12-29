@@ -137,10 +137,8 @@ impl SVGGraphicsElementMethods<crate::DomTypeHolder> for SVGGraphicsElement {
             .or_else(|| self.downcast::<SVGSVGElement>());
         // The object bounds exclude the element's own transform and any
         // viewport scroll. Apply clipping in this same user space.
-        let bounds = if options.fill || options.stroke {
-            viewport.and_then(|svg| {
-                svg.graphics_user_bounds(cx, node, options.fill, options.stroke, options.clipped)
-            })
+        let bounds = if options.fill || options.stroke || options.markers {
+            viewport.and_then(|svg| svg.graphics_user_bounds(cx, node, options))
         } else {
             None
         };
