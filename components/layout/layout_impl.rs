@@ -2061,6 +2061,20 @@ impl RegisteredSpeculativePainters for RegisteredPaintersImpl {
 struct LayoutFontMetricsProvider(Arc<FontContext>);
 
 impl FontMetricsProvider for LayoutFontMetricsProvider {
+    fn normal_line_height(&self, vertical: bool, font: &Font) -> Option<CSSPixelLength> {
+        let font_group = self.0.font_group_with_size(
+            ServoArc::new(font.clone()),
+            font.font_size.computed_size().into(),
+        );
+        let first_font = font_group.first(&self.0)?;
+        let mode = if vertical {
+            TypographicMode::Vertical
+        } else {
+            TypographicMode::Horizontal
+        };
+        Some(first_font.metrics(mode).line_height.into())
+    }
+
     fn query_font_metrics(
         &self,
         vertical: bool,
