@@ -368,7 +368,7 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
                 *time,
                 self.animation
                     .get()
-                    .is_some_and(|animation| animation.rate() < 0.),
+                    .is_some_and(|animation| animation.effective_rate() < 0.),
             )
         });
         ComputedEffectTiming {

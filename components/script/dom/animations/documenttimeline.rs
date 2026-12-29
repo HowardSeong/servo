@@ -38,12 +38,17 @@ impl DocumentTimeline {
         proto: Option<HandleObject>,
         origin_time: Duration,
     ) -> DomRoot<Self> {
-        let duration_since_time_origin =
-            CrossProcessInstant::now() - window.navigation_start() - origin_time;
+        use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
+        use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
+        use script_bindings::inheritance::Castable;
+        let clock = window.Document().Timeline();
         reflect_dom_object_with_proto(
             cx,
             Box::new(Self {
-                animation_timeline: AnimationTimeline::new_inherited(duration_since_time_origin),
+                animation_timeline: AnimationTimeline::from_document_clock(
+                    clock.upcast(),
+                    origin_time,
+                ),
                 origin_offset: origin_time,
             }),
             window,

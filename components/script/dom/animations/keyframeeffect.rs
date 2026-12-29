@@ -99,18 +99,14 @@ impl KeyframeEffect {
     }
 }
 
-impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
-    fn GetPseudoElement(&self) -> Option<DOMString> {
-        self.pseudo
-            .borrow()
-            .as_ref()
-            .map(|pseudo| cssparser::ToCss::to_css_string(pseudo).into())
-    }
-    fn SetPseudoElement(&self, cx: &mut JSContext, value: Option<DOMString>) -> Fallible<()> {
+impl KeyframeEffect {
+    pub(crate) fn parse_pseudo_element(
+        document: &crate::dom::document::Document,
+        value: Option<DOMString>,
+    ) -> Fallible<Option<PseudoElement>> {
         use selectors::Parser as _;
         use selectors::parser::is_css2_pseudo_element;
-        let effect = self.upcast::<AnimationEffect>();
-        let parsed = value
+        value
             .map(|value| {
                 let text = value.str();
                 let name = text
@@ -123,13 +119,55 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
                 SelectorParser {
                     stylesheet_origin: Origin::Author,
                     namespaces: &Default::default(),
-                    url_data: &UrlExtraData(effect.window().Document().url().get_arc()),
+                    url_data: &UrlExtraData(document.url().get_arc()),
                     for_supports_rule: false,
                 }
                 .parse_pseudo_element(name)
                 .map_err(|_| Error::Syntax(None))
             })
-            .transpose()?;
+            .transpose()
+    }
+
+    pub(crate) fn animated_properties(
+        &self,
+        writing_mode: style::logical_geometry::WritingMode,
+    ) -> rustc_hash::FxHashSet<style::properties::OwnedPropertyDeclarationId> {
+        let mut properties = rustc_hash::FxHashSet::default();
+        for frame in self.keyframes.borrow().iter() {
+            for property in &frame.declarations {
+                for declaration in property.block.declarations() {
+                    properties.insert(declaration.id().to_physical(writing_mode).to_owned());
+                }
+            }
+        }
+        properties
+    }
+
+    pub(crate) fn same_pseudo(&self, other: &Self) -> bool {
+        self.matches_pseudo(other.pseudo.borrow().as_ref())
+    }
+
+    pub(crate) fn matches_pseudo(&self, pseudo: Option<&PseudoElement>) -> bool {
+        self.pseudo.borrow().as_ref() == pseudo
+    }
+
+    pub(crate) fn untrack(&self, cx: &mut JSContext, order: u64) {
+        if let Some(target) = self.target_element.get() {
+            target.update_relevant_animation(cx.no_gc(), order, None);
+        }
+    }
+}
+
+impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
+    fn GetPseudoElement(&self) -> Option<DOMString> {
+        self.pseudo
+            .borrow()
+            .as_ref()
+            .map(|pseudo| cssparser::ToCss::to_css_string(pseudo).into())
+    }
+    fn SetPseudoElement(&self, cx: &mut JSContext, value: Option<DOMString>) -> Fallible<()> {
+        let effect = self.upcast::<AnimationEffect>();
+        let parsed = Self::parse_pseudo_element(&effect.window().Document(), value)?;
         *self.pseudo.borrow_mut() = parsed;
         effect.resample(cx);
         Ok(())
@@ -140,6 +178,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
     fn SetTarget(&self, cx: &mut JSContext, target: Option<&Element>) {
         let effect = self.upcast::<AnimationEffect>();
         if let Some(order) = effect.owner_order() {
+            self.untrack(cx, order);
             self.apply_sample(cx, order, None);
         }
         self.target_element.set(target);

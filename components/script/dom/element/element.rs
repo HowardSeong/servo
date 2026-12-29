@@ -463,6 +463,63 @@ impl Element {
         }
     }
 
+    pub(crate) fn update_relevant_animation(
+        &self,
+        no_gc: &NoGC,
+        order: u64,
+        animation: Option<&Animation>,
+    ) {
+        if animation.is_none() && self.rare_data().is_none() {
+            return;
+        }
+        let mut data = self.ensure_rare_data(no_gc);
+        let list = &mut data.relevant_animations;
+        match (
+            list.binary_search_by_key(&order, |entry| entry.order()),
+            animation,
+        ) {
+            (Ok(index), None) => {
+                list.remove(index);
+            },
+            (Err(index), Some(animation)) => list.insert(index, Dom::from_ref(animation)),
+            _ => {},
+        }
+    }
+
+    pub(crate) fn collect_animations(
+        root: &Node,
+        subtree: bool,
+        pseudo: Option<&PseudoElement>,
+    ) -> Vec<DomRoot<Animation>> {
+        use script_bindings::codegen::GenericBindings::AnimationBinding::AnimationMethods;
+        let mut result = Vec::new();
+        for node in root
+            .traverse_preorder(ShadowIncluding::No)
+            .take(if subtree { usize::MAX } else { 1 })
+        {
+            let Some(element) = node.downcast::<Element>() else {
+                continue;
+            };
+            let data = element.rare_data();
+            let Some(data) = data.as_ref() else { continue };
+            for animation in &data.relevant_animations {
+                if (subtree && pseudo.is_none())
+                    || animation.GetEffect().is_some_and(|effect| {
+                        effect
+                            .downcast::<KeyframeEffect>()
+                            .is_some_and(|effect| effect.matches_pseudo(pseudo))
+                    })
+                {
+                    result.push(animation.as_rooted());
+                }
+            }
+        }
+        if subtree {
+            result.sort_unstable_by_key(|animation| animation.order());
+        }
+        result
+    }
+
     pub(crate) fn set_animation_sample(
         &self,
         no_gc: &NoGC,
@@ -2732,6 +2789,12 @@ impl Element {
         mutation: AttributeMutation,
     ) {
         let doc = self.upcast::<Node>().owner_doc();
+        // Direction or writing-mode changes can remap logical animation properties.
+        if let Some(data) = self.rare_data().as_ref() && data.relevant_animations.len() > 1 {
+            for animation in &data.relevant_animations {
+                animation.queue_replacement();
+            }
+        }
         // Modifying the `style` attribute might change style.
         *self.style_attribute.borrow_mut() = match mutation {
             AttributeMutation::Set(_) => {
@@ -5358,6 +5421,21 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             return part;
         };
         part
+    }
+
+    fn GetAnimations(
+        &self,
+        options: &script_bindings::codegen::GenericBindings::AnimatableBinding::GetAnimationsOptions,
+    ) -> Fallible<Vec<DomRoot<Animation>>> {
+        let pseudo = KeyframeEffect::parse_pseudo_element(
+            &self.owner_window().Document(),
+            options.pseudoElement.clone(),
+        )?;
+        Ok(Self::collect_animations(
+            &self.node,
+            options.subtree,
+            pseudo.as_ref(),
+        ))
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animatable-animate>

@@ -2107,18 +2107,17 @@ impl Document {
         self.running_animation_callbacks.set(true);
         let timing = self.global().performance(cx).Now();
 
-        let num_callbacks = self.animation_frame_list.borrow().len();
-        for _ in 0..num_callbacks {
-            rooted!(&in(cx) let maybe_callback = self
-                .animation_frame_list
-                .borrow_mut()
-                .pop_front()
-                .unwrap()
-                .1);
-            if let Some(ref callback) = *maybe_callback {
-                callback.call(cx, self, *timing);
-            }
-        }
+        self.run_animation_callbacks(cx, *timing, |callback| {
+            !matches!(
+                callback,
+                Some(
+                    AnimationFrameCallback::AnimationReady { .. }
+                        | AnimationFrameCallback::AnimationTick { .. }
+                        | AnimationFrameCallback::AnimationReplacement { .. }
+                        | AnimationFrameCallback::PlaybackEvent { .. }
+                )
+            )
+        });
         self.running_animation_callbacks.set(false);
 
         if self.animation_frame_list.borrow().is_empty() {
@@ -5493,6 +5492,34 @@ impl Document {
         node.set_flag(NodeFlags::HAS_DIRTY_DESCENDANTS, false);
     }
 
+    /// Only drain a snapshot of the requested phase. Scripts can cancel pending
+    /// callbacks by ID or enqueue work for a subsequent phase while we dispatch.
+    fn run_animation_callbacks(
+        &self,
+        cx: &mut CurrentRealm,
+        timing: f64,
+        selected: impl Fn(&Option<AnimationFrameCallback>) -> bool,
+    ) {
+        let count = {
+            let mut queue = self.animation_frame_list.borrow_mut();
+            let callbacks = queue.make_contiguous();
+            if !callbacks.iter().any(|entry| selected(&entry.1)) {
+                return;
+            }
+            callbacks.sort_by_key(|entry| !selected(&entry.1));
+            callbacks
+                .iter()
+                .take_while(|entry| selected(&entry.1))
+                .count()
+        };
+        for _ in 0..count {
+            rooted!(&in(cx) let callback = self.animation_frame_list.borrow_mut().pop_front().unwrap().1);
+            if let Some(ref callback) = *callback {
+                callback.call(cx, self, timing);
+            }
+        }
+    }
+
     /// An implementation of <https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events>.
     pub(crate) fn update_animations_and_send_events(&self, cx: &mut CurrentRealm) {
         // Only update the time if it isn't being managed by a test.
@@ -5511,8 +5538,28 @@ impl Document {
             .update_for_new_timeline_value(&self.window, current_timeline_value);
         self.maybe_mark_animating_nodes_as_dirty(cx.no_gc());
 
+        let timing = current_timeline_value * 1000.;
+        self.run_animation_callbacks(cx, timing, |callback| {
+            matches!(
+                callback,
+                Some(
+                    AnimationFrameCallback::AnimationReady { .. }
+                        | AnimationFrameCallback::AnimationTick { .. }
+                )
+            )
+        });
+        self.run_animation_callbacks(cx, timing, |callback| {
+            matches!(
+                callback,
+                Some(AnimationFrameCallback::AnimationReplacement { .. })
+            )
+        });
+
         // > 3. Perform a microtask checkpoint.
         self.window().perform_a_microtask_checkpoint(cx);
+        self.run_animation_callbacks(cx, timing, |callback| {
+            matches!(callback, Some(AnimationFrameCallback::PlaybackEvent { .. }))
+        });
 
         // Steps 4 through 7 occur inside `send_pending_events().`
         self.animation_manager()
@@ -5950,6 +5997,10 @@ impl Document {
 }
 
 impl DocumentMethods<crate::DomTypeHolder> for Document {
+    fn GetAnimations(&self) -> Vec<DomRoot<crate::dom::animation::Animation>> {
+        Element::collect_animations(self.upcast::<Node>(), true, None)
+    }
+
     /// <https://dom.spec.whatwg.org/#dom-document-document>
     fn Constructor(
         cx: &mut JSContext,
@@ -7844,6 +7895,7 @@ pub(crate) enum AnimationFrameCallback {
         animation: Dom<crate::dom::animation::Animation>,
         event: Dom<crate::dom::animationplaybackevent::AnimationPlaybackEvent>,
     },
+    AnimationReplacement { animation: Dom<crate::dom::animation::Animation> },
     AnimationTick { animation: Dom<crate::dom::animation::Animation> },
     AnimationReady { animation: Dom<crate::dom::animation::Animation> },
     #[cfg(feature = "devtools")]
@@ -7866,6 +7918,9 @@ impl AnimationFrameCallback {
             },
             AnimationFrameCallback::PlaybackEvent { ref animation, ref event } => {
                 event.upcast::<Event>().fire(cx, animation.upcast());
+            },
+            AnimationFrameCallback::AnimationReplacement { ref animation } => {
+                animation.remove_replaced_animations(cx);
             },
             AnimationFrameCallback::AnimationTick { ref animation } => {
                 animation.tick(cx);

@@ -17,7 +17,9 @@ use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
-use script_bindings::codegen::GenericBindings::AnimationBinding::AnimationPlayState;
+use script_bindings::codegen::GenericBindings::AnimationBinding::{
+    AnimationPlayState, AnimationReplaceState,
+};
 use script_bindings::codegen::GenericBindings::AnimationEffectBinding::AnimationEffectMethods;
 use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
@@ -51,6 +53,8 @@ pub(crate) struct Animation {
     start_time: Cell<Option<f64>>,
     hold_time: Cell<Option<f64>>,
     pending_frame: Cell<Option<u32>>,
+    replace_state: Cell<AnimationReplaceState>,
+    replacement_queued: Cell<bool>,
     finish_queued: Cell<bool>,
     finish_notified: Cell<bool>,
     pending_play: Cell<bool>,
@@ -79,6 +83,8 @@ impl Animation {
             start_time: Cell::new(None),
             hold_time: Cell::new(None),
             pending_frame: Cell::new(None),
+            replace_state: Cell::new(AnimationReplaceState::Active),
+            replacement_queued: Cell::new(false),
             finish_queued: Cell::new(false),
             finish_notified: Cell::new(false),
             pending_play: Cell::new(false),
@@ -128,6 +134,7 @@ impl Animation {
     ) {
         if let Some(old) = self.associated_effect.get() {
             if let Some(keyframes) = old.downcast::<KeyframeEffect>() {
+                keyframes.untrack(cx, self.order);
                 keyframes.apply_sample(cx, self.order, None);
             }
             old.associate(cx, None);
@@ -219,7 +226,7 @@ impl Animation {
     pub(crate) fn order(&self) -> u64 {
         self.order
     }
-    fn effective_rate(&self) -> f64 {
+    pub(crate) fn effective_rate(&self) -> f64 {
         self.pending_rate.get().unwrap_or_else(|| self.rate())
     }
     fn commit_rate(&self) {
@@ -241,6 +248,7 @@ impl Animation {
             }));
         }
         self.resample(cx);
+        self.notify_finish(cx);
     }
     pub(crate) fn resample(&self, cx: &mut JSContext) {
         let done = self.PlayState() == AnimationPlayState::Finished;
@@ -266,12 +274,28 @@ impl Animation {
         }
         if let Some(effect) = self.associated_effect.get() {
             if let Some(keyframes) = effect.downcast::<KeyframeEffect>() {
+                let removed = self.ReplaceState() == AnimationReplaceState::Removed;
                 let progress = effect
                     .GetComputedTiming()
                     .progress
                     .flatten()
                     .map(|value| *value);
-                keyframes.apply_sample(cx, self.order, progress);
+                use script_bindings::codegen::GenericBindings::KeyframeEffectBinding::KeyframeEffectMethods;
+                if let Some(target) = keyframes.GetTarget() {
+                    let current = self.local_time().is_some_and(|time| {
+                        (self.effective_rate() > 0. && time < self.end_time())
+                            || (self.effective_rate() < 0. && time > 0.)
+                    });
+                    target.update_relevant_animation(
+                        cx.no_gc(),
+                        self.order,
+                        (!removed && (current || progress.is_some())).then_some(self),
+                    );
+                }
+                keyframes.apply_sample(cx, self.order, progress.filter(|_| !removed));
+                if done && self.finish_notified.get() && !removed {
+                    self.queue_replacement();
+                }
             }
         }
         let running = !done
@@ -335,6 +359,84 @@ impl Animation {
             promise.resolve_native(cx, self);
         }
         self.queue_playback_event(cx, "finish");
+        self.queue_replacement();
+    }
+
+    pub(crate) fn queue_replacement(&self) {
+        if !self.replacement_queued.replace(true) {
+            self.global()
+                .as_window()
+                .Document()
+                .request_animation_frame(AnimationFrameCallback::AnimationReplacement {
+                    animation: Dom::from_ref(self),
+                });
+        }
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#removing-replaced-animations>
+    pub(crate) fn remove_replaced_animations(&self, cx: &mut JSContext) {
+        if !self.replacement_queued.replace(false) {
+            return;
+        }
+        use script_bindings::codegen::GenericBindings::KeyframeEffectBinding::KeyframeEffectMethods;
+        let Some(source) = self
+            .GetEffect()
+            .and_then(|effect| effect.downcast::<KeyframeEffect>().map(DomRoot::from_ref))
+        else {
+            return;
+        };
+        let Some(target) = source.GetTarget() else {
+            return;
+        };
+        let candidates: Vec<_> = {
+            let data = target.rare_data();
+            let Some(data) = data.as_ref() else { return };
+            if data.relevant_animations.len() < 2 {
+                return;
+            }
+            data.relevant_animations
+                .iter()
+                .filter_map(|animation| {
+                    if animation.Pending()
+                        || animation.PlayState() != AnimationPlayState::Finished
+                        || animation.GetTimeline().is_none()
+                        || !animation.finish_notified.get()
+                    {
+                        return None;
+                    }
+                    let effect = animation.GetEffect()?;
+                    let frames = effect.downcast::<KeyframeEffect>()?;
+                    source
+                        .same_pseudo(frames)
+                        .then(|| (animation.as_rooted(), DomRoot::from_ref(frames)))
+                })
+                .collect()
+        };
+        if candidates.len() < 2 {
+            return;
+        }
+        let writing_mode = target
+            .style(cx)
+            .map_or_else(style::logical_geometry::WritingMode::empty, |style| {
+                style.writing_mode
+            });
+        let mut covered = rustc_hash::FxHashSet::default();
+        let mut removed = Vec::new();
+        for (animation, frames) in candidates.into_iter().rev() {
+            animation.replacement_queued.set(false);
+            let properties = frames.animated_properties(writing_mode);
+            if animation.ReplaceState() == AnimationReplaceState::Active
+                && properties.is_subset(&covered)
+            {
+                removed.push(animation);
+            }
+            covered.extend(properties);
+        }
+        for animation in removed.into_iter().rev() {
+            animation.replace_state.set(AnimationReplaceState::Removed);
+            animation.resample(cx);
+            animation.queue_playback_event(cx, "remove");
+        }
     }
 
     fn seek(&self, time: f64) {
@@ -402,10 +504,11 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-animation-effect-timeline-timeline>
-    fn SetTimeline(&self, timeline: Option<&AnimationTimeline>) {
+    fn SetTimeline(&self, cx: &mut JSContext, timeline: Option<&AnimationTimeline>) {
         // > Setting this attribute updates the object’s timeline using the procedure
         // > to set the timeline of an animation.
         self.set_the_timeline(timeline);
+        self.resample(cx);
     }
 
     fn GetCurrentTime(&self) -> Option<Finite<f64>> {
@@ -422,6 +525,16 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         }
         Ok(())
     }
+    fn ReplaceState(&self) -> AnimationReplaceState {
+        self.replace_state.get()
+    }
+
+    fn Persist(&self, cx: &mut JSContext) {
+        self.replace_state.set(AnimationReplaceState::Persisted);
+        self.resample(cx);
+    }
+
+    event_handler!(remove, GetOnremove, SetOnremove);
     event_handler!(finish, GetOnfinish, SetOnfinish);
     event_handler!(cancel, GetOncancel, SetOncancel);
 
@@ -450,6 +563,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
     fn UpdatePlaybackRate(&self, cx: &mut JSContext, value: Finite<f64>) {
         if self.Pending() {
             self.pending_rate.set(Some(*value));
+            self.resample(cx);
             return;
         }
         if self.PlayState() != AnimationPlayState::Running {

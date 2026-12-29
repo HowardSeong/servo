@@ -21,6 +21,8 @@ pub(crate) struct AnimationTimeline {
     /// Document's "time origin." Note that this Duration may be negative.
     #[no_trace]
     current_time: Cell<Duration>,
+    /// Author-created timelines share the document frame timestamp.
+    source: Option<crate::dom::bindings::root::Dom<AnimationTimeline>>,
 }
 
 impl AnimationTimeline {
@@ -28,11 +30,22 @@ impl AnimationTimeline {
         Self {
             reflector_: Reflector::new(),
             current_time: Cell::new(current_time),
+            source: None,
         }
+    }
+
+    pub(crate) fn from_document_clock(source: &AnimationTimeline, offset: Duration) -> Self {
+        let mut timeline = Self::new_inherited(-offset);
+        timeline.source = Some(crate::dom::bindings::root::Dom::from_ref(source));
+        timeline
     }
 
     pub(crate) fn current_time_in_seconds(&self) -> f64 {
         self.current_time.get().as_seconds_f64()
+            + self
+                .source
+                .as_ref()
+                .map_or(0., |source| source.current_time.get().as_seconds_f64())
     }
 
     pub(crate) fn set_current_time(&self, duration: Duration) {
@@ -47,6 +60,6 @@ impl AnimationTimeline {
 impl AnimationTimelineMethods<crate::DomTypeHolder> for AnimationTimeline {
     /// <https://drafts.csswg.org/web-animations-1/#dom-animationtimeline-currenttime>
     fn GetCurrentTime(&self) -> Option<Finite<f64>> {
-        Finite::new(self.current_time.get().as_seconds_f64() * 1000.0)
+        Finite::new(self.current_time_in_seconds() * 1000.0)
     }
 }
