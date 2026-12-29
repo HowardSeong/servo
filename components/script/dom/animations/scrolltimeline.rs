@@ -41,47 +41,53 @@ fn named_axis(element: &Element, name: &TimelineName) -> Option<Axis> {
     Some(ui.scroll_timeline_axis_mod(index))
 }
 
+fn scopes_name(element: &Element, name: &TimelineName) -> bool {
+    element.style_without_reflow().is_some_and(|style| {
+        style.get_ui().timeline_scope.value.includes(name.value.atom())
+    })
+}
+
 fn resolve_name(element: &Element, name: &TimelineName) -> Option<(DomRoot<Element>, Axis)> {
     if name.value.is_none() {
         return None;
     }
-    for node in element
-        .upcast::<Node>()
-        .inclusive_ancestors(ShadowIncluding::No)
-    {
-        let Some(ancestor) = node.downcast::<Element>() else {
-            continue;
-        };
-        if let Some(axis) = named_axis(ancestor, name) {
-            return Some((DomRoot::from_ref(ancestor), axis));
+    let mut scope = None;
+    for node in element.upcast::<Node>().inclusive_ancestors(ShadowIncluding::No) {
+        if let Some(ancestor) = node.downcast::<Element>() {
+            // Prefer an ancestor declaration even if more sources exist in the scope.
+            if let Some(axis) = named_axis(ancestor, name) {
+                return Some((DomRoot::from_ref(ancestor), axis));
+            }
+            if scopes_name(ancestor, name) {
+                scope = Some(node);
+                break;
+            }
         }
-        let Some(style) = ancestor.style_without_reflow() else {
-            continue;
-        };
-        if !style
-            .get_ui()
-            .timeline_scope
-            .value
-            .includes(name.value.atom())
-        {
-            continue;
-        }
-        let mut found = None;
-        for descendant in node.traverse_preorder(ShadowIncluding::No) {
-            let Some(candidate) = descendant.downcast::<Element>() else {
+        scope = Some(node);
+    }
+
+    // Without an explicit boundary the root of this tree is the lookup scope.
+    // An inner matching scope owns its entire subtree, including its root.
+    let root = scope?;
+    let mut descendants = root.traverse_preorder(ShadowIncluding::No);
+    descendants.next();
+    let mut found = None;
+    while let Some(descendant) = descendants.peek() {
+        if let Some(candidate) = descendant.downcast::<Element>() {
+            if scopes_name(candidate, name) {
+                descendants.next_skipping_children();
                 continue;
-            };
+            }
             if let Some(axis) = named_axis(candidate, name) {
-                // Multiple sources with the same name make a scoped timeline inactive.
                 if found.is_some() {
                     return None;
                 }
                 found = Some((DomRoot::from_ref(candidate), axis));
             }
         }
-        return found;
+        descendants.next();
     }
-    None
+    found
 }
 
 pub(crate) fn resolve(

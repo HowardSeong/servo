@@ -377,7 +377,9 @@ impl Animation {
                     target.update_relevant_animation(
                         cx.no_gc(),
                         self.order(),
-                        (!removed && (current || progress.is_some())).then_some(self),
+                        (!removed && (current || progress.is_some() ||
+                            (self.uses_scroll_clock() && self.start_time.get().is_some())))
+                            .then_some(self),
                     );
                 }
                 if self.css_id.get().is_none() || self.css_controlled.get() {
