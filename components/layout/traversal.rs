@@ -76,6 +76,7 @@ where
         if let Some(style) = element_data.styles.get_primary() {
             let data = layout_element.as_node().layout_data().unwrap();
             self.containers.track(
+                layout_element.as_node().opaque(),
                 data.as_any().downcast_ref::<DOMLayoutData>().unwrap(),
                 style,
             );

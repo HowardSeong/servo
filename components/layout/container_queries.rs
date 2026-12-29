@@ -5,6 +5,8 @@
 use app_units::Au;
 use malloc_size_of_derive::MallocSizeOf;
 use parking_lot::Mutex;
+use rustc_hash::FxHashSet;
+use style::dom::OpaqueNode;
 use style::properties::ComputedValues;
 use style::values::computed::ContainerType;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
@@ -21,6 +23,7 @@ pub(crate) struct QuerySize {
 }
 
 struct Container {
+    node: OpaqueNode,
     layout_box: WeakRefCell<Option<LayoutBox>>,
     size: WeakRefCell<QuerySize>,
 }
@@ -38,7 +41,7 @@ pub(crate) fn allows_size_containment(style: &ComputedValues) -> bool {
 }
 
 impl QueryContainers {
-    pub fn track(&self, data: &DOMLayoutData, style: &ComputedValues) {
+    pub fn track(&self, node: OpaqueNode, data: &DOMLayoutData, style: &ComputedValues) {
         let kind = *style.get_box().get_container_type();
         let both = kind.intersects(ContainerType::SIZE);
         if !both && !kind.intersects(ContainerType::INLINE_SIZE) {
@@ -51,6 +54,7 @@ impl QueryContainers {
         if inner.query_size.is_none() {
             let size = crate::cell::ArcRefCell::<QuerySize>::default();
             self.0.lock().push(Container {
+                node,
                 layout_box: inner.self_box.downgrade(),
                 size: size.downgrade(),
             });
@@ -68,8 +72,8 @@ impl QueryContainers {
         size.height = eligible && (both || vertical);
     }
 
-    pub fn refresh(&self) -> bool {
-        let mut changed = false;
+    pub fn refresh(&self) -> FxHashSet<OpaqueNode> {
+        let mut changed = FxHashSet::default();
         self.0.lock().retain(|container| {
             let (Some(layout_box), Some(size)) =
                 (container.layout_box.upgrade(), container.size.upgrade())
@@ -97,8 +101,10 @@ impl QueryContainers {
                         .flatten()
                 })
                 .unwrap_or_default();
-            changed |= size.dimensions != dimensions;
-            size.dimensions = dimensions;
+            if size.dimensions != dimensions {
+                changed.insert(container.node);
+                size.dimensions = dimensions;
+            }
             true
         });
         changed

@@ -1554,14 +1554,10 @@ impl LayoutThread {
         // synchronous CSSOM geometry queries. Bound pathological cycles.
         let mut phases = run_pass(original_dirty_root, device_has_changed);
         for _ in 0..32 {
-            if !self.query_containers.refresh() {
+            let changed = self.query_containers.refresh();
+            if changed.is_empty() || !Self::invalidate_query_containers(root_element, changed) {
                 break;
             }
-            let Some(mut data) = dangerous_root_element.mutate_data() else {
-                break;
-            };
-            data.hint.insert(RestyleHint::restyle_subtree());
-            drop(data);
             phases.insert(run_pass(dangerous_root_element, false));
         }
 
@@ -1592,6 +1588,50 @@ impl LayoutThread {
             std::mem::take(&mut *iframe_sizes),
             stylist_update.changed_web_fonts,
         )
+    }
+
+    /// Resolve opaque IDs only against the live flat tree, never by
+    /// dereferencing addresses saved during an earlier traversal. A query
+    /// can affect the container's own pseudo-elements and its descendants.
+    fn invalidate_query_containers(
+        root: ServoLayoutElement<'_>,
+        mut changed: rustc_hash::FxHashSet<OpaqueNode>,
+    ) -> bool {
+        let mut pending = vec![root.as_node()];
+        let mut invalidated = false;
+        while let Some(node) = pending.pop() {
+            let Some(element) = node.as_element() else {
+                continue;
+            };
+            if element.style_data().is_none() {
+                continue;
+            }
+            if changed.remove(&node.opaque()) {
+                element
+                    .element_data_mut()
+                    .hint
+                    .insert(RestyleHint::restyle_subtree());
+                // All parallel traversal and layout work has joined. Script
+                // is blocked for the duration of this synchronous reflow.
+                let mut parent = unsafe { element.dangerous_style_element() }.traversal_parent();
+                while let Some(ancestor) = parent {
+                    if ancestor.has_dirty_descendants() {
+                        break;
+                    }
+                    unsafe { ancestor.set_dirty_descendants() };
+                    parent = ancestor.traversal_parent();
+                }
+                invalidated = true;
+                if changed.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            if !element.element_data().styles.is_display_none() {
+                pending.extend(node.flat_tree_children());
+            }
+        }
+        invalidated
     }
 
     fn build_stacking_context_tree_for_reflow(&self, reflow_request: &ReflowRequest) -> bool {
