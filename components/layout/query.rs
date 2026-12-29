@@ -640,7 +640,6 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
     //  * The element does not have an associated CSS layout box.
     //  * The element is the root element.
     //  * The element is the HTML body element.
-    //  * The element’s computed value of the position property is fixed.
     let fragment = node.with_fragments(|fragments| fragments.first().cloned())?;
     let flags = fragment.base()?.flags;
     if flags.intersects(
@@ -649,51 +648,51 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
         return None;
     }
 
-    if fragment
-        .retrieve_box_fragment()
-        .is_some_and(|fragment| fragment.style().get_box().position == Position::Fixed)
-    {
-        return None;
-    }
+    let mut fixed = fragment.retrieve_box_fragment().is_some_and(|fragment| {
+        fragment.style().get_box().position == Position::Fixed
+    });
 
-    // 2.  Return the nearest ancestor element of the element for which at least one of
-    //     the following is true and terminate this algorithm if such an ancestor is found:
-    //  * The computed value of the position property is not static.
-    //  * It is the HTML body element.
-    //  * The computed value of the position property of the element is static and the
-    //    ancestor is one of the following HTML elements: td, th, or table.
-    let mut maybe_parent_node = unsafe { node.dangerous_dom_parent() };
+    // Walk the flat tree to account for containing blocks around slots, but
+    // only expose elements in the original node's shadow-including ancestry.
+    let mut candidate = node.offset_parent_candidate();
+    // SAFETY: The layout query runs with script suspended.
+    let mut maybe_parent_node = unsafe { node.dangerous_flat_tree_parent() };
     while let Some(parent_node) = maybe_parent_node {
-        maybe_parent_node = unsafe { parent_node.dangerous_dom_parent() };
+        // SAFETY: As above, traversal cannot race a DOM mutation.
+        maybe_parent_node = unsafe { parent_node.dangerous_flat_tree_parent() };
+        let visible = Some(parent_node) == candidate;
+        if visible {
+            candidate = parent_node.offset_parent_candidate();
+        }
 
-        if let Some(offset_parent_fragments) = parent_node.with_fragments(|fragments| {
-            let parent_fragment = fragments.first()?;
-            let parent_fragment = parent_fragment.retrieve_box_fragment()?;
-
-            let grandparent_fragment = maybe_parent_node
-                .and_then(|node| node.with_fragments(|fragments| fragments.first().cloned()));
-
-            if parent_fragment.style().get_box().position != Position::Static {
-                return Some(OffsetParentFragments {
-                    parent: parent_fragment.clone(),
-                    grandparent: grandparent_fragment,
-                });
-            }
-
-            let flags = parent_fragment.base.flags;
-            if flags.intersects(
+        let Some(parent_fragment) = parent_node.with_fragments(|fragments| {
+            Some(fragments.first()?.retrieve_box_fragment()?.clone())
+        }) else {
+            continue;
+        };
+        let style = parent_fragment.style();
+        let flags = parent_fragment.base.flags;
+        let establishes_fixed = style.establishes_containing_block_for_all_descendants(flags);
+        if !visible {
+            fixed = style.get_box().position == Position::Fixed || (fixed && !establishes_fixed);
+            continue;
+        }
+        if fixed && !establishes_fixed {
+            continue;
+        }
+        if establishes_fixed ||
+            style.get_box().position != Position::Static ||
+            flags.intersects(
                 FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT |
                     FragmentFlags::IS_TABLE_TH_OR_TD_ELEMENT,
-            ) {
-                return Some(OffsetParentFragments {
-                    parent: parent_fragment.clone(),
-                    grandparent: grandparent_fragment,
-                });
-            }
-
-            None
-        }) {
-            return Some(offset_parent_fragments);
+            )
+        {
+            let grandparent = maybe_parent_node
+                .and_then(|node| node.with_fragments(|fragments| fragments.first().cloned()));
+            return Some(OffsetParentFragments {
+                parent: parent_fragment.clone(),
+                grandparent,
+            });
         }
     }
 

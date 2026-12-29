@@ -33,6 +33,7 @@ use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
 use crate::dom::html::htmltextareaelement::HTMLTextAreaElement;
 use crate::dom::layout_dom::NodeTypeIdWrapper;
 use crate::dom::node::{Node, NodeFlags};
+use crate::dom::shadowroot::shadowroot::ShadowRoot;
 use crate::layout_dom::{
     ServoDangerousStyleNode, ServoLayoutDomTypeBundle, ServoLayoutNodeChildrenIterator,
 };
@@ -73,6 +74,43 @@ impl<'dom> ServoLayoutNode<'dom> {
     /// The address pointed to by `address` should point to a valid node in memory.
     pub unsafe fn new(address: &TrustedNodeAddress) -> Self {
         unsafe { LayoutDom::from_trusted_node_address(*address) }.into()
+    }
+
+    /// Identify the tree that declared a scoped CSS name. A host rule comes
+    /// from its own shadow tree, whereas a part rule comes from an outer tree.
+    pub fn css_name_scope(
+        self,
+        order: style::rule_tree::ShadowCascadeOrder,
+    ) -> style::dom::OpaqueNode {
+        use style::rule_tree::ShadowCascadeOrder;
+        if order < ShadowCascadeOrder::for_same_tree() {
+            return self.node.opaque();
+        }
+        let mut node = self.node;
+        let mut level = ShadowCascadeOrder::for_same_tree();
+        while let Some(root) = node.containing_shadow_root_for_layout() {
+            let host: LayoutDom<'dom, Node> = root.get_host_for_layout().upcast();
+            if order == level {
+                return host.opaque();
+            }
+            if level == ShadowCascadeOrder::for_same_tree() {
+                level = ShadowCascadeOrder::for_innermost_containing_tree();
+            } else {
+                level.inc();
+            }
+            node = host;
+        }
+        style::dom::OpaqueNode(0)
+    }
+
+    /// Walk DOM ancestors across a shadow boundary without exposing the
+    /// insertion slot of a light-tree child as its offset parent.
+    pub fn offset_parent_candidate(self) -> Option<Self> {
+        let parent = self.node.parent_node_ref()?;
+        if let Some(root) = parent.downcast::<ShadowRoot>() {
+            return Some(Self::from(root.get_host_for_layout().upcast()));
+        }
+        Some(Self::from(parent))
     }
 
     /// Get the first child of this node.

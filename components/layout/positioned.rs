@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+mod anchors;
+
 use std::mem;
 use std::ops::Range;
 use std::sync::Arc;
@@ -495,6 +497,22 @@ impl HoistedAbsolutelyPositionedBox {
         for_nearest_containing_block_for_all_descendants: &mut Vec<HoistedAbsolutelyPositionedBox>,
         absolute_containing_block: &AbsoluteContainingBlock,
     ) {
+        // Named anchors can be earlier out-of-flow siblings. Publish each
+        // fragment before resolving the next dependent box.
+        if boxes.iter().any(|item| {
+            anchors::uses_anchor(item.absolutely_positioned_box.borrow().context.style())
+        }) {
+            for item in &mut boxes {
+                let fragment = item.layout(
+                    layout_context,
+                    for_nearest_containing_block_for_all_descendants,
+                    absolute_containing_block,
+                    fragments,
+                );
+                fragments.push(fragment);
+            }
+            return;
+        }
         let job_sizes = boxes.iter().map(|hoisted_box| {
             hoisted_box
                 .absolutely_positioned_box
@@ -514,6 +532,7 @@ impl HoistedAbsolutelyPositionedBox {
                         layout_context,
                         &mut new_hoisted_boxes,
                         absolute_containing_block,
+                        &[],
                     );
                     (new_fragment, new_hoisted_boxes)
                 })
@@ -528,6 +547,7 @@ impl HoistedAbsolutelyPositionedBox {
                     layout_context,
                     for_nearest_containing_block_for_all_descendants,
                     absolute_containing_block,
+                    &[],
                 )
             }))
         }
@@ -538,6 +558,7 @@ impl HoistedAbsolutelyPositionedBox {
         layout_context: &LayoutContext,
         hoisted_absolutes_from_children: &mut Vec<HoistedAbsolutelyPositionedBox>,
         absolute_containing_block: &AbsoluteContainingBlock,
+        anchors: &[Fragment],
     ) -> Fragment {
         let absolutely_positioned_box = self.absolutely_positioned_box.borrow();
         let independent_formatting_context = &absolutely_positioned_box.context;
@@ -545,6 +566,13 @@ impl HoistedAbsolutelyPositionedBox {
         let containing_block_rect =
             absolute_containing_block.rect_for_item(independent_formatting_context.style());
         let containing_block_style = absolute_containing_block.style();
+        let containing_block_rect = anchors::position_area(
+            independent_formatting_context.style(),
+            anchors,
+            independent_formatting_context.base.base_fragment_info.anchor_scope,
+            containing_block_rect,
+            containing_block_style.writing_mode,
+        );
         let containing_block = DefiniteContainingBlock {
             size: LogicalVec2::from_physical_size(
                 &containing_block_rect.size,
@@ -583,6 +611,15 @@ impl HoistedAbsolutelyPositionedBox {
             logical_containing_block_rect.start_corner;
 
         let containing_block_origin = containing_block_rect.origin.to_vector();
+        let anchor_offsets = anchors::uses_anchor(independent_formatting_context.style()).then(|| {
+            anchors::resolve(
+                independent_formatting_context.style(),
+                anchors,
+                independent_formatting_context.base.base_fragment_info.anchor_scope,
+                containing_block_rect,
+                containing_block_writing_mode,
+            )
+        });
         let (box_fragment, content_rect, mut positioning_context) = independent_formatting_context
             .layout_as_absolute(
                 layout_context,
@@ -590,13 +627,16 @@ impl HoistedAbsolutelyPositionedBox {
                 &containing_block,
                 self.resolved_alignment,
                 self.original_parent_writing_mode,
+                anchor_offsets,
             );
 
         // An absolutely-positioned box can be a layout root if it does not hoist any
         // fixed positioned boxes out of it. This condition ensures isolation from parent
         // layout meaning that laying out the absolutely positioned box again, will not
         // affect ancestor layout.
-        let is_layout_root = positioning_context.is_empty();
+        let is_layout_root = positioning_context.is_empty() &&
+            anchor_offsets.is_none() &&
+            independent_formatting_context.style().get_box().anchor_name.value.0.is_empty();
 
         // Any hoisted boxes that remain in this positioning context are going to be hoisted
         // up above this absolutely positioned box. These will necessarily be fixed position
@@ -664,13 +704,14 @@ impl HoistedAbsolutelyPositionedBox {
 }
 
 impl IndependentFormattingContext {
-    pub(crate) fn layout_as_absolute(
+    fn layout_as_absolute(
         &self,
         layout_context: &LayoutContext,
         static_position_rect: &LogicalRect<Au>,
         containing_block: &DefiniteContainingBlock,
         resolved_alignment: LogicalVec2<AlignFlags>,
         original_parent_writing_mode: WritingMode,
+        anchor_offsets: Option<anchors::AnchorValues>,
     ) -> (Arc<BoxFragment>, LogicalRect<Au>, PositioningContext) {
         let cbis = containing_block.size.inline;
         let cbbs = containing_block.size.block;
@@ -678,10 +719,22 @@ impl IndependentFormattingContext {
         let style = self.style().clone();
         let layout_style = self.layout_style();
         let ContentBoxSizesAndPBM {
-            content_box_sizes,
+            mut content_box_sizes,
             pbm,
             ..
         } = layout_style.content_box_sizes_and_padding_border_margin(&containing_block.into());
+        if let Some(values) = anchor_offsets {
+            let border_box = *style.get_box_sizing() == style::computed_values::box_sizing::T::BorderBox;
+            let preferred = |length: Au, edges: Au| {
+                Size::Numeric(if border_box { (length - edges).max(Au::zero()) } else { length })
+            };
+            if let Some(length) = values.sizes.inline {
+                content_box_sizes.inline.preferred = preferred(length, pbm.padding_border_sums.inline);
+            }
+            if let Some(length) = values.sizes.block {
+                content_box_sizes.block.preferred = preferred(length, pbm.padding_border_sums.block);
+            }
+        }
         let is_table = layout_style.is_table();
         let is_table_or_replaced = is_table || self.is_replaced();
         let preferred_aspect_ratio =
@@ -691,7 +744,15 @@ impl IndependentFormattingContext {
 
         // When the "static-position rect" doesn't come into play, we do not do any alignment
         // in the inline axis.
-        let inline_box_offsets = box_offset.inline_sides().percentages_relative_to(cbis);
+        let mut inline_box_offsets = box_offset.inline_sides().percentages_relative_to(cbis);
+        if let Some(offsets) = anchor_offsets.map(|values| values.offsets) {
+            if let Some(start) = offsets.inline_start {
+                inline_box_offsets.start = AuOrAuto::LengthPercentage(start);
+            }
+            if let Some(end) = offsets.inline_end {
+                inline_box_offsets.end = AuOrAuto::LengthPercentage(end);
+            }
+        }
         let inline_alignment = match inline_box_offsets.either_specified() {
             true => style.get_justify_self().0,
             false => resolved_alignment.inline,
@@ -715,7 +776,15 @@ impl IndependentFormattingContext {
 
         // When the "static-position rect" doesn't come into play, we re-resolve "align-self"
         // against this containing block.
-        let block_box_offsets = box_offset.block_sides().percentages_relative_to(cbbs);
+        let mut block_box_offsets = box_offset.block_sides().percentages_relative_to(cbbs);
+        if let Some(offsets) = anchor_offsets.map(|values| values.offsets) {
+            if let Some(start) = offsets.block_start {
+                block_box_offsets.start = AuOrAuto::LengthPercentage(start);
+            }
+            if let Some(end) = offsets.block_end {
+                block_box_offsets.end = AuOrAuto::LengthPercentage(end);
+            }
+        }
         let block_alignment = match block_box_offsets.either_specified() {
             true => style.get_align_self().0,
             false => resolved_alignment.block,
@@ -1238,6 +1307,12 @@ impl LayoutRootLayoutInputs {
         context: &IndependentFormattingContext,
         shared_fragment: &ArcRefCell<HoistedSharedFragment>,
     ) -> Result<(), ()> {
+        // A new anchor can invalidate siblings outside this layout root.
+        if !context.style().get_box().anchor_name.value.0.is_empty() ||
+            anchors::uses_anchor(context.style())
+        {
+            return Err(());
+        }
         let containing_block = DefiniteContainingBlock {
             size: self.containing_block_size,
             style: &self.containing_block_style,
@@ -1248,6 +1323,7 @@ impl LayoutRootLayoutInputs {
             &containing_block,
             self.resolved_alignment,
             self.original_parent_writing_mode,
+            None,
         );
 
         if !positioning_context.is_empty() {

@@ -53,6 +53,8 @@ pub(crate) struct BaseFragment {
     /// Fragment's content. If this fragment is for an anonymous box,
     /// the tag will be None.
     pub tag: Option<Tag>,
+    /// Identity of the shadow host for a tree-scoped CSS anchor name.
+    pub anchor_scope: OpaqueNode,
 
     /// Flags which various information about this fragment used during
     /// layout.
@@ -87,6 +89,7 @@ impl BaseFragment {
         let origin = PhysicalPoint::zero();
         Self {
             tag: base_fragment_info.tag,
+            anchor_scope: base_fragment_info.anchor_scope,
             flags: base_fragment_info.flags,
             rect: SyncPhysicalRectAu::new(PhysicalRect::new(origin, size)),
             status: AtomicU8::new(FragmentStatus::New as u8),
@@ -122,6 +125,8 @@ impl BaseFragment {
 pub(crate) struct BaseFragmentInfo {
     /// The tag to use for the new BaseFragment, if it is not an anonymous Fragment.
     pub tag: Option<Tag>,
+    /// Identity of the shadow host for a tree-scoped CSS anchor name.
+    pub anchor_scope: OpaqueNode,
 
     /// The flags to use for the new BaseFragment.
     pub flags: FragmentFlags,
@@ -130,6 +135,7 @@ pub(crate) struct BaseFragmentInfo {
 impl BaseFragmentInfo {
     pub(crate) fn anonymous() -> Self {
         Self {
+            anchor_scope: OpaqueNode(0),
             tag: None,
             flags: FragmentFlags::empty(),
         }
@@ -137,6 +143,7 @@ impl BaseFragmentInfo {
 
     pub(crate) fn new_for_testing(id: usize) -> Self {
         Self {
+            anchor_scope: OpaqueNode(0),
             tag: Some(Tag {
                 node: OpaqueNode(id),
                 pseudo_element_chain: Default::default(),
@@ -152,7 +159,12 @@ impl BaseFragmentInfo {
 
 impl From<&NodeAndStyleInfo<'_>> for BaseFragmentInfo {
     fn from(info: &NodeAndStyleInfo) -> Self {
-        info.node.into()
+        let mut base = Self::from(info.node);
+        let names = &info.style.get_box().anchor_name;
+        if !names.value.0.is_empty() {
+            base.anchor_scope = info.node.css_name_scope(names.scope.shadow_order());
+        }
+        base
     }
 }
 
@@ -180,6 +192,7 @@ impl From<ServoLayoutNode<'_>> for BaseFragmentInfo {
                 _ => {},
             }
             return Self {
+                anchor_scope: node.css_name_scope(style::rule_tree::ShadowCascadeOrder::for_same_tree()),
                 tag: Some(node.into()),
                 flags,
             };
@@ -239,6 +252,7 @@ impl From<ServoLayoutNode<'_>> for BaseFragmentInfo {
         };
 
         Self {
+            anchor_scope: node.css_name_scope(style::rule_tree::ShadowCascadeOrder::for_same_tree()),
             tag: Some(node.into()),
             flags,
         }
