@@ -184,7 +184,15 @@ impl TaffyContainerContext<'_> {
     fn collect_contributions(&mut self, grid: &TaffyContainer, input: taffy::LayoutInput) {
         let inherits_tracks = self.subgrid.is_some();
         let project_children = self.style.writing_mode.is_bidi_ltr();
+        // Taffy groups first baselines. Last baselines also need row
+        // membership when all of the items are independent boxes.
+        let last_baselines = input.run_mode == RunMode::PerformLayout &&
+            grid.children.iter().any(|node| {
+                super::contributions::baseline_alignment(self.style, &node.borrow().style)
+                    == AlignFlags::LAST_BASELINE
+            });
         if !inherits_tracks
+            && !last_baselines
             && (!project_children
                 || !grid
                     .children
@@ -281,6 +289,9 @@ impl TaffyContainerContext<'_> {
                         || parent.rows.positive_implicit_tracks != 0)
         });
         if self.contributions.is_empty() && !clipped {
+            if last_baselines {
+                self.share_baselines(input);
+            }
             self.placed.clear();
         }
     }
@@ -377,7 +388,7 @@ impl TaffyContainerContext<'_> {
             self.baseline_shifts = Some(shifts.clone());
             return;
         }
-        if self.contributions.is_empty() {
+        if self.placed.is_empty() {
             return;
         }
         let mut groups = std::collections::HashMap::new();
