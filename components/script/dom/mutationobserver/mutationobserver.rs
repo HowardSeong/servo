@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::LazyCell;
+use std::cell::{Cell, LazyCell};
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Namespace, ns};
@@ -31,6 +31,8 @@ use crate::event_loop::script_thread::ScriptThread;
 #[dom_struct]
 pub(crate) struct MutationObserver {
     reflector_: Reflector,
+    creation_order: u64,
+    pending: Cell<bool>,
     callback: TracedCallback<MutationCallback>,
     record_queue: DomRefCell<Vec<Dom<MutationRecord>>>,
     node_list: DomRefCell<Vec<Dom<Node>>>,
@@ -84,12 +86,25 @@ impl MutationObserver {
     }
 
     fn new_inherited(callback: RootedCallback<MutationCallback>) -> MutationObserver {
+        thread_local! {
+            static NEXT_ORDER: Cell<u64> = const { Cell::new(0) };
+        }
         MutationObserver {
+            creation_order: NEXT_ORDER.with(|next| next.replace(next.get() + 1)),
+            pending: Cell::new(false),
             reflector_: Reflector::new(),
             callback: callback.to_traced(),
             record_queue: DomRefCell::new(vec![]),
             node_list: DomRefCell::new(vec![]),
         }
+    }
+
+    pub(crate) fn creation_order(&self) -> u64 {
+        self.creation_order
+    }
+
+    pub(crate) fn set_pending(&self, pending: bool) -> bool {
+        self.pending.replace(pending)
     }
 
     pub(crate) fn record_queue(&self) -> &DomRefCell<Vec<Dom<MutationRecord>>> {
@@ -202,6 +217,10 @@ impl MutationObserver {
             }
         }
 
+        if interested_observers.is_empty() {
+            return;
+        }
+
         // Step 4 For each observer → mappedOldValue of interestedObservers:
         let mutation_observers = ScriptThread::mutation_observers();
         for (observer, mapped_old_value) in interested_observers {
@@ -252,9 +271,7 @@ impl MutationObserverMethods<crate::DomTypeHolder> for MutationObserver {
         callback: RootedCallback<MutationCallback>,
     ) -> Fallible<DomRoot<MutationObserver>> {
         global.set_exists_mut_observer();
-        let observer = MutationObserver::new_with_proto(cx, global, proto, callback);
-        ScriptThread::mutation_observers().add_mutation_observer(&observer);
-        Ok(observer)
+        Ok(MutationObserver::new_with_proto(cx, global, proto, callback))
     }
 
     /// <https://dom.spec.whatwg.org/#dom-mutationobserver-observe>

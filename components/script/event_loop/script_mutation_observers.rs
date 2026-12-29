@@ -22,7 +22,7 @@ pub(crate) struct ScriptMutationObservers {
     /// Microtask Queue for adding support for mutation observer microtasks
     mutation_observer_microtask_queued: Cell<bool>,
 
-    /// The unit of related similar-origin browsing contexts' list of MutationObserver objects
+    /// Observers queued for the next notification microtask.
     mutation_observers: DomRefCell<Vec<Dom<MutationObserver>>>,
 
     /// <https://dom.spec.whatwg.org/#signal-slot-list>
@@ -31,6 +31,9 @@ pub(crate) struct ScriptMutationObservers {
 
 impl ScriptMutationObservers {
     pub(crate) fn add_mutation_observer(&self, observer: &MutationObserver) {
+        if observer.set_pending(true) {
+            return;
+        }
         self.mutation_observers
             .borrow_mut()
             .push(Dom::from_ref(observer));
@@ -113,10 +116,16 @@ impl ScriptMutationObservers {
     }
 
     pub(crate) fn take_mutation_observers(&self) -> Vec<DomRoot<MutationObserver>> {
-        self.mutation_observers
-            .take()
+        // Clear membership before invoking any callbacks. Mutations during
+        // delivery must be able to enqueue a fresh notification.
+        let mut pending = self.mutation_observers.take();
+        pending.sort_unstable_by_key(|observer| observer.creation_order());
+        pending
             .iter()
-            .map(|mo| mo.as_rooted())
+            .map(|observer| {
+                observer.set_pending(false);
+                observer.as_rooted()
+            })
             .collect()
     }
 }
