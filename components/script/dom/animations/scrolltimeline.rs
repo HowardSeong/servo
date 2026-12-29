@@ -239,6 +239,15 @@ fn geometry(cx: &mut JSContext, source: &Element, axis: ScrollAxis) -> Option<(f
         ScrollAxis::Inline => !vertical,
         ScrollAxis::Block => vertical,
     };
+    scroll_frame(cx, node, viewport, horizontal)
+}
+
+pub(crate) fn scroll_frame(
+    cx: &mut JSContext,
+    node: &Node,
+    viewport: bool,
+    horizontal: bool,
+) -> Option<(f64, f64)> {
     // scrollHeight and clientHeight round independently to integers.
     // A fractional maximum offset must still produce exactly 100%.
     let (offset, extent) = node

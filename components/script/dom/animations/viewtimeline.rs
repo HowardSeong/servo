@@ -56,6 +56,7 @@ pub(crate) struct ViewTimeline {
 
 pub(crate) struct ViewGeometry {
     pub offset: f64,
+    scroll_extent: f64,
     pub start: f64,
     pub end: f64,
     contain_start: f64,
@@ -65,10 +66,11 @@ pub(crate) struct ViewGeometry {
 }
 
 impl ViewGeometry {
-    fn interval(&self, name: TimelineRangeName) -> (f64, f64) {
+    pub(crate) fn interval(&self, name: TimelineRangeName) -> (f64, f64) {
         use TimelineRangeName::*;
         let cover = self.end - self.start;
         match name {
+            Scroll => (-self.start, self.scroll_extent - self.start),
             Contain => (self.contain_start, self.contain_end),
             Entry => (0., self.contain_start),
             Exit => (self.contain_end, cover),
@@ -185,9 +187,14 @@ impl ViewTimeline {
     ) -> Option<DomRoot<Element>> {
         subject.style(cx)?;
         let node = subject.upcast::<Node>();
-        if !node.is_connected() || node.border_box_without_reflow().is_none() {
+        if !node.is_connected() {
             return None;
         }
+        // Inner SVG graphics share one CSS layout box. Follow the containing
+        // block chain from the outer viewport, not the graphics element.
+        let viewport = node.outer_svg_viewport();
+        let node = viewport.as_deref().map_or(node, |svg| svg.upcast::<Node>());
+        node.border_box_without_reflow()?;
         if pseudo.is_some() && subject.establishes_scroll_container_without_reflow() {
             return Some(DomRoot::from_ref(subject));
         }
@@ -235,11 +242,15 @@ impl ViewTimeline {
             mode.is_vertical() && !mode.is_inline_tb()
         };
         let window = node.owner_window();
-        let subject_box = window.timeline_box_after_reflow(
-            subject.upcast(),
-            options.pseudo,
-            BoxAreaType::Border,
-        )?;
+        let subject_node = subject.upcast::<Node>();
+        let subject_box = if options.pseudo.is_none()
+            && let Some(svg) = subject_node.outer_svg_viewport()
+        {
+            let area = svg.graphics_viewport_area(cx, subject_node)?;
+            window.timeline_box_after_reflow(svg.upcast(), None, area)?
+        } else {
+            window.timeline_box_after_reflow(subject_node, options.pseudo, BoxAreaType::Border)?
+        };
         let rect = subject_box.rect;
         let (origin, size) = if horizontal {
             (rect.origin.x, rect.size.width)
@@ -265,12 +276,10 @@ impl ViewTimeline {
                 (port.origin.y, port.size.height)
             }
         };
-        let offset = if horizontal {
-            source.ScrollLeft(cx)
-        } else {
-            source.ScrollTop(cx)
-        }
-        .abs();
+        // A view can have nonzero visibility bounds even on a stationary axis.
+        let (offset, scroll_extent) =
+            crate::dom::scrolltimeline::scroll_frame(cx, node, root, horizontal)
+                .unwrap_or_default();
         let padding = style.get_padding();
         let mut defaults = if horizontal {
             [&padding.scroll_padding_left, &padding.scroll_padding_right]
@@ -376,6 +385,7 @@ impl ViewTimeline {
         let start = crossing(start, false);
         Some(ViewGeometry {
             offset,
+            scroll_extent,
             start,
             end: crossing(end, true),
             contain_start: crossing(entry_end.min(exit_start), false) - start,
@@ -421,29 +431,18 @@ impl ViewTimelineMethods<crate::DomTypeHolder> for ViewTimeline {
         cx: &mut JSContext,
         range: script_bindings::str::DOMString,
     ) -> Option<DomRoot<CSSNumericValue>> {
-        use TimelineRangeName::*;
         let (offset, _, view) = self.timeline.geometry(cx)?;
-        let progress = if range.str() == "scroll" {
-            let source = self.source(cx)?;
-            crate::dom::scrolltimeline::progress(cx, &source, self.timeline.Axis(), Option::None)?
-        } else {
-            let name = match range.to_string().as_str() {
-                "entry" => Entry,
-                "exit" => Exit,
-                "entry-crossing" => EntryCrossing,
-                "exit-crossing" => ExitCrossing,
-                "contain" => Contain,
-                "cover" => Cover,
-                _ => return Option::None,
-            };
-            let (start, end) = view?.interval(name);
-            (offset - start) / (end - start)
-        };
+        let input = range.str();
+        let name = Parser::new(&input)
+            .parse_entirely(TimelineRangeName::parse)
+            .ok()?;
+        let (start, end) = view?.interval(name);
+        let progress = (offset - start) / (end - start);
         let value = Finite::new(progress * 100.)?;
         Some(DomRoot::upcast(CSSUnitValue::new(
             cx,
             self.global().as_window(),
-            Option::None,
+            None,
             value,
             "percent",
         )))

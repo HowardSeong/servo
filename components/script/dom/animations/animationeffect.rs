@@ -146,6 +146,10 @@ impl SpecifiedTimingProperties {
 }
 
 impl AnimationEffect {
+    pub(crate) fn associated_animation(&self) -> Option<script_bindings::root::DomRoot<Animation>> {
+        self.animation.get()
+    }
+
     pub(crate) fn set_transition_easing(&self, easing: &style::values::computed::TimingFunction) {
         use style::values::computed::ToComputedValue;
         self.specified_timing_properties

@@ -28,7 +28,7 @@ use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::codegen::GenericUnionTypes::UnrestrictedDoubleOrKeyframeEffectOptions;
 use script_bindings::codegen::GenericUnionTypes::{
     CompositeOperationOrAutoOrCompositeOperationOrAutoSequence as Composites,
-    StringOrStringOrNullSequence as Offsets, StringOrStringSequence as Strings,
+    StringOrStringSequence as Strings,
 };
 use script_bindings::conversions::StringificationBehavior;
 use script_bindings::error::{Error, Fallible};
@@ -58,9 +58,14 @@ use crate::dom::animationeffect::AnimationEffect;
 use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::{
     BaseComputedKeyframe, KeyframeEffectMethods,
 };
-use crate::dom::bindings::root::MutNullableDom;
+use crate::dom::bindings::codegen::UnionTypes::StringOrTimelineRangeOffsetOrCSSNumericValue as Boundary;
+use crate::dom::bindings::root::{AsHandleValue, Dom, MutNullableDom};
 use crate::dom::element::Element;
+use crate::dom::types::{CSSNumericValue, CSSUnitValue};
+use crate::dom::viewtimeline::ViewGeometry;
 use crate::dom::window::Window;
+use script_bindings::codegen::GenericBindings::AnimationBinding::TimelineRangeOffset;
+use style::values::specified::animation::TimelineRangeName;
 
 /// Some valid animation targets have no layout pseudo in Stylo. Preserve their
 /// identity for script without applying their declarations to the originating element.
@@ -237,6 +242,7 @@ impl KeyframeEffect {
                     .collect();
                 Keyframe {
                     offset: Some(offset),
+                    named_offset: None,
                     computed_offset: offset,
                     easing_function: if transition {
                         "linear".into()
@@ -246,7 +252,9 @@ impl KeyframeEffect {
                     composite: match frame.composition {
                         Some(AnimationComposition::Replace) => CompositeOperationOrAuto::Replace,
                         Some(AnimationComposition::Add) => CompositeOperationOrAuto::Add,
-                        Some(AnimationComposition::Accumulate) => CompositeOperationOrAuto::Accumulate,
+                        Some(AnimationComposition::Accumulate) => {
+                            CompositeOperationOrAuto::Accumulate
+                        },
                         None => CompositeOperationOrAuto::Auto,
                     },
                     declarations,
@@ -392,6 +400,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
         // the computed keyframes for this keyframe effect.
         // Otherwise,
         // the result of applying the procedure compute missing keyframe offsets to the keyframes for this keyframe effect.
+        let range = self.keyframe_range(cx);
         let keyframes = self.keyframes.borrow();
 
         // Step 3. For each keyframe in keyframes perform the following steps:
@@ -400,11 +409,38 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
             let base_keyframe = BaseComputedKeyframe {
                 composite: keyframe.composite,
                 offset: keyframe.offset,
-                computedOffset: Some(keyframe.computed_offset),
+                computedOffset: keyframe.resolved_offset(range.as_ref()),
                 easing: keyframe.easing_function.clone(),
             };
             rooted!(&in(cx) let mut output_keyframe = JS_NewObject(cx, None));
             base_keyframe.to_jsobject(cx, output_keyframe.handle_mut());
+
+            if let Some(named) = keyframe.named_offset {
+                let unit = CSSUnitValue::new(
+                    cx,
+                    &window,
+                    None,
+                    Finite::new(named.fraction * 100.).ok_or_else(invalid_offset)?,
+                    "percent",
+                );
+                let offset = TimelineRangeOffset::<crate::DomTypeHolder> {
+                    rangeName: Some(Some(named.name.to_css_string().into())),
+                    offset: Some(Dom::from_ref(unit.upcast::<CSSNumericValue>())),
+                };
+                rooted!(&in(cx) let mut value=UndefinedValue());
+                offset.to_jsval(cx, value.handle_mut());
+                if !JS_DefineProperty(
+                    cx,
+                    output_keyframe.handle(),
+                    c"offset",
+                    value.handle(),
+                    PropertyFlags::ENUMERABLE
+                        | PropertyFlags::WRITABLE
+                        | PropertyFlags::CONFIGURABLE,
+                ) {
+                    return Err(Error::JSFailed);
+                }
+            }
 
             // Step 3.3 For each animation property-value pair declaration in keyframe, perform the following steps:
             for property_value_pair in &keyframe.declarations {
@@ -553,6 +589,9 @@ fn process_a_keyframes_argument(
 #[derive(JSTraceable, MallocSizeOf)]
 struct Keyframe {
     offset: Option<Finite<f64>>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "Inline enum and percentage"]
+    named_offset: Option<NamedOffset>,
     computed_offset: Finite<f64>,
     easing_function: DOMString,
     composite: CompositeOperationOrAuto,
@@ -575,7 +614,13 @@ fn process_a_keyframe_like_object(
     document: &Document,
     keyframe_input: HandleValue,
 ) -> Fallible<Keyframe> {
-    let Ok(keyframe_output) = BaseKeyframe::from_jsval(cx, keyframe_input, ()) else {
+    let Ok(keyframe_output) =
+        script_bindings::trace::RootedTraceableBox::<BaseKeyframe>::from_jsval(
+            cx,
+            keyframe_input,
+            (),
+        )
+    else {
         return Err(Error::JSFailed);
     };
     let ConversionResult::Success(keyframe_output) = keyframe_output else {
@@ -588,14 +633,16 @@ fn process_a_keyframe_like_object(
         ParsingMode::DEFAULT,
         &urlextradata,
     );
+    let parsed = parse_input_offset(
+        cx,
+        &parser_context,
+        keyframe_output.offset.as_handle_value(),
+    )?;
     let mut keyframe_output = Keyframe {
-        offset: keyframe_output
-            .offset
-            .as_ref()
-            .map(|value| parse_offset(&parser_context, value))
-            .transpose()?,
+        offset: parsed.number,
+        named_offset: parsed.named,
         computed_offset: Default::default(),
-        easing_function: keyframe_output.easing,
+        easing_function: keyframe_output.easing.clone(),
         composite: keyframe_output.composite,
         declarations: Vec::new(),
     };
@@ -832,6 +879,104 @@ fn animation_property_name_to_idl_attribute_name(property_name: &str) -> String 
     idl_attribute_name
 }
 
+#[derive(Clone, Copy)]
+struct NamedOffset {
+    name: TimelineRangeName,
+    fraction: f64,
+}
+
+#[derive(Default)]
+struct ParsedOffset {
+    number: Option<Finite<f64>>,
+    named: Option<NamedOffset>,
+}
+
+fn invalid_offset() -> Error {
+    Error::Type(c"Invalid keyframe offset".to_owned())
+}
+
+fn parse_input_offset(
+    cx: &mut JSContext,
+    context: &ParserContext<'_>,
+    value: HandleValue,
+) -> Fallible<ParsedOffset> {
+    if value.is_null_or_undefined() {
+        return Ok(ParsedOffset::default());
+    }
+    let ConversionResult::Success(boundary) =
+        Boundary::from_jsval(cx, value, ()).map_err(|_| Error::JSFailed)?
+    else {
+        return Err(invalid_offset());
+    };
+    let text: DOMString = match boundary {
+        Boundary::String(text) => text,
+        Boundary::TimelineRangeOffset(dict) => {
+            let name = dict
+                .rangeName
+                .as_ref()
+                .and_then(|name| name.as_ref())
+                .ok_or_else(invalid_offset)?;
+            let unit = dict
+                .offset
+                .as_deref()
+                .and_then(|v| v.downcast::<CSSUnitValue>())
+                .ok_or_else(invalid_offset)?;
+            format!("{} {}", name, unit.serialize()).into()
+        },
+        Boundary::CSSNumericValue(value) => value
+            .downcast::<CSSUnitValue>()
+            .ok_or_else(invalid_offset)?
+            .serialize(),
+    };
+    let input = text.str();
+    let mut parser = Parser::new(&input);
+    if let Ok(name) = parser.try_parse(TimelineRangeName::parse) {
+        let fraction = parser
+            .parse_entirely(|p| style::values::specified::Percentage::parse(context, p))
+            .ok()
+            .and_then(|percent| percent.resolve())
+            .map(f64::from)
+            .filter(|v| v.is_finite())
+            .ok_or_else(invalid_offset)?;
+        return Ok(ParsedOffset {
+            number: None,
+            named: Some(NamedOffset { name, fraction }),
+        });
+    }
+    Ok(ParsedOffset {
+        number: Some(parse_offset(context, &text)?),
+        named: None,
+    })
+}
+
+type KeyframeRange = (ViewGeometry, f64, f64);
+impl Keyframe {
+    fn resolved_offset(&self, range: Option<&KeyframeRange>) -> Option<Finite<f64>> {
+        let Some(named) = self.named_offset else {
+            return Some(self.computed_offset);
+        };
+        let (view, start, end) = range?;
+        let (a, b) = view.interval(named.name);
+        Finite::new((a + (b - a) * named.fraction - start) / (end - start))
+    }
+}
+
+impl KeyframeEffect {
+    fn keyframe_range(&self, cx: &mut JSContext) -> Option<KeyframeRange> {
+        if !self
+            .keyframes
+            .borrow()
+            .iter()
+            .any(|frame| frame.named_offset.is_some())
+        {
+            return None;
+        }
+        self.animationeffect
+            .associated_animation()?
+            .keyframe_range(cx)
+    }
+}
+
 // A string offset may be a number or percentage, including math functions
 // that are resolvable without the target's computed style.
 fn parse_offset(context: &ParserContext<'_>, input: &DOMString) -> Fallible<Finite<f64>> {
@@ -864,6 +1009,11 @@ fn parse_easing(context: &ParserContext<'_>, text: &DOMString) -> Fallible<DOMSt
 
 // https://drafts.csswg.org/web-animations-1/#compute-missing-keyframe-offsets
 fn compute_offsets(frames: &mut [Keyframe]) -> Fallible<()> {
+    // Range-relative offsets do not participate in spacing ordinary keyframes.
+    let mut frames: Vec<_> = frames
+        .iter_mut()
+        .filter(|f| f.named_offset.is_none())
+        .collect();
     if frames.is_empty() {
         return Ok(());
     }
@@ -901,24 +1051,21 @@ fn indexed_frames(
     document: &Document,
     input: HandleValue,
 ) -> Fallible<Vec<Keyframe>> {
-    let ConversionResult::Success(options) =
-        BasePropertyIndexedKeyframe::from_jsval(cx, input, ()).map_err(|_| Error::JSFailed)?
+    let ConversionResult::Success(options) = script_bindings::trace::RootedTraceableBox::<
+        BasePropertyIndexedKeyframe,
+    >::from_jsval(cx, input, ())
+    .map_err(|_| Error::JSFailed)?
     else {
         return Err(Error::Type(c"Invalid keyframe options".to_owned()));
     };
-    let offsets = match options.offset.flatten() {
-        Some(Offsets::String(value)) => vec![Some(value)],
-        Some(Offsets::StringOrNullSequence(values)) => values,
-        None => vec![],
-    };
-    let mut easings = match options.easing {
+    let mut easings = match options.easing.clone() {
         Some(Strings::String(value)) => vec![value],
         Some(Strings::StringSequence(values)) => values,
         None => vec![],
     };
-    let mut composites = match options.composite {
-        Some(Composites::CompositeOperationOrAuto(value)) => vec![value],
-        Some(Composites::CompositeOperationOrAutoSequence(values)) => values,
+    let mut composites = match options.composite.as_ref() {
+        Some(Composites::CompositeOperationOrAuto(value)) => vec![*value],
+        Some(Composites::CompositeOperationOrAutoSequence(values)) => values.clone(),
         None => vec![],
     };
     let url = document.url().into_url().into();
@@ -926,15 +1073,23 @@ fn indexed_frames(
         parser_context_for_document(document, CssRuleType::Style, ParsingMode::DEFAULT, &url);
     rooted!(&in(cx) let object=input.to_object());
     let properties = property_values(cx, object.handle(), &mut context, true)?;
-    let offsets = offsets
-        .into_iter()
-        .map(|value| {
-            value
-                .as_ref()
-                .map(|value| parse_offset(&context, value))
-                .transpose()
-        })
-        .collect::<Fallible<Vec<_>>>()?;
+    let input_offset = options.offset.as_handle_value();
+    let mut offsets = Vec::new();
+    if input_offset.is_object() {
+        match for_of(cx, input_offset, |cx, value| {
+            offsets.push(parse_input_offset(cx, &context, value)?);
+            Ok(ControlFlow::Continue(()))
+        }) {
+            Ok(()) => {},
+            Err(ForOfIterationFailure::ValueIsNotIterable) => {
+                offsets.push(parse_input_offset(cx, &context, input_offset)?)
+            },
+            Err(ForOfIterationFailure::JSFailed) => return Err(Error::JSFailed),
+            Err(ForOfIterationFailure::Other(error)) => return Err(error),
+        }
+    } else if !input_offset.is_null_or_undefined() {
+        offsets.push(parse_input_offset(cx, &context, input_offset)?);
+    }
     for easing in &mut easings {
         *easing = parse_easing(&context, easing)?;
     }
@@ -961,7 +1116,8 @@ fn indexed_frames(
     for group in slots.chunk_by_mut(|a, b| a.0 == b.0) {
         let index = frames.len();
         frames.push(Keyframe {
-            offset: offsets.get(index).copied().flatten(),
+            offset: offsets.get(index).and_then(|o| o.number),
+            named_offset: offsets.get(index).and_then(|o| o.named),
             computed_offset: Finite::wrap(group[0].0),
             easing_function: easings[index % easings.len()].clone(),
             composite: composites[index % composites.len()],
@@ -1018,10 +1174,14 @@ impl KeyframeEffect {
         use style::values::computed::Context;
         use style::values::generics::easing::BeforeFlag;
 
-        let needs_underlying = self.Composite() != CompositeOperation::Replace ||
-            self.keyframes.borrow().iter().any(|frame| matches!(
-                frame.composite, CompositeOperationOrAuto::Add | CompositeOperationOrAuto::Accumulate
-            ));
+        let range = self.keyframe_range(cx);
+        let needs_underlying = self.Composite() != CompositeOperation::Replace
+            || self.keyframes.borrow().iter().any(|frame| {
+                matches!(
+                    frame.composite,
+                    CompositeOperationOrAuto::Add | CompositeOperationOrAuto::Accumulate
+                )
+            });
         let base = if needs_underlying {
             target.style(cx)?
         } else {
@@ -1069,7 +1229,8 @@ impl KeyframeEffect {
                         CompositeOperationOrAuto::Accumulate => CompositeOperation::Accumulate,
                     };
                     let value = if operation != CompositeOperation::Replace
-                        && let Some(underlying) = AnimationValue::from_computed_values(value.id(), &base)
+                        && let Some(underlying) =
+                            AnimationValue::from_computed_values(value.id(), &base)
                     {
                         let procedure = match operation {
                             CompositeOperation::Add => Procedure::Add,
@@ -1095,8 +1256,20 @@ impl KeyframeEffect {
         for track in tracks {
             let mut points: Vec<_> = track
                 .into_iter()
-                .map(|(index, value)| (*frames[index].computed_offset, Some(index), value))
+                .filter_map(|(index, value)| {
+                    Some((
+                        *frames[index].resolved_offset(range.as_ref())?,
+                        Some(index),
+                        value,
+                    ))
+                })
                 .collect();
+            if points.is_empty() {
+                continue;
+            }
+            if range.is_some() {
+                points.sort_by(|a, b| a.0.total_cmp(&b.0));
+            }
             if points[0].0 > 0. || points.last()?.0 < 1. {
                 let Some(underlying) =
                     AnimationValue::from_computed_values(points[0].2.id(), &base)

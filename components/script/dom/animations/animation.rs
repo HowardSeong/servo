@@ -198,6 +198,22 @@ impl Animation {
             .is_some_and(|t| t.is::<ScrollTimeline>())
     }
 
+    pub(crate) fn keyframe_range(
+        &self,
+        cx: &mut JSContext,
+    ) -> Option<(crate::dom::viewtimeline::ViewGeometry, f64, f64)> {
+        let timeline = self.timeline.get()?;
+        let view = timeline
+            .downcast::<crate::dom::types::ViewTimeline>()?
+            .measure(cx)?;
+        let (start, end) = self
+            .attachment_range
+            .borrow()
+            .as_ref()
+            .map_or((0., view.end - view.start), |range| view.bounds(range));
+        (end > start).then_some((view, start, end))
+    }
+
     fn sample_clock(&self, cx: &mut JSContext) {
         if let Some(timeline) = self.timeline.get()
             && let Some(scroll) = timeline.downcast::<ScrollTimeline>()

@@ -363,17 +363,27 @@ impl SVGSVGElement {
         Some(local.then(&css))
     }
 
+    /// Geometry in the outer viewport's local content space, preserving
+    /// SVG transforms while excluding CSS transforms and ancestor scrolling.
+    pub(crate) fn graphics_viewport_area(
+        &self,
+        cx: &mut JSContext,
+        node: &Node,
+    ) -> Option<BoxAreaType> {
+        Some(BoxAreaType::ContentRelative(self.graphics_rect(cx, node, true)?.viewport))
+    }
+
     pub(crate) fn graphics_client_rect(
         &self,
         cx: &mut JSContext,
         node: &Node,
     ) -> Option<Rect<Au, CSSPixel>> {
-        let rect = self.graphics_rect(cx, node, true)?;
+        let area = self.graphics_viewport_area(cx, node)?;
         // Transform the shape itself. Translating by the outer SVG's
         // transformed bounding rectangle loses rotations and reflections.
         self.owner_window().box_area_query_without_reflow(
             self.upcast(),
-            BoxAreaType::ContentRelative(rect.viewport),
+            area,
             false,
         )
     }

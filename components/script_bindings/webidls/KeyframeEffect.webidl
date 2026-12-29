@@ -28,12 +28,12 @@ enum CompositeOperationOrAuto { "replace", "add", "accumulate", "auto" };
 
 // Necessary for https://drafts.csswg.org/web-animations-1/#process-a-keyframe-like-object
 dictionary BasePropertyIndexedKeyframe {
-   (DOMString or sequence<DOMString?>)? offset;
+   any offset = null;
    (DOMString or sequence<DOMString>)                     easing;
    (CompositeOperationOrAuto or sequence<CompositeOperationOrAuto>) composite;
 };
 dictionary BaseKeyframe {
-   DOMString?               offset = null;
+   any                      offset = null;
    DOMString                easing = "linear";
    CompositeOperationOrAuto composite = "auto";
 };
@@ -41,7 +41,7 @@ dictionary BaseKeyframe {
 // Part of https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-getkeyframes
 dictionary BaseComputedKeyframe {
      double?                  offset = null;
-     double                   computedOffset;
+     double?                  computedOffset = null;
      DOMString                easing = "linear";
      CompositeOperationOrAuto composite = "auto";
 };

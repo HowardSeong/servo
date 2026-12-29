@@ -285,6 +285,25 @@ impl AnimationManager {
             .remove(&NoTrace(opaque_node));
     }
 
+    // Inline SVG graphics are painted by their outer viewport and therefore
+    // have no independent CSS fragment. Check the viewport without querying
+    // geometry or reentering layout under the animation write lock.
+    fn rendered_by_svg_viewport(node: &Node) -> bool {
+        use crate::dom::types::{Element, SVGGraphicsElement};
+        if !node.is::<SVGGraphicsElement>() || !node.is_connected() {
+            return false;
+        }
+        let Some(viewport) = node.outer_svg_viewport() else {
+            return false;
+        };
+        // A hidden inner group suppresses painting but does not remove the
+        // child's animation. Only the target and its CSS viewport own boxes.
+        viewport.upcast::<Node>().is_being_rendered(None)
+            && node
+                .downcast::<Element>()
+                .is_some_and(|target| !target.is_styled() || !target.is_display_none())
+    }
+
     /// This does five things:
     ///  - Cancel animations for any nodes that are no longer being rendered or delegating rendering.
     ///  - Process any new animations that were discovered after reflow.
@@ -304,6 +323,7 @@ impl AnimationManager {
             for (key, set) in sets.iter_mut() {
                 if rooted_nodes.get(&NoTrace(key.node)).is_some_and(|node| {
                     !node.is_being_rendered_or_delegates_rendering(key.pseudo_element)
+                        && !(key.pseudo_element.is_none() && Self::rendered_by_svg_viewport(node))
                 }) {
                     set.cancel_all_animations();
                 }
