@@ -180,6 +180,7 @@ impl AnimationManager {
         let opaque_node = node.to_opaque();
         let animation_keys = [
             AnimationSetKey::new_for_non_pseudo(opaque_node),
+            AnimationSetKey::new_for_pseudo(opaque_node, PseudoElement::Marker),
             AnimationSetKey::new_for_pseudo(opaque_node, PseudoElement::Before),
             AnimationSetKey::new_for_pseudo(opaque_node, PseudoElement::After),
         ];

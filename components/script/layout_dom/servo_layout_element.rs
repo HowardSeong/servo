@@ -76,7 +76,7 @@ impl<'dom> LayoutElement<'dom> for ServoLayoutElement<'dom> {
     type ConcreteTypeBundle = ServoLayoutDomTypeBundle<'dom>;
 
     fn with_pseudo(&self, pseudo_element: PseudoElement) -> Option<Self> {
-        if pseudo_element.is_eager() &&
+        if pseudo_element.is_eager() && !pseudo_element.is_marker() &&
             self.element_data()
                 .styles
                 .pseudos
@@ -96,7 +96,7 @@ impl<'dom> LayoutElement<'dom> for ServoLayoutElement<'dom> {
 
         // These pseudo-element type cannot be nested.
         if !self.pseudo_element_chain.is_empty() {
-            assert!(!pseudo_element.is_eager());
+            assert!(!pseudo_element.is_eager() || pseudo_element.is_marker());
             assert!(pseudo_element != PseudoElement::DetailsContent);
         }
 
@@ -167,7 +167,17 @@ impl<'dom> LayoutElement<'dom> for ServoLayoutElement<'dom> {
              pseudo_element: PseudoElement| {
                 // Precompute non-eagerly-cascaded pseudo-element styles if not
                 // cached before.
-                match pseudo_element.cascade_type() {
+                // Only direct, explicitly styled markers have a cached style.
+                // A nested ::before::marker must inherit from its generated list item.
+                let cascade = if pseudo_element.is_marker() &&
+                    (self.pseudo_element_chain.secondary.is_some() ||
+                        data.styles.pseudos.get(&pseudo_element).is_none())
+                {
+                    PseudoElementCascadeType::Lazy
+                } else {
+                    pseudo_element.cascade_type()
+                };
+                match cascade {
                     // Already computed during the cascade.
                     PseudoElementCascadeType::Eager => {
                         data.styles.pseudos.get(&pseudo_element).unwrap().clone()
