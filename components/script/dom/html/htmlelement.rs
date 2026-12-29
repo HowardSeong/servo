@@ -212,6 +212,25 @@ impl HTMLElement {
         Node::replace_all(cx, Some(fragment.upcast()), self.upcast::<Node>());
     }
 
+    // Form-associated controls inherit these hints from the form owner,
+    // including a non-ancestor selected by the form attribute.
+    fn form_editing_hint(&self, name: &LocalName, empty_is_missing: bool) -> Option<String> {
+        let element = self.as_element();
+        if let Some(value) = element.get_attribute_string_value(name)
+            && (!empty_is_missing || !value.is_empty())
+        {
+            return Some(value);
+        }
+        if matches!(&**element.local_name(), "object" | "img" | "legend") {
+            return None;
+        }
+        element
+            .as_maybe_form_control()?
+            .form_owner()?
+            .upcast::<Element>()
+            .get_attribute_string_value(name)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#editing-host>
     pub(crate) fn is_editing_host(&self) -> bool {
         // > An editing host is either an HTML element with its contenteditable attribute in the true state or plaintext-only state,
@@ -1208,6 +1227,127 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
 
     // https://html.spec.whatwg.org/multipage/#attr-inputmode
     make_setter!(SetInputMode, "inputmode");
+
+    /// <https://html.spec.whatwg.org/multipage/#attr-enterkeyhint>
+    fn EnterKeyHint(&self) -> DOMString {
+        let value = self
+            .as_element()
+            .get_attribute_string_value(&LocalName::from("enterkeyhint"))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match value.as_str() {
+            "enter" | "done" | "go" | "next" | "previous" | "search" | "send" => value.into(),
+            _ => DOMString::new(),
+        }
+    }
+
+    fn SetEnterKeyHint(&self, cx: &mut JSContext, value: DOMString) {
+        self.as_element()
+            .set_string_attribute(cx, &LocalName::from("enterkeyhint"), value);
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#attr-autocapitalize>
+    fn Autocapitalize(&self) -> DOMString {
+        let value = self
+            .form_editing_hint(&LocalName::from("autocapitalize"), true)
+            .unwrap_or_default();
+        DOMString::from_static(match value.to_ascii_lowercase().as_str() {
+            "" => "",
+            "off" | "none" => "none",
+            "words" => "words",
+            "characters" => "characters",
+            _ => "sentences",
+        })
+    }
+
+    fn SetAutocapitalize(&self, cx: &mut JSContext, value: DOMString) {
+        self.as_element()
+            .set_string_attribute(cx, &LocalName::from("autocapitalize"), value);
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#attr-autocorrect>
+    fn Autocorrect(&self) -> bool {
+        if let Some(input) = self.downcast::<HTMLInputElement>()
+            && matches!(
+                *input.input_type(),
+                InputType::Password(_) | InputType::Url(_) | InputType::Email(_)
+            )
+        {
+            return false;
+        }
+        self.form_editing_hint(&LocalName::from("autocorrect"), false)
+            .is_none_or(|value| !value.eq_ignore_ascii_case("off"))
+    }
+
+    fn SetAutocorrect(&self, cx: &mut JSContext, value: bool) {
+        self.as_element().set_string_attribute(
+            cx,
+            &LocalName::from("autocorrect"),
+            DOMString::from_static(if value { "on" } else { "off" }),
+        );
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#attr-writingsuggestions>
+    fn WritingSuggestions(&self) -> DOMString {
+        let name = LocalName::from("writingsuggestions");
+        let value = self
+            .upcast::<Node>()
+            .inclusive_ancestors(ShadowIncluding::No)
+            .find_map(|node| {
+                node.downcast::<HTMLElement>()?
+                    .as_element()
+                    .get_attribute_string_value(&name)
+            });
+        DOMString::from_static(
+            if value.is_some_and(|value| value.eq_ignore_ascii_case("false")) {
+                "false"
+            } else {
+                "true"
+            },
+        )
+    }
+
+    fn SetWritingSuggestions(&self, cx: &mut JSContext, value: DOMString) {
+        self.as_element()
+            .set_string_attribute(cx, &LocalName::from("writingsuggestions"), value);
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#attr-spellcheck>
+    fn Spellcheck(&self) -> bool {
+        let name = LocalName::from("spellcheck");
+        for node in self
+            .upcast::<Node>()
+            .inclusive_ancestors(ShadowIncluding::No)
+        {
+            let Some(element) = node.downcast::<HTMLElement>() else {
+                continue;
+            };
+            if let Some(value) = element.as_element().get_attribute_string_value(&name) {
+                if value.is_empty() || value.eq_ignore_ascii_case("true") {
+                    return true;
+                }
+                if value.eq_ignore_ascii_case("false") {
+                    return false;
+                }
+            }
+            if let Some(input) = element.downcast::<HTMLInputElement>() {
+                return !matches!(*input.input_type(), InputType::Password(_));
+            }
+            if element.is::<HTMLTextAreaElement>() || element.is_editing_host() {
+                return true;
+            }
+        }
+        true
+    }
+
+    fn SetSpellcheck(&self, cx: &mut JSContext, value: bool) {
+        self.as_element().set_string_attribute(
+            cx,
+            &LocalName::from("spellcheck"),
+            DOMString::from_static(if value { "true" } else { "false" }),
+        );
+    }
+
     // https://html.spec.whatwg.org/multipage/#attr-title
     make_getter!(Title, "title");
     // https://html.spec.whatwg.org/multipage/#attr-title

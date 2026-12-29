@@ -1852,6 +1852,109 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
     fn set_form_owner(&self, cx: &mut JSContext, form: Option<&HTMLFormElement>);
     fn to_html_element(&self) -> &HTMLElement;
 
+    /// <https://html.spec.whatwg.org/multipage/#autofill-processing-model>
+    fn autocomplete_idl_value(&self) -> DOMString {
+        let element = self.to_element();
+        let Some(raw) = element.get_attribute_string_value(&local_name!("autocomplete")) else {
+            return DOMString::new();
+        };
+        // The attribute represents an ordered set of ASCII-insensitive tokens.
+        // At most section, address kind, contact kind, field and credential fit.
+        let normalized = raw.to_ascii_lowercase();
+        let mut tokens = Vec::new();
+        for token in split_html_space_chars(&normalized) {
+            if !tokens.contains(&token) {
+                if tokens.len() == 5 {
+                    return DOMString::new();
+                }
+                tokens.push(token);
+            }
+        }
+        if matches!(tokens.as_slice(), ["on" | "off"]) {
+            if element
+                .downcast::<HTMLInputElement>()
+                .is_some_and(|input| matches!(*input.input_type(), InputType::Hidden(_)))
+            {
+                return DOMString::new();
+            }
+            return tokens[0].into();
+        }
+        let mut parts = tokens.as_slice();
+        if let [fields @ .., "webauthn"] = parts {
+            if fields.is_empty() {
+                return DOMString::from_static("webauthn");
+            }
+            parts = fields;
+        }
+        if let [section, rest @ ..] = parts
+            && section.starts_with("section-")
+        {
+            parts = rest;
+        }
+        if let ["shipping" | "billing", rest @ ..] = parts {
+            parts = rest;
+        }
+        let field = match parts {
+            [field] => *field,
+            ["home" | "work" | "mobile" | "fax" | "pager", field] => *field,
+            _ => return DOMString::new(),
+        };
+        let valid = match field {
+            "tel" | "tel-country-code" | "tel-national" | "tel-area-code" | "tel-local"
+            | "tel-local-prefix" | "tel-local-suffix" | "tel-extension" | "email" | "impp" => true,
+            "name"
+            | "honorific-prefix"
+            | "given-name"
+            | "additional-name"
+            | "family-name"
+            | "honorific-suffix"
+            | "nickname"
+            | "username"
+            | "new-password"
+            | "current-password"
+            | "one-time-code"
+            | "organization-title"
+            | "organization"
+            | "street-address"
+            | "address-line1"
+            | "address-line2"
+            | "address-line3"
+            | "address-level4"
+            | "address-level3"
+            | "address-level2"
+            | "address-level1"
+            | "country"
+            | "country-name"
+            | "postal-code"
+            | "cc-name"
+            | "cc-given-name"
+            | "cc-additional-name"
+            | "cc-family-name"
+            | "cc-number"
+            | "cc-exp"
+            | "cc-exp-month"
+            | "cc-exp-year"
+            | "cc-csc"
+            | "cc-type"
+            | "transaction-currency"
+            | "transaction-amount"
+            | "language"
+            | "bday"
+            | "bday-day"
+            | "bday-month"
+            | "bday-year"
+            | "sex"
+            | "url"
+            | "photo" => parts.len() == 1,
+            _ => false,
+        };
+        if valid {
+            tokens.join(" ").into()
+        } else {
+            DOMString::new()
+        }
+    }
+
     fn to_element(&self) -> &Element {
         self.to_html_element().upcast::<Element>()
     }

@@ -427,6 +427,13 @@ impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
         self.form_owner()
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-fe-autocomplete>
+    fn Autocomplete(&self) -> DOMString {
+        self.autocomplete_idl_value()
+    }
+
+    make_setter!(SetAutocomplete, "autocomplete");
+
     // https://html.spec.whatwg.org/multipage/#attr-fe-name
     make_getter!(Name, "name");
 

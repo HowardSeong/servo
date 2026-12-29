@@ -7,8 +7,7 @@
 interface HTMLTextAreaElement : HTMLElement {
   [HTMLConstructor] constructor();
 
-  // [CEReactions]
-  //          attribute DOMString autocomplete;
+  [CEReactions] attribute DOMString autocomplete;
   [CEReactions, SetterThrows]
            attribute unsigned long cols;
   [CEReactions]

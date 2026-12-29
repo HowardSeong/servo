@@ -10,4 +10,5 @@ interface mixin ElementContentEditable {
   readonly attribute boolean isContentEditable;
   [CEReactions]
   attribute DOMString inputMode;
+  [CEReactions] attribute DOMString enterKeyHint;
 };
