@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 pub(crate) mod svgaelement;
+pub(crate) mod svganimatedrect;
 pub(crate) mod svganimatedlength;
 pub(crate) mod svganimatedstring;
 pub(crate) mod svgpoint;

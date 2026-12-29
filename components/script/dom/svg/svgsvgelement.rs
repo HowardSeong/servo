@@ -41,13 +41,14 @@ use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{
     ChildrenMutation, CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext,
 };
+use crate::dom::svg::svgangle::SVGAngle;
 use crate::dom::svg::svganimatedlength::SVGAnimatedLength;
+use crate::dom::svg::svganimatedrect::SVGAnimatedRect;
 use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
 use crate::dom::svg::svglength::SVGLength;
 use crate::dom::svg::svgmatrix::SVGMatrix;
 use crate::dom::svg::svgnumber::SVGNumber;
-use crate::dom::svg::svgangle::SVGAngle;
 use crate::dom::svg::svgpoint::SVGPoint;
 use crate::dom::svg::svgrect::SVGRect;
 
@@ -57,6 +58,7 @@ use self::bounds::GraphicsBounds;
 #[dom_struct]
 pub(crate) struct SVGSVGElement {
     svggraphicselement: SVGGraphicsElement,
+    view_box: MutNullableDom<SVGAnimatedRect>,
     x: MutNullableDom<SVGAnimatedLength>,
     y: MutNullableDom<SVGAnimatedLength>,
     width: MutNullableDom<SVGAnimatedLength>,
@@ -80,6 +82,7 @@ impl SVGSVGElement {
         document: &Document,
     ) -> SVGSVGElement {
         SVGSVGElement {
+            view_box: Default::default(),
             x: Default::default(),
             y: Default::default(),
             width: Default::default(),
@@ -290,34 +293,30 @@ impl SVGSVGElement {
     }
 
     pub(crate) fn view_box_dimensions(&self, view_box: &DOMString) -> Option<(f32, f32)> {
-        let view_box_str = view_box.str();
-        let mut iter = view_box_str
-            .split(|c| char_is_whitespace(c) || c == ',')
-            .filter(|part| !part.is_empty());
-        let _min_x = iter.next().and_then(|string| parse_double(string).ok())?;
-        let _min_y = iter.next().and_then(|string| parse_double(string).ok())?;
-
-        let width = iter.next().and_then(|string| parse_double(string).ok())?;
-        if width == 0f64 {
-            return None;
-        }
-        let height = iter.next().and_then(|string| parse_double(string).ok())?;
-        if height == 0f64 {
-            return None;
-        }
-        if width < 0f64 || height < 0f64 {
+        let [_, _, width, height] = Self::parse_view_box(view_box)?;
+        if width < 0. || height < 0. {
             Console::error_to_console(
                 &self.global(),
                 "ViewBox does not have valid dimension".into(),
             );
-            return None;
         }
+        (width > 0. && height > 0.).then_some((width, height))
+    }
 
-        if iter.next().is_none() {
-            Some((width as f32, height as f32))
-        } else {
-            None
+    // Zero dimensions suppress painting, but remain observable in the DOM.
+    pub(crate) fn parse_view_box(view_box: &DOMString) -> Option<[f32; 4]> {
+        let text = view_box.str();
+        let mut parts = text
+            .split(|c| char_is_whitespace(c) || c == ',')
+            .filter(|part| !part.is_empty());
+        let mut values = [0.; 4];
+        for value in &mut values {
+            *value = parse_double(parts.next()?).ok()? as f32;
+            if !value.is_finite() {
+                return None;
+            }
         }
+        parts.next().is_none().then_some(values)
     }
 }
 
@@ -343,6 +342,11 @@ impl<'dom> LayoutDom<'dom, SVGSVGElement> {
 }
 
 impl SVGSVGElementMethods<crate::DomTypeHolder> for SVGSVGElement {
+    fn ViewBox(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedRect> {
+        self.view_box
+            .or_init(|| SVGAnimatedRect::new(cx, self.upcast()))
+    }
+
     fn X(&self, cx: &mut js::context::JSContext) -> DomRoot<SVGAnimatedLength> {
         self.x
             .or_init(|| SVGAnimatedLength::new(cx, self.upcast::<Element>(), LocalName::from("x")))
@@ -401,6 +405,11 @@ impl VirtualMethods for SVGSVGElement {
         attr: AttrRef<'_>,
         mutation: AttributeMutation,
     ) {
+        if attr.local_name() == &local_name!("viewBox")
+            && matches!(mutation, AttributeMutation::Removed)
+        {
+            self.viewbox_ratio.set(None);
+        }
         self.super_type()
             .unwrap()
             .attribute_mutated(cx, attr, mutation);

@@ -11,6 +11,8 @@ interface SVGSVGElement : SVGGraphicsElement {
   [SameObject] readonly attribute SVGAnimatedLength width;
   [SameObject] readonly attribute SVGAnimatedLength height;
 
+  [SameObject] readonly attribute SVGAnimatedRect viewBox;
+
   //attribute float currentScale;
   //[SameObject] readonly attribute DOMPointReadOnly currentTranslate;
 

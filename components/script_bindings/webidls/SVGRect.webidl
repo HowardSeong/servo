@@ -5,8 +5,8 @@
 // https://svgwg.org/svg2-draft/types.html#InterfaceSVGRect
 [Exposed=Window]
 interface SVGRect {
-  attribute float x;
-  attribute float y;
-  attribute float width;
-  attribute float height;
+  [SetterThrows] attribute float x;
+  [SetterThrows] attribute float y;
+  [SetterThrows] attribute float width;
+  [SetterThrows] attribute float height;
 };
