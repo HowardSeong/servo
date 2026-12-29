@@ -416,7 +416,30 @@ impl IndependentFormattingContext {
             |padding_border_sums| {
                 self.preferred_aspect_ratio(padding_border_sums, containing_block_writing_mode)
             },
-            |constraint_space| self.inline_content_sizes(layout_context, constraint_space),
+            |space| {
+                // When the child's inline extent is known, its laid-out
+                // block extent contributes to both intrinsic widths in
+                // the orthogonal parent. The caller adds the outer edges.
+                if self.is_block_container() &&
+                    self.style().writing_mode.is_vertical() !=
+                        containing_block_writing_mode.is_vertical() &&
+                    let SizeConstraint::Definite(inline) = space.maybe_quirky_block_size
+                {
+                    let block_extent = self.content_block_size_under_default_constraint(
+                        layout_context,
+                        &mut PositioningContext::default(),
+                        inline,
+                        containing_block,
+                        None,
+                        &LazySize::intrinsic(),
+                    );
+                    return InlineContentSizesResult {
+                        sizes: block_extent.into(),
+                        depends_on_block_constraints: true,
+                    };
+                }
+                self.inline_content_sizes(layout_context, space)
+            },
             |preferred_aspect_ratio| {
                 self.tentative_block_content_size(
                     preferred_aspect_ratio,

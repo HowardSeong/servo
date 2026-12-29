@@ -1367,6 +1367,97 @@ impl BlockLevelBox {
 }
 
 impl IndependentFormattingContext {
+    /// Return both used sizes in the containing block's coordinate system.
+    /// Floats, atomic inlines and independent blocks share the same axis change.
+    #[expect(clippy::too_many_arguments)]
+    fn layout_independent_contents(
+        &self,
+        layout_context: &LayoutContext,
+        positioning_context: &mut PositioningContext,
+        containing_block: &ContainingBlock,
+        containing_block_for_children: &ContainingBlock,
+        block_stretch_size: Option<Au>,
+        preferred_aspect_ratio: Option<AspectRatio>,
+        lazy_block_size: &LazySize,
+    ) -> (IndependentFormattingContextLayoutResult, Au, Au) {
+        // Resolve outer dimensions in the parent axes, but lay out the
+        // contents of an orthogonal block in its own writing mode.
+        let inline_size = containing_block_for_children.inline_size();
+        let orthogonal = self.is_block_container()
+            && self.style().writing_mode.is_vertical()
+                != containing_block.style.writing_mode.is_vertical();
+        if orthogonal {
+            // When the parent's block size is indefinite, use the initial
+            // containing block in the child's inline axis for fit-content.
+            // Falling through to parallel flow would sum the children's widths
+            // instead of measuring their inline contributions.
+            let available = containing_block_for_children
+                .block_size()
+                .or(block_stretch_size)
+                .unwrap_or_else(|| {
+                    let viewport = layout_context.style_context.stylist.device().au_viewport_size();
+                    if self.style().writing_mode.is_vertical() {
+                        viewport.height
+                    } else {
+                        viewport.width
+                    }
+                });
+            let sizes = self.layout_style()
+                .content_box_sizes_and_padding_border_margin(&containing_block.into())
+                .content_box_sizes;
+            let inner_inline = lazy_block_size.resolve(|| {
+                let space = ConstraintSpace::new(
+                    SizeConstraint::default(),
+                    self.style(),
+                    None,
+                    self.style().writing_mode,
+                );
+                self.inline_content_sizes(layout_context, &space)
+                    .sizes
+                    .shrink_to_fit(available)
+            });
+            let inner_block =
+                sizes
+                    .inline
+                    .resolve_extrinsic(Size::FitContent, Au::zero(), Some(inline_size));
+            let child_block = ContainingBlock {
+                size: ContainingBlockSize::new(inner_inline, inner_block),
+                style: containing_block_for_children.style,
+            };
+            let child_size = LazySize::new(
+                &sizes.inline,
+                LogicalAxis::Block,
+                Size::FitContent,
+                Au::zero,
+                Some(inline_size),
+                false,
+                None,
+            );
+            let layout = self.layout(
+                layout_context,
+                positioning_context,
+                &child_block,
+                &containing_block.into(),
+                preferred_aspect_ratio,
+                &child_size,
+            );
+            let outer_inline = child_size.resolve(|| layout.content_block_size);
+            (layout, outer_inline, inner_inline)
+        } else {
+            let layout = self.layout(
+                layout_context,
+                positioning_context,
+                containing_block_for_children,
+                &containing_block.into(),
+                preferred_aspect_ratio,
+                lazy_block_size,
+            );
+            let inline_size = layout.content_inline_size_for_table.unwrap_or(inline_size);
+            let block_size = lazy_block_size.resolve(|| layout.content_block_size);
+            (layout, inline_size, block_size)
+        }
+    }
+
     /// Lay out an in-flow block-level box that establishes an independent
     /// formatting context in its containing formatting context.
     ///
@@ -1434,82 +1525,15 @@ impl IndependentFormattingContext {
             ),
         );
 
-        // Resolve outer dimensions in the parent axes, but lay out the
-        // contents of an orthogonal block in its own writing mode.
-        let inline_size = containing_block_for_children.inline_size();
-        let orthogonal = self.is_block_container()
-            && self.style().writing_mode.is_vertical()
-                != containing_block.style.writing_mode.is_vertical();
-        let (layout, inline_size, block_size) = if orthogonal {
-            // When the parent's block size is indefinite, use the initial
-            // containing block in the child's inline axis for fit-content.
-            // Falling through to parallel flow would sum the children's widths
-            // instead of measuring their inline contributions.
-            let available = containing_block_for_children
-                .block_size()
-                .or(block_stretch_size)
-                .unwrap_or_else(|| {
-                    let viewport = layout_context.style_context.stylist.device().au_viewport_size();
-                    if self.style().writing_mode.is_vertical() {
-                        viewport.height
-                    } else {
-                        viewport.width
-                    }
-                });
-            let sizes = layout_style
-                .content_box_sizes_and_padding_border_margin(&containing_block.into())
-                .content_box_sizes;
-            let inner_inline = lazy_block_size.resolve(|| {
-                let space = ConstraintSpace::new(
-                    SizeConstraint::default(),
-                    self.style(),
-                    None,
-                    self.style().writing_mode,
-                );
-                self.inline_content_sizes(layout_context, &space)
-                    .sizes
-                    .shrink_to_fit(available)
-            });
-            let inner_block =
-                sizes
-                    .inline
-                    .resolve_extrinsic(Size::FitContent, Au::zero(), Some(inline_size));
-            let child_block = ContainingBlock {
-                size: ContainingBlockSize::new(inner_inline, inner_block),
-                style: containing_block_for_children.style,
-            };
-            let child_size = LazySize::new(
-                &sizes.inline,
-                LogicalAxis::Block,
-                Size::FitContent,
-                Au::zero,
-                Some(inline_size),
-                false,
-                None,
-            );
-            let layout = self.layout(
-                layout_context,
-                positioning_context,
-                &child_block,
-                &containing_block.into(),
-                preferred_aspect_ratio,
-                &child_size,
-            );
-            let outer_inline = child_size.resolve(|| layout.content_block_size);
-            (layout, outer_inline, inner_inline)
-        } else {
-            let layout = self.layout(
-                layout_context,
-                positioning_context,
-                &containing_block_for_children,
-                &containing_block.into(),
-                preferred_aspect_ratio,
-                &lazy_block_size,
-            );
-            let inline_size = layout.content_inline_size_for_table.unwrap_or(inline_size);
-            let block_size = lazy_block_size.resolve(|| layout.content_block_size);
-            (layout, inline_size, block_size)
-        };
+        let (layout, inline_size, block_size) = self.layout_independent_contents(
+            layout_context,
+            positioning_context,
+            containing_block,
+            &containing_block_for_children,
+            block_stretch_size,
+            preferred_aspect_ratio,
+            &lazy_block_size,
+        );
 
         let ResolvedMargins {
             margin,
@@ -2755,8 +2779,6 @@ impl IndependentFormattingContext {
             style,
         };
 
-        // TODO: https://drafts.csswg.org/css-writing-modes/#orthogonal-flows
-
         let lazy_block_size = LazySize::new(
             &content_box_sizes_and_pbm.content_box_sizes.block,
             LogicalAxis::Block,
@@ -2767,25 +2789,25 @@ impl IndependentFormattingContext {
             compute_ratio_dependent_block_size(preferred_aspect_ratio, inline_size),
         );
 
-        let IndependentFormattingContextLayoutResult {
-            content_inline_size_for_table,
-            content_block_size,
-            fragments,
-            baselines,
-            specific_layout_info,
-            ..
-        } = self.layout(
+        let (layout, inline_size, block_size) = self.layout_independent_contents(
             layout_context,
             child_positioning_context,
+            containing_block,
             &containing_block_for_children,
-            &containing_block.into(),
+            block_stretch_size,
             preferred_aspect_ratio,
             &lazy_block_size,
         );
 
+        let IndependentFormattingContextLayoutResult {
+            fragments,
+            baselines,
+            specific_layout_info,
+            ..
+        } = layout;
         let logical_content_size = LogicalVec2 {
-            inline: content_inline_size_for_table.unwrap_or(inline_size),
-            block: lazy_block_size.resolve(|| content_block_size),
+            inline: inline_size,
+            block: block_size,
         };
         let logical_rect = LogicalRect {
             start_corner: LogicalVec2::zero(),
