@@ -164,14 +164,15 @@ fn start_element<S: Serializer>(element: &Element, serializer: &mut S) -> io::Re
     Ok(())
 }
 
-enum SerializationCommand {
+pub(super) enum SerializationCommand {
     OpenElement(DomRoot<Element>),
     CloseElement(QualName),
     SerializeNonelement(DomRoot<Node>),
     SerializeShadowRoot(DomRoot<ShadowRoot>),
 }
 
-struct SerializationIterator {
+pub(super) struct SerializationIterator {
+    xml: bool,
     stack: Vec<SerializationCommand>,
 
     /// Whether or not shadow roots should be serialized
@@ -182,6 +183,29 @@ struct SerializationIterator {
 }
 
 impl SerializationIterator {
+    // XML includes the actual children of HTML void elements and does not
+    // insert shadow trees or template contents into the serialized tree.
+    pub(super) fn for_xml(node: &Node, scope: TraversalScope) -> Self {
+        let mut iter = Self {
+            xml: true,
+            stack: vec![],
+            serialize_shadow_roots: false,
+            shadow_roots: vec![],
+        };
+        if scope != IncludeNode || node.is::<DocumentFragment>() || node.is::<Document>() {
+            iter.push_dom_children(node);
+        } else {
+            iter.push_node(node);
+        }
+        iter
+    }
+
+    fn push_dom_children(&mut self, node: &Node) {
+        for child in node.rev_children() {
+            self.push_node(&child);
+        }
+    }
+
     fn new(
         cx: &mut js::context::JSContext,
         node: &Node,
@@ -190,6 +214,7 @@ impl SerializationIterator {
         shadow_roots: Vec<DomRoot<ShadowRoot>>,
     ) -> SerializationIterator {
         let mut ret = SerializationIterator {
+            xml: false,
             stack: vec![],
             serialize_shadow_roots,
             shadow_roots,
@@ -212,9 +237,7 @@ impl SerializationIterator {
                 self.push_node(&child);
             }
         } else {
-            for child in node.rev_children() {
-                self.push_node(&child);
-            }
+            self.push_dom_children(node);
         }
 
         if let Some(shadow_root) = node.downcast::<Element>().and_then(Element::shadow_root) {
@@ -247,9 +270,6 @@ impl Iterator for SerializationIterator {
 
     #[expect(unsafe_code)]
     fn next(&mut self) -> Option<SerializationCommand> {
-        // TODO: https://github.com/servo/servo/issues/42839
-        let mut cx = unsafe { temp_cx() };
-        let cx = &mut cx;
         let res = self.stack.pop()?;
 
         match &res {
@@ -260,7 +280,12 @@ impl Iterator for SerializationIterator {
                     element.local_name().clone(),
                 );
                 self.stack.push(SerializationCommand::CloseElement(name));
-                self.handle_node_contents(cx, element.upcast());
+                if self.xml {
+                    self.push_dom_children(element.upcast());
+                } else {
+                    // TODO: https://github.com/servo/servo/issues/42839
+                    self.handle_node_contents(&mut unsafe { temp_cx() }, element.upcast());
+                }
             },
             SerializationCommand::SerializeShadowRoot(shadow_root) => {
                 self.stack
@@ -269,7 +294,7 @@ impl Iterator for SerializationIterator {
                         ns!(),
                         local_name!("template"),
                     )));
-                self.handle_node_contents(cx, shadow_root.upcast());
+                self.handle_node_contents(&mut unsafe { temp_cx() }, shadow_root.upcast());
             },
             _ => {},
         }
