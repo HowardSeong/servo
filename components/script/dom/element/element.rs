@@ -407,6 +407,46 @@ impl Element {
         self.style_data.borrow_mut().take();
     }
 
+    // Stylo records the search path while matching :has(). A change to a
+    // candidate can invalidate a previously styled ancestor or earlier sibling.
+    // Stop at the boundary of that search, including the shadow tree boundary.
+    pub(crate) fn invalidate_relative_selectors(&self, no_gc: &NoGC) {
+        use selectors::matching::ElementSelectorFlags as Flags;
+        if !self.node.is_connected() ||
+            !self.get_selector_flags().intersects(Flags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING)
+        {
+            return;
+        }
+
+        let document = self.node.owner_document_unrooted(no_gc);
+        for node in self.node.inclusive_ancestors(ShadowIncluding::No) {
+            let Some(element) = node.downcast::<Element>() else {
+                break;
+            };
+            let flags = element.get_selector_flags();
+            // A sibling search or a non-subject anchor can change matching
+            // outside the anchor's own subtree (e.g. .a:has(b) + .c).
+            let parent = if flags.intersects(
+                Flags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING |
+                Flags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT
+            ) {
+                node.GetParentElement()
+            } else {
+                None
+            };
+            if let Some(target) = parent.as_deref().or_else(|| {
+                flags.intersects(Flags::ANCHORS_RELATIVE_SELECTOR |
+                    Flags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT).then_some(element)
+            }) {
+                document.ensure_pending_restyle(target).hint.insert(RestyleHint::restyle_subtree());
+                document.note_dirty_element(no_gc, target);
+            }
+            if !flags.intersects(Flags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR) {
+                break;
+            }
+        }
+    }
+
     // Structural selectors can change matching on descendants as well as
     // the sibling itself, even when the sibling's computed style is unchanged.
     fn restyle_structural_subtree(&self, no_gc: &NoGC) {
@@ -5678,6 +5718,7 @@ impl VirtualMethods for Element {
             s.children_changed(cx, mutation);
         }
 
+        self.invalidate_relative_selectors(cx.no_gc());
         let flags = self.get_selector_flags();
         if flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR) {
             // All children of this node need to be restyled when any child changes.
@@ -5969,6 +6010,7 @@ impl Element {
             return;
         }
 
+        self.invalidate_relative_selectors(no_gc);
         // Add a pending restyle for this node which captures a snapshot of the state
         // before the change.
         {

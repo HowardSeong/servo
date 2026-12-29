@@ -936,6 +936,13 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
         }
 
         // Handle flags that apply to the parent.
+        // Inserting or removing a sibling may change what a relative
+        // selector can see, even when there was no next sibling to mark.
+        if flags.intersects(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING) &&
+            let Some(parent) = self.as_node().parent_element()
+        {
+            parent.element.insert_selector_flags(ElementSelectorFlags::HAS_SLOW_SELECTOR);
+        }
         let parent_flags = flags.for_parent();
         if !parent_flags.is_empty() &&
             let Some(p) = self.as_node().parent_element()
