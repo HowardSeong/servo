@@ -2217,6 +2217,15 @@ impl HTMLMediaElement {
 
         self.current_seek_position.set(f64::NAN);
 
+        // EOS leaves only the final frame available. A successful seek
+        // back into the resource unblocks playback without new metadata.
+        if self.ready_state.get() == ReadyState::HaveCurrentData &&
+            self.current_playback_position.get() < self.Duration() &&
+            !self.in_error_state()
+        {
+            self.change_ready_state(cx, ReadyState::HaveFutureData);
+        }
+
         // Step 15. Run the time marches on steps.
         self.time_marches_on(cx, PlaybackPositionWasMoved::ExplicitMove);
 
@@ -2899,6 +2908,13 @@ impl HTMLMediaElement {
     fn playback_position_changed(&self, cx: &mut JSContext, position: f64) {
         // Abort the following steps of the current time update if seeking is in progress.
         if self.seeking.get() {
+            return;
+        }
+
+        // A backend can rewind its pipeline to zero when stopping after EOS.
+        // Keep the ended position until a seek or play() explicitly moves it.
+        // Both paths set the new position in seek() before receiving updates.
+        if self.Ended() && position < self.current_playback_position.get() {
             return;
         }
 
