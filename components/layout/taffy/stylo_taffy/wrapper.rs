@@ -102,8 +102,8 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<'_, T> {
             size
         };
         // Taffy can use a definite dimension without calling compute_child_layout.
-        // Only the subgrid itself contributes on its standalone axis.
-        if let Some(item) = self.contribution {
+        // Respect a specified size on the standalone axis of the subgrid.
+        if let Some(item) = self.contribution.filter(|item| item.constrained_standalone) {
             if !item.columns_shared {
                 size.width = U::AUTO;
             }

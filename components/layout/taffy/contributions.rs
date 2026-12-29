@@ -19,6 +19,7 @@ pub(crate) struct Contribution {
     pub row: std::ops::Range<i16>,
     pub columns_shared: bool,
     pub rows_shared: bool,
+    pub constrained_standalone: bool,
     pub edge: bool,
     pub margin: Rect<taffy::LengthPercentageAuto>,
 }
@@ -88,6 +89,12 @@ impl TaffyContainer {
         }
         let mut style = TaffyStyloStyle::new(&*self.style, self.fragment_flags);
         style.vertical_mode = parent_mode.is_vertical().then_some(parent_mode);
+        // A subgrid with an automatic standalone size still needs its children's
+        // intrinsic dimensions, including those of orthogonal baseline items.
+        let size = style.size();
+        let constrained_standalone = inherited.is_some_and(|item| item.constrained_standalone)
+            || (!columns_shared && !size.width.is_auto())
+            || (!rows_shared && !size.height.is_auto());
         let cols = area.column_start as i16..area.column_end as i16;
         let rows = area.row_start as i16..area.row_end as i16;
         let width = cols.len();
@@ -179,6 +186,7 @@ impl TaffyContainer {
                 node: node.clone(),
                 columns_shared,
                 rows_shared,
+                constrained_standalone,
                 edge: false,
                 column: if columns_shared {
                     (cols.start + x as i16)..(cols.start + end_x as i16)
@@ -227,6 +235,7 @@ impl TaffyContainer {
                 node: wrapper.clone(),
                 columns_shared,
                 rows_shared,
+                constrained_standalone,
                 edge: true,
                 column,
                 row,
