@@ -124,7 +124,7 @@ impl SVGTextContentElementMethods<crate::DomTypeHolder> for SVGTextContentElemen
     fn GetRotationOfChar(&self, cx: &mut JSContext, index: u32) -> Fallible<Finite<f32>> {
         let angle = self
             .cell(cx, index)?
-            .map(|cell| cell.transform[1].atan2(cell.transform[0]).to_degrees())
+            .map(|cell| cell.rotation)
             .unwrap_or(0.0);
         Ok(Finite::wrap(angle))
     }
@@ -155,7 +155,9 @@ impl SVGTextContentElement {
             .cell(cx, index)?
             .map(|cell| {
                 let offset = if end != cell.rtl { cell.advance } else { 0.0 };
-                cell.point(offset, 0.0)
+                let [x, y] = cell.point(offset, 0.0);
+                let [dx, dy] = cell.baseline_offset.map(f64::from);
+                [x - dx, y - dy]
             })
             .unwrap_or_default();
         Ok(DOMPoint::new(
@@ -199,6 +201,8 @@ pub(crate) struct GlyphCell {
     descent: f32,
     advance: f32,
     rtl: bool,
+    rotation: f32,
+    baseline_offset: [f32; 2],
 }
 
 impl GlyphCell {
@@ -210,6 +214,8 @@ impl GlyphCell {
             descent: cell.descent,
             advance: cell.advance,
             rtl: cell.rtl,
+            rotation: cell.rotation,
+            baseline_offset: cell.baseline_offset,
         }
     }
 
