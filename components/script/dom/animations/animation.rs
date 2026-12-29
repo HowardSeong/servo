@@ -328,14 +328,40 @@ impl Animation {
     }
 
     pub(crate) fn complete_pending_action(&self, cx: &mut JSContext) {
-        if self.timeline.get().is_none() {
+        if !self.has_pending_action() || self.timeline.get().is_none() {
             // Keep the pending task unresolved until an active timeline is assigned.
+            return;
+        }
+        self.sample_clock(cx);
+        if self.uses_scroll_clock() && self.timeline_time().is_none() {
+            // Keep the ready promise pending until the source has a scroll range.
+            let id = self
+                .global()
+                .as_window()
+                .Document()
+                .request_animation_frame(AnimationFrameCallback::AnimationReady {
+                    animation: Dom::from_ref(self),
+                });
+            self.pending_frame.set(Some(id));
             return;
         }
         if self.pending_frame.take().is_none() {
             return;
         }
-        self.sample_clock(cx);
+        if !self.pending_play.get() && self.uses_scroll_clock() {
+            let position = self.local_time().or_else(|| {
+                self.timeline_time().map(|now| {
+                    let origin = if self.rate() < 0. {
+                        self.end_time()
+                    } else {
+                        0.
+                    };
+                    (now - origin) * self.rate()
+                })
+            });
+            self.hold_time.set(position);
+            self.start_time.set(None);
+        }
         self.commit_rate();
         let transition_start = self.pending_transition_start.take();
         if self.pending_play.get() {
@@ -367,6 +393,9 @@ impl Animation {
 
     fn play_state(&self) -> AnimationPlayState {
         let Some(time) = self.local_time() else {
+            if self.uses_scroll_clock() && self.has_pending_action() && !self.pending_play.get() {
+                return AnimationPlayState::Paused;
+            }
             if self.uses_scroll_clock()
                 && (self.start_time.get().is_some()
                     || (self.has_pending_action() && self.pending_play.get()))
@@ -512,14 +541,20 @@ impl Animation {
     fn queue_playback_event(&self, cx: &mut JSContext, name: &str) {
         let global = self.global();
         let window = global.as_window();
+        use crate::dom::bindings::codegen::Bindings::AnimationTimelineBinding::AnimationTimelineMethods;
+        let current_time = self.GetCurrentTime(cx);
+        let timeline_time = self
+            .timeline
+            .get()
+            .and_then(|timeline| timeline.GetCurrentTime(cx));
         let event = AnimationPlaybackEvent::Constructor(
             cx,
             window,
             None,
             name.into(),
             &AnimationPlaybackEventInit {
-                currentTime: self.local_time().and_then(Finite::new),
-                timelineTime: self.timeline_time().and_then(Finite::new),
+                currentTime: current_time,
+                timelineTime: timeline_time,
                 ..Default::default()
             },
         );
@@ -539,6 +574,12 @@ impl Animation {
         {
             return;
         }
+        self.resolve_finished_promise(cx);
+        self.queue_playback_event(cx, "finish");
+        self.queue_replacement();
+    }
+
+    fn resolve_finished_promise(&self, cx: &mut JSContext) {
         let promise = self
             .finished
             .borrow()
@@ -549,8 +590,6 @@ impl Animation {
         {
             promise.resolve_native(cx, self);
         }
-        self.queue_playback_event(cx, "finish");
-        self.queue_replacement();
     }
 
     pub(crate) fn queue_replacement(&self) {
@@ -882,7 +921,12 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         }
         let promise = Promise::new(cx, &self.global());
         *self.finished.borrow_mut() = Some(promise.to_traced());
-        if self.finish_notified.get() {
+        if self.finish_notified.get()
+            || (self.uses_scroll_clock()
+                && self.has_pending_action()
+                && self.timeline_time().is_none()
+                && self.play_state() == AnimationPlayState::Finished)
+        {
             promise.resolve_native(cx, self);
         } else {
             self.resample(cx);
@@ -934,6 +978,11 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         let rate = self.effective_rate();
         let end = self.end_time();
         let time = self.local_time().filter(|time| {
+            // Explicit play realigns a scroll animation to its range. A seek
+            // made after play() will still override this at the ready frame.
+            if self.uses_scroll_clock() {
+                return false;
+            }
             if rate < 0. {
                 *time > 0. && *time <= end
             } else if rate > 0. {
@@ -956,7 +1005,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         if self.needs_free_order.replace(false) {
             self.order.set(Self::next_order());
         }
-        if self.uses_scroll_clock() && time.is_none() {
+        if self.uses_scroll_clock() {
             self.hold_time.set(None);
         } else {
             self.hold_time
@@ -989,9 +1038,11 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         self.take_css_control();
         self.ignore_css_play_state.set(true);
         self.queue_action(false);
-        self.hold_time
-            .set(Some(self.local_time().unwrap_or(initial)));
-        self.start_time.set(None);
+        if !self.uses_scroll_clock() {
+            self.hold_time
+                .set(Some(self.local_time().unwrap_or(initial)));
+            self.start_time.set(None);
+        }
         self.resample(cx);
         Ok(())
     }
@@ -1010,12 +1061,19 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
     fn Finish(&self, cx: &mut JSContext) -> Fallible<()> {
         self.sample_clock(cx);
         let end = self.end_time();
-        if self.rate() == 0. || (self.rate() > 0. && !end.is_finite()) {
+        let rate = self.effective_rate();
+        if rate == 0. || (rate > 0. && !end.is_finite()) {
             return Err(Error::InvalidState(None));
         }
         self.take_css_control();
         self.commit_rate();
-        self.clear_pending(cx, false);
+        let waiting_for_scroll = self.uses_scroll_clock()
+            && self.timeline_time().is_none()
+            && self.has_pending_action()
+            && self.pending_play.get();
+        if !waiting_for_scroll {
+            self.clear_pending(cx, false);
+        }
         self.hold_time
             .set(Some(if self.rate() > 0. { end } else { 0. }));
         self.start_time.set(
@@ -1024,6 +1082,9 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         );
         self.resample(cx);
         self.notify_finish(cx);
+        if waiting_for_scroll {
+            self.resolve_finished_promise(cx);
+        }
         Ok(())
     }
 }
