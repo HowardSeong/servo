@@ -274,7 +274,11 @@ impl TaffyContainer {
             } else {
                 rows_shared
             };
-            if touched[index] || edge <= 0. || !shared {
+            // A smaller inner gutter gives projected items a negative
+            // margin. It must not consume the outer border and padding
+            // when the intrinsic item size is smaller than that margin.
+            let half_delta = if horizontal { dx } else { dy };
+            if (touched[index] && half_delta >= 0.) || edge <= 0. || !shared {
                 continue;
             }
             let mut column = cols.clone();
