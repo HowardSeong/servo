@@ -338,7 +338,7 @@ impl Animation {
         self.sample_clock(cx);
         self.commit_rate();
         let transition_start = self.pending_transition_start.take();
-        if self.pending_play.get() && self.rate() != 0. {
+        if self.pending_play.get() {
             if self.uses_scroll_clock() && self.hold_time.get().is_none() {
                 // A new scroll-driven animation starts at the origin of its range.
                 self.start_time.set(Some(if self.rate() < 0. {
@@ -346,7 +346,9 @@ impl Animation {
                 } else {
                     0.
                 }));
-            } else if let (Some(now), Some(time)) = (self.timeline_time(), self.hold_time.get()) {
+            } else if self.rate() != 0.
+                && let (Some(now), Some(time)) = (self.timeline_time(), self.hold_time.get())
+            {
                 // Stylo already sampled the transition from its style-change time.
                 // Resolve the promise on this frame without restarting its clock.
                 let start = transition_start
@@ -402,11 +404,26 @@ impl Animation {
     pub(crate) fn tick(&self, cx: &mut JSContext) {
         self.tick_frame.set(None);
         self.sample_clock(cx);
-        // Clamp natural playback at the boundary, leaving explicit seeks intact.
-        if !self.uses_scroll_clock()
-            && self.play_state() == AnimationPlayState::Finished
-            && !self.has_pending_action()
-        {
+        if self.uses_scroll_clock() {
+            // Scroll can return inside the active interval after finishing.
+            // Compare against the unconstrained time, not the held value.
+            if !self.has_pending_action()
+                && let (Some(now), Some(start)) = (self.timeline_time(), self.start_time.get())
+            {
+                let rate = self.rate();
+                let time = (now - start) * rate;
+                let end = self.end_time();
+                if rate > 0. && time >= end {
+                    self.hold_time
+                        .set(Some(self.hold_time.get().unwrap_or(end).max(end)));
+                } else if rate < 0. && time <= 0. {
+                    self.hold_time
+                        .set(Some(self.hold_time.get().unwrap_or(0.).min(0.)));
+                } else if rate != 0. {
+                    self.hold_time.set(None);
+                }
+            }
+        } else if self.play_state() == AnimationPlayState::Finished && !self.has_pending_action() {
             self.hold_time.set(Some(if self.rate() < 0. {
                 0.
             } else {
@@ -625,22 +642,33 @@ impl Animation {
         self.clear_pending(cx, true);
         self.hold_time.set(None);
         self.start_time.set(None);
-        let promise = self
-            .finished
-            .borrow_mut()
-            .take()
-            .map(|promise| promise.root(cx));
-        if let Some(promise) = promise
-            && promise.is_pending()
-        {
-            promise.reject_error(cx, Error::Abort(None));
-            promise.set_promise_is_handled(cx);
+        // Repeated cancellation of an idle animation preserves its finished promise.
+        if !was_idle {
+            let promise = self
+                .finished
+                .borrow_mut()
+                .take()
+                .map(|promise| promise.root(cx));
+            if let Some(promise) = promise
+                && promise.is_pending()
+            {
+                promise.reject_error(cx, Error::Abort(None));
+                promise.set_promise_is_handled(cx);
+            }
         }
         self.resample(cx);
         if !was_idle {
             self.queue_playback_event(cx, "cancel");
         }
     }
+    // Explicit currentTime and startTime assignments can seek past either
+    // boundary. Preserve that value until scrolling returns to the active range.
+    fn hold_finished_scroll_seek(&self) {
+        if self.uses_scroll_clock() && self.play_state() == AnimationPlayState::Finished {
+            self.hold_time.set(self.local_time());
+        }
+    }
+
     fn seek(&self, time: f64) {
         if self.start_time.get().is_some()
             && self.rate() != 0.
@@ -758,6 +786,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
             self.take_css_control();
             self.seek_css(*time);
             self.seek(*time);
+            self.hold_finished_scroll_seek();
             if self.has_pending_action() && !self.pending_play.get() {
                 self.commit_rate();
                 self.clear_pending(cx, false);
@@ -833,8 +862,16 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         self.take_css_control();
         let time = self.local_time();
         self.pending_rate.set(None);
-        self.playback_rate.set(*value);
-        if let Some(time) = time {
+        let previous = self.playback_rate.replace(*value);
+        if self.uses_scroll_clock() {
+            // Direct assignment scales progress from the same start, unlike
+            // updatePlaybackRate(), which preserves the sampled current time.
+            if (previous < 0.) != (*value < 0.)
+                && let Some(start) = self.start_time.get()
+            {
+                self.start_time.set(Some(self.end_time() - start));
+            }
+        } else if let Some(time) = time {
             self.seek(time);
         }
         self.resample(cx);
@@ -886,6 +923,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         self.hold_time
             .set(if time.is_none() { previous } else { None });
         self.clear_pending(cx, false);
+        self.hold_finished_scroll_seek();
         if let Some(time) = self.local_time() {
             self.seek_css(time);
         }
@@ -970,6 +1008,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         }
     }
     fn Finish(&self, cx: &mut JSContext) -> Fallible<()> {
+        self.sample_clock(cx);
         let end = self.end_time();
         if self.rate() == 0. || (self.rate() > 0. && !end.is_finite()) {
             return Err(Error::InvalidState(None));
