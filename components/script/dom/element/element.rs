@@ -426,19 +426,24 @@ impl Element {
             let flags = element.get_selector_flags();
             // A sibling search or a non-subject anchor can change matching
             // outside the anchor's own subtree (e.g. .a:has(b) + .c).
-            let parent = if flags.intersects(
+            let affects_other_elements = flags.intersects(
                 Flags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING |
-                Flags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT
-            ) {
-                node.GetParentElement()
-            } else {
-                None
-            };
+                    Flags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT,
+            );
+            let parent = affects_other_elements.then(|| node.GetParentElement()).flatten();
             if let Some(target) = parent.as_deref().or_else(|| {
-                flags.intersects(Flags::ANCHORS_RELATIVE_SELECTOR |
-                    Flags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT).then_some(element)
+                flags.intersects(
+                    Flags::ANCHORS_RELATIVE_SELECTOR | Flags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT,
+                ).then_some(element)
             }) {
-                document.ensure_pending_restyle(target).hint.insert(RestyleHint::restyle_subtree());
+                // A subject-only :has() can only change this element's own
+                // match. Stylo propagates actual inherited style changes.
+                let hint = if affects_other_elements {
+                    RestyleHint::restyle_subtree()
+                } else {
+                    RestyleHint::RESTYLE_SELF
+                };
+                document.ensure_pending_restyle(target).hint.insert(hint);
                 document.note_dirty_element(no_gc, target);
             }
             if !flags.intersects(Flags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR) {
