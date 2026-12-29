@@ -41,7 +41,7 @@ promise_test(async t => {
   assert_equals(width.animVal.valueInSpecifiedUnits, 2);
   width.baseVal.valueAsString = "60px";
   assert_equals(rect.getAttribute("width"), "60px");
-  assert_throws_dom("NoModificationAllowedError", () => { width.animVal.value = 4; });
+  assert_throws_dom("NoModificationAllowedError", object.contentDocument.defaultView?.DOMException ?? DOMException, () => { width.animVal.value = 4; });
 }, "Rectangle lengths reflect attribute changes and protect the animated value");
 
 promise_test(async t => {

@@ -1,0 +1,79 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Subgrid placement follows used parent track geometry</title>
+<link rel="help" href="https://drafts.csswg.org/css-grid-2/#subgrids">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+function layout(t, parent, child, items = '<i></i><i></i>') {
+  const grid = document.createElement('div');
+  grid.style.cssText = 'display:grid;width:320px;' + parent;
+  grid.innerHTML = '<div style="display:grid;grid-column:1/-1;grid-template-columns:subgrid;' +
+                   child + '">' + items + '</div>';
+  t.add_cleanup(() => grid.remove());
+  document.body.append(grid);
+  return grid.firstChild;
+}
+
+test(t => {
+  const sub = layout(t, 'grid-template-columns:70px 1fr;column-gap:10px', '');
+  assert_equals(sub.firstChild.offsetWidth, 70);
+  assert_equals(sub.lastChild.offsetWidth, 240);
+  sub.parentNode.style.width = '240px';
+  assert_equals(sub.lastChild.offsetWidth, 160);
+  sub.parentNode.style.gridTemplateColumns = '50px 1fr';
+  assert_equals(sub.firstChild.offsetWidth, 50);
+  assert_equals(sub.lastChild.offsetWidth, 180);
+}, 'Inherited flexible columns react to container and track changes');
+
+test(t => {
+  const sub = layout(t, 'grid-template-columns:40px 100px 160px;gap:10px', 'grid-column:2/4');
+  assert_equals(sub.firstChild.offsetWidth, 100);
+  assert_equals(sub.lastChild.offsetWidth, 160);
+  assert_equals(getComputedStyle(sub).gridTemplateColumns, 'subgrid [] [] []');
+}, 'A partial span adopts only the parent tracks it covers');
+
+test(t => {
+  const sub = layout(t, 'grid-template-columns:100px 200px;gap:20px', 'column-gap:4px');
+  assert_equals(sub.firstChild.offsetWidth, 108);
+  assert_equals(sub.lastChild.offsetWidth, 208);
+  assert_equals(sub.lastChild.getBoundingClientRect().left - sub.firstChild.getBoundingClientRect().right, 4);
+}, 'A local column gap is centered on the parent gutter');
+
+test(t => {
+  const sub = layout(t, 'grid-template-columns:80px 240px', 'padding:0 12px;border:3px solid');
+  assert_equals(sub.firstChild.offsetWidth, 65);
+  assert_equals(sub.lastChild.offsetWidth, 225);
+}, 'Padding and borders consume the outer track edges');
+
+test(t => {
+  const sub = layout(t, 'grid-template-columns:80px 240px;grid-template-rows:30px 90px;row-gap:5px',
+                     'grid-row:1/-1;grid-template-rows:subgrid', '<i></i><i></i><i></i><i></i>');
+  assert_equals(sub.firstChild.offsetHeight, 30);
+  assert_equals(sub.lastChild.offsetHeight, 90);
+  assert_equals(sub.lastChild.offsetWidth, 240);
+  assert_equals(sub.lastChild.getBoundingClientRect().top - sub.firstChild.getBoundingClientRect().top, 35);
+}, 'Both axes inherit used sizes and gaps');
+
+test(t => {
+  const sub = layout(t, 'grid-template-columns:80px [middle] 240px',
+                     'grid-template-columns:subgrid [left] repeat(2, [local])',
+                     '<i style="grid-column:middle"></i>');
+  assert_equals(sub.firstChild.offsetWidth, 240);
+  assert_equals(getComputedStyle(sub).gridTemplateColumns, 'subgrid [left] [local] [local]');
+}, 'Parent names place items but only local names are serialized');
+
+test(t => {
+  const sub = layout(t, 'grid-template-columns:80px 240px', '',
+      '<div style="display:grid;grid-column:span 2;grid-template-columns:subgrid"><i></i><i></i></div>');
+  assert_equals(sub.firstChild.firstChild.offsetWidth, 80);
+  assert_equals(sub.firstChild.lastChild.offsetWidth, 240);
+}, 'Nested subgrids propagate track boundaries');
+
+test(t => {
+  const sub = layout(t, 'grid-template-columns:80px 240px', 'direction:rtl');
+  assert_equals(sub.firstChild.offsetWidth, 240);
+  assert_equals(sub.lastChild.offsetWidth, 80);
+}, 'Opposite inline direction reverses inherited track order');
+</script>
