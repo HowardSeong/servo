@@ -33,6 +33,7 @@ impl Tokenizer {
             base_url: url,
             document: Dom::from_ref(document),
             current_line: Cell::new(1),
+            xml_failed: Cell::new(false),
             script: Default::default(),
             parsing_algorithm: ParsingAlgorithm::Normal,
             custom_element_reaction_stack: document.custom_element_reaction_stack(),
@@ -49,6 +50,9 @@ impl Tokenizer {
             match self.inner.run(input) {
                 TokenizerResult::Done => return TokenizerResult::Done,
                 TokenizerResult::Script(handle) => {
+                    if self.inner.sink.sink.xml_failed.get() {
+                        continue;
+                    }
                     // Apparently the parser can sometimes create <script> elements without a namespace, resulting
                     // in them not being HTMLScriptElements.
                     if let Some(script) = handle.downcast::<HTMLScriptElement>() {

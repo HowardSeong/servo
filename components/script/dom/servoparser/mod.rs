@@ -1823,6 +1823,7 @@ pub(crate) struct Sink {
     base_url: ServoUrl,
     document: Dom<Document>,
     current_line: Cell<u64>,
+    xml_failed: Cell<bool>,
     script: MutNullableDom<HTMLScriptElement>,
     parsing_algorithm: ParsingAlgorithm,
     #[conditional_malloc_size_of]
@@ -2003,6 +2004,9 @@ impl TreeSink for Sink {
 
     fn parse_error(&self, msg: Cow<'static, str>) {
         debug!("Parse error: {}", msg);
+        if !self.document.is_html_document() {
+            self.xml_failed.set(true);
+        }
     }
 
     fn set_quirks_mode(&self, mode: QuirksMode) {
@@ -2017,6 +2021,9 @@ impl TreeSink for Sink {
     #[expect(unsafe_code)]
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     fn append(&self, parent: &Dom<Node>, child: NodeOrText<Dom<Node>>) {
+        if self.xml_failed.get() {
+            return;
+        }
         // TODO: https://github.com/servo/servo/issues/42839
         let mut cx = unsafe { temp_cx() };
         let cx = &mut cx;

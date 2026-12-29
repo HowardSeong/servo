@@ -220,7 +220,7 @@ impl NetworkDecoderState {
                     *self = Self::Decoding(DecodingState {
                         decoder: Some(LossyDecoder::new_from_encoding_rs_decoder(
                             encoding.new_decoder_without_bom_handling(),
-                            NetworkSink::default(),
+                            NetworkSink::for_document(document),
                         )),
                         encoding,
                     });
@@ -248,7 +248,7 @@ impl NetworkDecoderState {
                 let buffered_bytes = mem::take(&mut encoding_detector.buffered_bytes);
                 let mut decoder = LossyDecoder::new_from_encoding_rs_decoder(
                     encoding.new_decoder_without_bom_handling(),
-                    NetworkSink::default(),
+                    NetworkSink::for_document(document),
                 );
                 decoder.process(ByteTendril::from(&*buffered_bytes));
                 *self = Self::Decoding(DecodingState {
@@ -282,12 +282,26 @@ impl NetworkDecoderState {
 pub(crate) struct NetworkSink {
     #[no_trace]
     pub(crate) output: StrTendril,
+    strict_xml: bool,
+    failed: bool,
+}
+
+impl NetworkSink {
+    fn for_document(document: &Document) -> Self {
+        Self {
+            strict_xml: !document.is_html_document(),
+            ..Self::default()
+        }
+    }
 }
 
 impl TendrilSink<UTF8> for NetworkSink {
     type Output = StrTendril;
 
     fn process(&mut self, tendril: StrTendril) {
+        if self.failed {
+            return;
+        }
         if self.output.is_empty() {
             self.output = tendril;
         } else {
@@ -295,7 +309,11 @@ impl TendrilSink<UTF8> for NetworkSink {
         }
     }
 
-    fn error(&mut self, _desc: Cow<'static, str>) {}
+    fn error(&mut self, _desc: Cow<'static, str>) {
+        // XML 1.0 section 4.3.3. Keep only the prefix before the first
+        // malformed sequence, including across subsequent network chunks.
+        self.failed = self.strict_xml;
+    }
 
     fn finish(self) -> Self::Output {
         self.output

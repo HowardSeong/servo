@@ -58,6 +58,7 @@ impl Tokenizer {
             base_url: url,
             document: Dom::from_ref(document),
             current_line: Cell::new(1),
+            xml_failed: Cell::new(false),
             script: Default::default(),
             parsing_algorithm,
             custom_element_reaction_stack,
