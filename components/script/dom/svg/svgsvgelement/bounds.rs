@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use crate::dom::bindings::codegen::Bindings::ElementBinding::ElementMethods;
+use crate::dom::svg::svgforeignobjectelement::SVGForeignObjectElement;
 use crate::dom::svg::svggelement::SVGGElement;
 use crate::dom::svg::svgrectelement::SVGRectElement;
 use crate::event_loop::svg_font::SvgFontResolver;
@@ -283,13 +284,61 @@ impl SVGSVGElement {
         if require_visible_viewport && viewport.is_empty() {
             return None;
         }
+        self.ensure_geometry_for_size(cx, viewport.size)
+    }
+
+    // ResizeObserver reads the completed layout, without flushing styles or
+    // including stroke, transforms, or the viewport's screen position.
+    pub(crate) fn graphics_size_after_layout(
+        &self,
+        cx: &mut JSContext,
+        node: &Node,
+    ) -> Option<(f64, f64)> {
+        let viewport = self.owner_window().box_area_query_without_reflow(
+            self.upcast(),
+            BoxAreaType::Content,
+            true,
+        )?;
+        self.ensure_geometry_for_size(cx, viewport.size)?;
+        let cache = self.graphics_bounds.borrow();
+        let rects = &cache.as_ref()?.rects;
+        // A direct SVG child of foreignObject starts a CSS viewport. The
+        // image tree records its containing rectangle, not the nested CSS box.
+        if node.is::<SVGSVGElement>()
+            && let Some(parent) = node.GetParentNode()
+            && parent.is::<SVGForeignObjectElement>()
+        {
+            use style::values::computed::{Length, Size};
+            let container = rects.get(&parent.to_opaque().0)?;
+            let style = node.downcast::<Element>()?.style_without_reflow()?;
+            let position = style.get_position();
+            let resolve = |size: &Size, basis: f32| match size {
+                Size::LengthPercentage(value) => {
+                    f64::from(value.0.resolve(Length::new(basis)).px())
+                },
+                _ => f64::from(basis),
+            };
+            return Some((
+                resolve(position.get_width(), container.local[2]),
+                resolve(position.get_height(), container.local[3]),
+            ));
+        }
+        let rect = rects.get(&node.to_opaque().0)?;
+        Some((f64::from(rect.local[2]), f64::from(rect.local[3])))
+    }
+
+    fn ensure_geometry_for_size(
+        &self,
+        cx: &mut JSContext,
+        size: Size2D<Au, CSSPixel>,
+    ) -> Option<()> {
         if self
             .graphics_bounds
             .borrow()
             .as_ref()
-            .is_none_or(|cache| cache.size != viewport.size)
+            .is_none_or(|cache| cache.size != size)
         {
-            let bounds = self.collect_graphics_bounds(cx, viewport.size)?;
+            let bounds = self.collect_graphics_bounds(cx, size)?;
             *self.graphics_bounds.borrow_mut() = Some(bounds);
         }
         Some(())
@@ -370,7 +419,9 @@ impl SVGSVGElement {
         cx: &mut JSContext,
         node: &Node,
     ) -> Option<BoxAreaType> {
-        Some(BoxAreaType::ContentRelative(self.graphics_rect(cx, node, true)?.viewport))
+        Some(BoxAreaType::ContentRelative(
+            self.graphics_rect(cx, node, true)?.viewport,
+        ))
     }
 
     pub(crate) fn graphics_client_rect(
@@ -381,11 +432,8 @@ impl SVGSVGElement {
         let area = self.graphics_viewport_area(cx, node)?;
         // Transform the shape itself. Translating by the outer SVG's
         // transformed bounding rectangle loses rotations and reflections.
-        self.owner_window().box_area_query_without_reflow(
-            self.upcast(),
-            area,
-            false,
-        )
+        self.owner_window()
+            .box_area_query_without_reflow(self.upcast(), area, false)
     }
 
     pub(crate) fn graphics_user_bounds(

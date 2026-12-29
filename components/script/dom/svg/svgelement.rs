@@ -32,6 +32,7 @@ use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{ChildrenMutation, Node, NodeTraits};
 use crate::dom::svg::svganimatedstring::SVGAnimatedString;
+use crate::dom::svg::svgforeignobjectelement::SVGForeignObjectElement;
 use crate::dom::svg::svgpathelement::SVGPathElement;
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
 
@@ -304,7 +305,9 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
             && !element
                 .upcast::<Node>()
                 .parent_node_ref()
-                .is_some_and(|parent| parent.is::<SVGElement>())
+                .is_some_and(|parent| {
+                    parent.is::<SVGElement>() && !parent.is::<SVGForeignObjectElement>()
+                })
         {
             if let Some(width) = element
                 .get_attr_for_layout(&ns!(), &local_name!("width"))

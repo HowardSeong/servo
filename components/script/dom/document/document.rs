@@ -1812,6 +1812,11 @@ impl Document {
             .upcast::<Node>()
             .traverse_preorder_unrooted(no_gc, ShadowIncluding::Yes)
         {
+            // Rebuilding ordinary text runs does not evict the separate
+            // SVG geometry and raster caches when a font becomes available.
+            if let Some(svg) = node.downcast::<crate::dom::types::SVGSVGElement>() {
+                svg.invalidate_text_fonts(no_gc);
+            }
             node.dirty(no_gc, NodeDamage::Other)
         }
     }
@@ -3787,14 +3792,14 @@ impl Document {
     /// <https://drafts.csswg.org/resize-observer/#has-active-resize-observations>
     pub(crate) fn gather_active_resize_observations_at_depth(
         &self,
-        no_gc: &NoGC,
+        cx: &mut JSContext,
         depth: &ResizeObservationDepth,
     ) -> bool {
         // This does not trigger a creation of ResizeObservers, so we can take a simple borrow.
         let mut has_active_resize_observations = false;
         for observer in self.resize_observers.borrow().iter() {
             observer.gather_active_resize_observations_at_depth(
-                no_gc,
+                cx,
                 depth,
                 &mut has_active_resize_observations,
             );
@@ -3833,7 +3838,7 @@ impl Document {
 
             // Step 16.2.5. Gather active resize observations at depth resizeObserverDepth for doc.
             let has_active_resize_observers =
-                self.gather_active_resize_observations_at_depth(cx.no_gc(), &resize_observer_depth);
+                self.gather_active_resize_observations_at_depth(cx, &resize_observer_depth);
             // Step 16.2.6. If doc has active resize observations:
             if has_active_resize_observers {
                 // Step 16.2.6.1. Set resizeObserverDepth to the result of broadcasting active resize

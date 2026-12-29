@@ -8,15 +8,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use app_units::Au;
 use dom_struct::dom_struct;
 use euclid::Rect;
-use euclid::num::Zero;
-use html5ever::ns;
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
-use layout_api::BoxAreaType;
+use layout_api::{BoxAreaType, PhysicalSides};
 use script_bindings::callback::{RootedCallback, TracedCallback};
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 use style::logical_geometry::WritingMode;
+use style::properties::longhands::box_sizing::computed_value::T as BoxSizing;
+use style::values::computed::LengthPercentage;
+use style::values::generics::length::GenericSize;
 
 use crate::dom::bindings::callback::ExceptionHandling;
 use crate::dom::bindings::codegen::Bindings::ResizeObserverBinding::{
@@ -97,7 +98,7 @@ impl ResizeObserver {
     /// <https://drafts.csswg.org/resize-observer/#has-active-resize-observations>
     pub(crate) fn gather_active_resize_observations_at_depth(
         &self,
-        no_gc: &NoGC,
+        cx: &mut JSContext,
         depth: &ResizeObservationDepth,
         has_active: &mut bool,
     ) {
@@ -109,9 +110,9 @@ impl ResizeObserver {
             observation.state.set(Default::default());
 
             // Step 2.2.1 If observation.isActive() is true
-            if observation.is_active(target) {
+            if observation.is_active(cx, target) {
                 // Step 2.2.1.1 Let targetDepth be result of calculate depth for node for observation.target.
-                let target_depth = calculate_depth_for_node(no_gc, target);
+                let target_depth = calculate_depth_for_node(cx.no_gc(), target);
 
                 // Step 2.2.1.2 If targetDepth is greater than depth then add observation to [[activeTargets]].
                 if target_depth > *depth {
@@ -193,14 +194,20 @@ fn create_and_populate_a_resizeobserverentry(
     target: &Element,
     observation: &ResizeObservation,
 ) -> DomRoot<ResizeObserverEntry> {
+    let graphics = observed_svg_size(cx, target);
     // Step 3. Set this.borderBoxSize slot to result of calculating box size given target and observedBox of "border-box".
-    let border_box_size = calculate_box_size(target, &ResizeObserverBoxOptions::Border_box);
+    let border_box_size =
+        calculate_box_size(target, graphics, &ResizeObserverBoxOptions::Border_box);
     // Step 4. Set this.contentBoxSize slot to result of calculating box size given target and observedBox of "content-box".
-    let content_box_size = calculate_box_size(target, &ResizeObserverBoxOptions::Content_box);
+    let content_box_size =
+        calculate_box_size(target, graphics, &ResizeObserverBoxOptions::Content_box);
 
     // Step 5. Set this.devicePixelContentBoxSize slot to result of calculating box size given target and observedBox of "device-pixel-content-box".
-    let device_pixel_content_box =
-        calculate_box_size(target, &ResizeObserverBoxOptions::Device_pixel_content_box);
+    let device_pixel_content_box = calculate_box_size(
+        target,
+        graphics,
+        &ResizeObserverBoxOptions::Device_pixel_content_box,
+    );
 
     // Note: this is safe because an observation is
     // initialized with one reported size (zero).
@@ -223,16 +230,20 @@ fn create_and_populate_a_resizeobserverentry(
 
     // Step 7. If target is not an SVG element or target is an SVG element with an associated CSS
     // layout box do these steps:
-    let use_padding = *target.namespace() != ns!(svg) || target.has_css_layout_box();
+    let use_padding = graphics.is_none();
     let (padding_top, padding_left) = if use_padding {
         // Step 7.1. Set this.contentRect.top to target.padding top.
         // Step 7.2. Set this.contentRect.left to target.padding left.
         let padding = target.upcast::<Node>().padding().unwrap_or_default();
-        (padding.top, padding.left)
+        let residual = padding_residual(target, &padding);
+        (
+            padding.top.to_f64_px() + residual.top,
+            padding.left.to_f64_px() + residual.left,
+        )
     } else {
         // Step 8. If target is an SVG element without an associated CSS layout box do these steps:
         // Step 8.1. Set this.contentRect.top and this.contentRect.left to 0.
-        (Au::zero(), Au::zero())
+        (0., 0.)
     };
 
     let (writing_mode, zoom) = box_coordinate_space(target);
@@ -247,8 +258,8 @@ fn create_and_populate_a_resizeobserverentry(
         cx,
         window.upcast(),
         None,
-        padding_left.to_f64_px() / zoom,
-        padding_top.to_f64_px() / zoom,
+        padding_left / zoom,
+        padding_top / zoom,
         width,
         height,
     );
@@ -378,11 +389,12 @@ impl ResizeObservation {
     }
 
     /// <https://drafts.csswg.org/resize-observer/#dom-resizeobservation-isactive>
-    fn is_active(&self, target: &Element) -> bool {
+    fn is_active(&self, cx: &mut JSContext, target: &Element) -> bool {
         let Some(last_reported_size) = self.last_reported_sizes.borrow().first().copied() else {
             return true;
         };
-        calculate_box_size(target, &self.observed_box) != last_reported_size
+        calculate_box_size(target, observed_svg_size(cx, target), &self.observed_box)
+            != last_reported_size
     }
 }
 
@@ -393,6 +405,51 @@ fn calculate_depth_for_node(no_gc: &NoGC, target: &Element) -> ResizeObservation
         .inclusive_ancestors_in_flat_tree_unrooted(no_gc)
         .count();
     ResizeObservationDepth(depth)
+}
+
+// Layout rounds each padding edge to app units. Recover the fractional
+// remainder only for fixed lengths consistent with the actual fragment.
+// Percentage padding, collapsed edges and layout overrides keep used values.
+fn padding_residual(target: &Element, used: &PhysicalSides<Au>) -> PhysicalSides<f64> {
+    let Some(style) = target.style_without_reflow() else {
+        return PhysicalSides::zero();
+    };
+    let padding = style.get_padding();
+    let edge = |value: &LengthPercentage, actual: Au| {
+        if let Some(length) = value.to_length()
+            && Au::from_f32_px(length.px()) == actual
+        {
+            return f64::from(length.px()) - actual.to_f64_px();
+        }
+        0.
+    };
+    PhysicalSides::new(
+        edge(&padding.padding_top.0, used.top),
+        edge(&padding.padding_right.0, used.right),
+        edge(&padding.padding_bottom.0, used.bottom),
+        edge(&padding.padding_left.0, used.left),
+    )
+}
+
+#[derive(Clone, Copy)]
+struct ObservedSvgSize {
+    width: f64,
+    height: f64,
+    zoom: f64,
+}
+
+fn observed_svg_size(cx: &mut JSContext, target: &Element) -> Option<ObservedSvgSize> {
+    let node = target.upcast::<Node>();
+    let viewport = node.outer_svg_viewport()?;
+    let (width, height) = viewport
+        .graphics_size_after_layout(cx, node)
+        .unwrap_or_default();
+    let (_, zoom) = box_coordinate_space(viewport.upcast());
+    Some(ObservedSvgSize {
+        width,
+        height,
+        zoom,
+    })
 }
 
 fn box_coordinate_space(target: &Element) -> (WritingMode, f64) {
@@ -413,8 +470,24 @@ fn box_coordinate_space(target: &Element) -> (WritingMode, f64) {
 /// `ResizeObserverBoxOptions::Device_pixel_content_box` they will be in integral device pixels.
 fn calculate_box_size(
     target: &Element,
+    graphics: Option<ObservedSvgSize>,
     observed_box: &ResizeObserverBoxOptions,
 ) -> ResizeObserverSizeImpl {
+    if let Some(graphics) = graphics {
+        let (mut width, mut height) = (graphics.width, graphics.height);
+        if matches!(
+            observed_box,
+            ResizeObserverBoxOptions::Device_pixel_content_box
+        ) {
+            let ratio = f64::from(target.owner_window().device_pixel_ratio().get()) * graphics.zoom;
+            width = (width * ratio).round();
+            height = (height * ratio).round();
+        }
+        return ResizeObserverSizeImpl {
+            inline_size: width,
+            block_size: height,
+        };
+    }
     let (width, height) = match observed_box {
         ResizeObserverBoxOptions::Content_box => {
             // Note: only taking first fragment,
@@ -424,10 +497,25 @@ fn calculate_box_size(
                 .box_area_query_without_reflow(target.upcast(), BoxAreaType::Content, true)
                 .unwrap_or_else(Rect::zero);
 
-            (
-                content_box.size.width.to_f64_px(),
-                content_box.size.height.to_f64_px(),
-            )
+            let mut width = content_box.size.width.to_f64_px();
+            let mut height = content_box.size.height.to_f64_px();
+            // A specified border-box includes the padding. Restore the
+            // same edge precision when subtracting it from that box.
+            if let Some(style) = target.style_without_reflow()
+                && style.get_position().box_sizing == BoxSizing::BorderBox
+                && let Some(used) = target.upcast::<Node>().padding()
+            {
+                let residual = padding_residual(target, &used);
+                let position = style.get_position();
+                if width > 0. && matches!(position.get_width(), GenericSize::LengthPercentage(_)) {
+                    width = (width - residual.left - residual.right).max(0.);
+                }
+                if height > 0. && matches!(position.get_height(), GenericSize::LengthPercentage(_))
+                {
+                    height = (height - residual.top - residual.bottom).max(0.);
+                }
+            }
+            (width, height)
         },
         ResizeObserverBoxOptions::Border_box => {
             // Note: only taking first fragment,

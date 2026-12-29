@@ -68,6 +68,7 @@ pub(crate) struct SVGSVGElement {
     #[no_trace]
     uuid: Uuid,
     viewbox_ratio: Cell<Option<f32>>,
+    uses_text_fonts: Cell<bool>,
     #[no_trace]
     graphics_bounds: AtomicRefCell<Option<GraphicsBounds>>,
     // The XML source of subtree rooted at this SVG element, serialized into
@@ -92,6 +93,7 @@ impl SVGSVGElement {
             svggraphicselement: SVGGraphicsElement::new_inherited(local_name, prefix, document),
             uuid: Uuid::new_v4(),
             viewbox_ratio: Default::default(),
+            uses_text_fonts: Cell::new(false),
             graphics_bounds: Default::default(),
             cached_serialized_data_url: Default::default(),
         }
@@ -130,6 +132,7 @@ impl SVGSVGElement {
             error!("Unable to clone SVG tree");
             return None;
         }
+        self.uses_text_fonts.set(false);
         self.resolve_document_context(cx, &cloned_node);
         self.process_use_elements(cx, &cloned_node);
         Some(cloned_node)
@@ -165,6 +168,40 @@ impl SVGSVGElement {
         true
     }
 
+    // SVG text is painted from a serialized image. It therefore bypasses
+    // the inline layout pass that requests matching web font subsets.
+    fn request_text_fonts(&self, source: &Element) {
+        use icu_locale_core::LanguageIdentifier;
+        self.uses_text_fonts.set(true);
+        let Some(style) = source.style_without_reflow() else {
+            return;
+        };
+        if style.get_display().is_none() {
+            return;
+        }
+        let context = self.owner_window().font_context();
+        let font = style.get_font();
+        let language = LanguageIdentifier::try_from_locale_bytes(font._x_lang.0.as_bytes())
+            .unwrap_or(LanguageIdentifier::UNKNOWN)
+            .language;
+        let group = context.font_group(servo_arc::Arc::new(font.clone()));
+        let text: String = source.upcast::<Node>().child_text_content().into();
+        let mut characters = text.chars().peekable();
+        let mut requested = rustc_hash::FxHashSet::default();
+        while let Some(character) = characters.next() {
+            let next = characters.peek().copied();
+            if requested.insert((character, next)) {
+                let _ = group.find_by_codepoint(&context, character, next, language);
+            }
+        }
+    }
+
+    pub(crate) fn invalidate_text_fonts(&self, no_gc: &NoGC) {
+        if self.uses_text_fonts.get() {
+            self.invalidate_cached_descendants(no_gc);
+        }
+    }
+
     // The standalone SVG rasterizer cannot see custom properties
     // inherited from the embedding document. Keep the live attributes
     // intact and materialize their computed values on the image copy.
@@ -176,6 +213,9 @@ impl SVGSVGElement {
                 continue;
             };
             let source = svg.upcast::<Element>();
+            if matches!(&**source.local_name(), "text" | "tspan" | "textPath") {
+                self.request_text_fonts(source);
+            }
             let Some(target) = target.downcast::<Element>() else {
                 continue;
             };

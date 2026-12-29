@@ -127,7 +127,13 @@ impl resvg::usvg::FontResolver for SvgFontResolver {
 
         let font_descriptor = font_to_fontdescriptor(font);
 
-        for family in font.families() {
+        // A missing named font (including a pending web font) must not
+        // suppress the entire text run. Use the initial generic family
+        // only after all authored alternatives have been tried.
+        let families = font.families();
+        let fallback = (!families.iter().any(|family| matches!(family, FontFamily::Serif)))
+            .then_some(FontFamily::Serif);
+        for family in families.iter().chain(fallback.iter()) {
             let family_descriptor = FontFamilyDescriptor::new(
                 fontfamily_to_singlefontfamily(family),
                 FontSearchScope::Any,
