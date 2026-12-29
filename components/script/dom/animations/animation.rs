@@ -254,9 +254,19 @@ impl Animation {
             && self.effective_rate().abs() == 1.
     }
 
+    pub(crate) fn has_reversed_range(&self) -> bool {
+        self.scroll_span.get() < 0.
+    }
+
+    fn scroll_time_base(&self) -> f64 {
+        self.associated_effect
+            .get()
+            .map_or(0., |effect| effect.scroll_time_base())
+    }
+
     pub(crate) fn percent_time(&self, time: f64) -> Option<f64> {
         self.uses_scroll_clock().then(|| {
-            let end = self.end_time();
+            let end = self.scroll_time_base();
             if time == 0. || end == 0. {
                 0.
             } else if time == end {
@@ -270,7 +280,7 @@ impl Animation {
     // A scroll-linked animation exposes times as percentages. Preserve
     // those percentages when the effect changes its internal time scale.
     pub(crate) fn rescale_scroll_times(&self, previous_end: f64) {
-        let end = self.end_time();
+        let end = self.scroll_time_base();
         if previous_end == end || !end.is_finite() {
             return;
         }
@@ -304,7 +314,7 @@ impl Animation {
             TimeValue::CSSNumericValue(value) => {
                 let unit = value.downcast::<CSSUnitValue>().ok_or_else(invalid)?;
                 let scale = match (scroll, unit.unit()) {
-                    (true, "percent") => self.end_time() / self.scroll_span.get(),
+                    (true, "percent") => self.scroll_time_base() / self.scroll_span.get(),
                     (false, "ms") => 1.,
                     (false, "s") => 1000.,
                     _ => return Err(invalid()),
@@ -322,7 +332,7 @@ impl Animation {
     fn timeline_time(&self) -> Option<f64> {
         let timeline = self.timeline.get()?;
         if timeline.is::<ScrollTimeline>() {
-            return Some(self.scroll_position.get()? * self.end_time());
+            return Some(self.scroll_position.get()? * self.scroll_time_base());
         }
         Some(timeline.current_time_in_seconds() * 1000.)
     }
@@ -1055,6 +1065,10 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         Ok(())
     }
     fn Play(&self, cx: &mut JSContext) -> Fallible<()> {
+        // Expose the attachment range immediately, before the first ready frame.
+        if self.attachment_range.borrow().is_some() && self.uses_scroll_clock() {
+            self.sample_clock(cx);
+        }
         let rate = self.effective_rate();
         let end = self.end_time();
         let time = self.local_time().filter(|time| {

@@ -27,10 +27,12 @@ use style_traits::{ParsingMode, ToCss};
 
 use crate::css::css::parser_context_for_document;
 use crate::dom::Window;
+use crate::dom::bindings::codegen::UnionTypes::DoubleOrCSSNumericValue as Delay;
 use crate::dom::bindings::codegen::UnionTypes::{
     UnrestrictedDoubleOrCSSNumericValue as ComputedTime, UnrestrictedDoubleOrString,
 };
 use crate::dom::cssunitvalue::CSSUnitValue;
+use script_bindings::inheritance::Castable;
 
 /// <https://drafts.csswg.org/web-animations-1/#animationeffect>
 #[dom_struct]
@@ -51,6 +53,10 @@ struct SpecifiedTimingProperties {
 
     /// <https://drafts.csswg.org/web-animations-1/#end-delay>
     end_delay: Finite<f64>,
+    // Percentages are relative to the attachment range. Keep them separate
+    // from milliseconds so changing the timeline does not lose the input.
+    start_fraction: Option<f64>,
+    end_fraction: Option<f64>,
 
     /// <https://drafts.csswg.org/web-animations-1/#fill-mode>
     fill_mode: FillMode,
@@ -70,6 +76,23 @@ struct SpecifiedTimingProperties {
     /// <https://drafts.csswg.org/css-easing-2/#easing-function>
     #[no_trace]
     easing_function: TimingFunction,
+}
+
+fn parse_delay(input: &Delay) -> Fallible<(Finite<f64>, Option<f64>)> {
+    match input {
+        Delay::Double(value) => Ok((*value, None)),
+        Delay::CSSNumericValue(value) => {
+            let Some(unit) = value
+                .downcast::<CSSUnitValue>()
+                .filter(|unit| unit.unit() == "percent")
+            else {
+                return Err(Error::Type(
+                    c"Animation delays require milliseconds or percentages".to_owned(),
+                ));
+            };
+            Ok((Finite::default(), Some(unit.number() / 100.)))
+        },
+    }
 }
 
 impl SpecifiedTimingProperties {
@@ -201,10 +224,52 @@ impl AnimationEffect {
     // animation a finite internal time base for interpolation.
     fn resolved_timing(&self) -> SpecifiedTimingProperties {
         let mut timing = self.specified_timing_properties.borrow().clone();
-        if self.animation.get().is_some_and(|a| a.uses_scroll_clock()) {
+        if let Some(animation) = self.animation.get().filter(|a| a.uses_scroll_clock()) {
+            if timing.start_fraction.is_some() || timing.end_fraction.is_some() {
+                let start = timing.start_fraction.unwrap_or_default();
+                let end = timing.end_fraction.unwrap_or_default();
+                // Auto durations reserve both ends of the range. With an
+                // explicit duration, the available fraction scales the effect
+                // itself while the timeline still spans the entire range.
+                let auto = matches!(timing.iteration_duration, IterationDurationOrAuto::Auto);
+                let scale = 1000. / (start + end).max(1.);
+                let scaled = |fraction: f64| {
+                    Finite::wrap((fraction * scale).clamp(-f64::MAX / 4., f64::MAX / 4.))
+                };
+                let available = (1000. - *scaled(start) - *scaled(end)).max(0.);
+                let active = if auto {
+                    timing.start_delay = scaled(start);
+                    timing.end_delay = scaled(end);
+                    available
+                } else {
+                    let original_end = timing.end_time();
+                    if original_end > 0. && original_end.is_finite() {
+                        let normalized = |millis: f64| {
+                            Finite::wrap(
+                                (millis / original_end * available)
+                                    .clamp(-f64::MAX / 4., f64::MAX / 4.),
+                            )
+                        };
+                        timing.start_delay = normalized(*timing.start_delay);
+                        timing.end_delay = normalized(*timing.end_delay);
+                        (available - *timing.start_delay - *timing.end_delay).max(0.)
+                    } else {
+                        0.
+                    }
+                };
+                timing.iteration_duration = IterationDurationOrAuto::Duration(
+                    if timing.iteration_count > 0. && !animation.has_reversed_range() {
+                        active / timing.iteration_count
+                    } else {
+                        0.
+                    },
+                );
+                return timing;
+            }
+
             // Only the relative duration matters on a finite progress timeline.
             // Keep the specified value intact when switching back to time.
-            if timing.iteration_count.is_infinite() {
+            if timing.iteration_count.is_infinite() || animation.has_reversed_range() {
                 timing.iteration_duration = IterationDurationOrAuto::Duration(0.);
             } else if matches!(timing.iteration_duration, IterationDurationOrAuto::Auto)
                 || timing.iteration_duration.computed_value().is_infinite()
@@ -242,6 +307,15 @@ impl AnimationEffect {
         ComputedTime::UnrestrictedDouble(time)
     }
 
+    pub(crate) fn scroll_time_base(&self) -> f64 {
+        let timing = self.resolved_timing();
+        if timing.start_fraction.is_some() || timing.end_fraction.is_some() {
+            1000.
+        } else {
+            timing.end_time()
+        }
+    }
+
     pub(crate) fn end_time(&self) -> f64 {
         self.resolved_timing().end_time()
     }
@@ -255,6 +329,8 @@ impl AnimationEffect {
             specified_timing_properties: DomRefCell::new(SpecifiedTimingProperties {
                 start_delay: Default::default(),
                 end_delay: Default::default(),
+                start_fraction: None,
+                end_fraction: None,
                 fill_mode: FillMode::Auto,
                 iteration_count: 1.,
                 iteration_start: Default::default(),
@@ -272,7 +348,7 @@ impl AnimationEffect {
     /// <https://drafts.csswg.org/web-animations-1/#update-the-timing-properties-of-an-animation-effect>
     pub(crate) fn update_the_timing_properties(
         &self,
-        input: &OptionalEffectTiming,
+        input: &OptionalEffectTiming<crate::DomTypeHolder>,
     ) -> Fallible<()> {
         // Step 1. If the iterationStart member of input exists and is less than zero,
         // throw a TypeError and abort this procedure.
@@ -355,15 +431,17 @@ impl AnimationEffect {
         };
 
         // Step 5. Assign each member that exists in input to the corresponding timing property of effect as follows:
-        // delay → start delay
+        // Validate both delays before committing any timing changes.
+        let start = input.delay.as_ref().map(parse_delay).transpose()?;
+        let end = input.endDelay.as_ref().map(parse_delay).transpose()?;
         let mut specified_timing_properties = self.specified_timing_properties.borrow_mut();
-        if let Some(start_delay) = input.delay {
-            specified_timing_properties.start_delay = start_delay;
+        if let Some((time, fraction)) = start {
+            specified_timing_properties.start_delay = time;
+            specified_timing_properties.start_fraction = fraction;
         }
-
-        // endDelay → end delay
-        if let Some(end_delay) = input.endDelay {
-            specified_timing_properties.end_delay = end_delay;
+        if let Some((time, fraction)) = end {
+            specified_timing_properties.end_delay = time;
+            specified_timing_properties.end_fraction = fraction;
         }
 
         // fill → fill mode
@@ -401,18 +479,18 @@ impl AnimationEffect {
 
 impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
     /// <https://drafts.csswg.org/web-animations-1/#dom-animationeffect-gettiming>
-    fn GetTiming(&self) -> EffectTiming {
+    fn GetTiming(&self) -> EffectTiming<crate::DomTypeHolder> {
         // > Returns the specified timing properties for this animation effect.
         let specified_timing_properties = self.specified_timing_properties.borrow();
         EffectTiming {
-            delay: specified_timing_properties.start_delay,
+            delay: Some(Delay::Double(specified_timing_properties.start_delay)),
             direction: specified_timing_properties.playback_direction,
             duration: specified_timing_properties.iteration_duration.into(),
             easing: specified_timing_properties
                 .easing_function
                 .to_css_string()
                 .into(),
-            endDelay: specified_timing_properties.end_delay,
+            endDelay: Some(Delay::Double(specified_timing_properties.end_delay)),
             fill: specified_timing_properties.fill_mode,
             iterationStart: specified_timing_properties.iteration_start,
             iterations: specified_timing_properties.iteration_count,
@@ -453,14 +531,14 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
         let end = specified_timing_properties.end_time();
         let active = specified_timing_properties.active_duration();
         let mut result = ComputedEffectTiming {
-            delay: specified_timing_properties.start_delay,
+            delay: self.specified_timing_properties.borrow().start_delay,
             direction: specified_timing_properties.playback_direction,
             duration: None,
             easing: specified_timing_properties
                 .easing_function
                 .to_css_string()
                 .into(),
-            endDelay: specified_timing_properties.end_delay,
+            endDelay: self.specified_timing_properties.borrow().end_delay,
             fill: computed_fill_mode,
             iterationStart: specified_timing_properties.iteration_start,
             iterations: specified_timing_properties.iteration_count,
@@ -480,7 +558,11 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animationeffect-updatetiming>
-    fn UpdateTiming(&self, cx: &mut JSContext, timing: &OptionalEffectTiming) -> Fallible<()> {
+    fn UpdateTiming(
+        &self,
+        cx: &mut JSContext,
+        timing: &OptionalEffectTiming<crate::DomTypeHolder>,
+    ) -> Fallible<()> {
         // > Updates the specified timing properties of this animation effect by performing the procedure
         // > to update the timing properties of an animation effect passing the timing parameter as input.
         let scroll_animation = self
@@ -492,7 +574,7 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
                 c"Scroll-linked animations require finite iterations".to_owned(),
             ));
         }
-        let previous_end = scroll_animation.as_ref().map(|_| self.end_time());
+        let previous_end = scroll_animation.as_ref().map(|_| self.scroll_time_base());
         self.update_the_timing_properties(timing)?;
         if let (Some(animation), Some(end)) = (scroll_animation, previous_end) {
             animation.rescale_scroll_times(end);

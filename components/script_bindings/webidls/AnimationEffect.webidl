@@ -12,8 +12,8 @@ interface AnimationEffect {
 
 // https://drafts.csswg.org/web-animations-1/#the-effecttiming-dictionaries
 dictionary EffectTiming {
-  double                             delay = 0;
-  double                             endDelay = 0;
+  (double or CSSNumericValue)        delay;
+  (double or CSSNumericValue)        endDelay;
   FillMode                           fill = "auto";
   double                             iterationStart = 0.0;
   unrestricted double                iterations = 1.0;
@@ -23,8 +23,8 @@ dictionary EffectTiming {
 };
 
 dictionary OptionalEffectTiming {
-  double                             delay;
-  double                             endDelay;
+  (double or CSSNumericValue)        delay;
+  (double or CSSNumericValue)        endDelay;
   FillMode                           fill;
   double                             iterationStart;
   unrestricted double                iterations;

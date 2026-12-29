@@ -7,6 +7,7 @@ use std::ops::ControlFlow;
 use std::ptr::NonNull;
 use std::sync::LazyLock;
 
+use crate::dom::bindings::codegen::UnionTypes::UnrestrictedDoubleOrKeyframeEffectOptions;
 use cssparser::Parser;
 use dom_struct::dom_struct;
 use js::context::JSContext;
@@ -25,7 +26,6 @@ use script_bindings::codegen::GenericBindings::KeyframeEffectBinding::{
     BaseKeyframe, BasePropertyIndexedKeyframe, CompositeOperation, CompositeOperationOrAuto,
 };
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
-use script_bindings::codegen::GenericUnionTypes::UnrestrictedDoubleOrKeyframeEffectOptions;
 use script_bindings::codegen::GenericUnionTypes::{
     CompositeOperationOrAutoOrCompositeOperationOrAutoSequence as Composites,
     StringOrStringSequence as Strings,
@@ -361,8 +361,8 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
                 effect.SetPseudoElement(cx, options.pseudoElement)?;
                 let timing = options.parent;
                 OptionalEffectTiming {
-                    delay: Some(timing.delay),
-                    endDelay: Some(timing.endDelay),
+                    delay: timing.delay,
+                    endDelay: timing.endDelay,
                     iterations: Some(timing.iterations),
                     iterationStart: Some(timing.iterationStart),
                     fill: Some(timing.fill),
