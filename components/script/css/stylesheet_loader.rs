@@ -38,7 +38,6 @@ use crate::dom::document::Document;
 use crate::dom::element::Element;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmllinkelement::{HTMLLinkElement, RequestGenerationId};
 use crate::dom::node::NodeTraits;
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
@@ -97,7 +96,7 @@ struct StylesheetContext {
     /// it in the `Document`'s script-blocking stylesheet set.
     id: StylesheetContextId,
     /// The element that initiated the request.
-    element: Trusted<HTMLElement>,
+    element: Trusted<Element>,
     source: StylesheetContextSource,
     media: Arc<Locked<MediaList>>,
     url: ServoUrl,
@@ -194,8 +193,8 @@ impl StylesheetContext {
         ))
     }
 
-    fn contributes_to_the_styling_processing_model(&self, element: &HTMLElement) -> bool {
-        if !element.upcast::<Element>().is_connected() {
+    fn contributes_to_the_styling_processing_model(&self, element: &Element) -> bool {
+        if !element.is_connected() {
             return false;
         }
 
@@ -216,7 +215,7 @@ impl StylesheetContext {
     /// <https://html.spec.whatwg.org/multipage/#contributes-a-script-blocking-style-sheet>
     fn contributes_a_script_blocking_style_sheet(
         &self,
-        element: &HTMLElement,
+        element: &Element,
         owner: &dyn StylesheetOwner,
         document: &Document,
     ) -> bool {
@@ -264,7 +263,6 @@ impl StylesheetContext {
         let element = self.element.root();
         let document = self.document.root();
         let owner = element
-            .upcast::<Element>()
             .as_stylesheet_owner()
             .expect("Stylesheet not loaded by <style> or <link> element!");
 
@@ -452,18 +450,18 @@ impl FetchResponseListener for StylesheetContext {
 impl ResourceTimingListener for StylesheetContext {
     fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
         let initiator_type =
-            InitiatorType::LocalName(self.element.root().upcast::<Element>().local_name().clone());
+            InitiatorType::LocalName(self.element.root().local_name().clone());
         (initiator_type, self.url.clone())
     }
 }
 
 pub(crate) enum ElementStylesheetLoader<'a> {
-    Synchronous { element: &'a HTMLElement },
+    Synchronous { element: &'a Element },
     Asynchronous(AsynchronousStylesheetLoader),
 }
 
 impl<'a> ElementStylesheetLoader<'a> {
-    pub(crate) fn new(element: &'a HTMLElement) -> Self {
+    pub(crate) fn new(element: &'a Element) -> Self {
         ElementStylesheetLoader::Synchronous { element }
     }
 }
@@ -471,7 +469,7 @@ impl<'a> ElementStylesheetLoader<'a> {
 impl ElementStylesheetLoader<'_> {
     pub(crate) fn load_with_element(
         cx: &mut JSContext,
-        element: &HTMLElement,
+        element: &Element,
         source: StylesheetContextSource,
         media: Arc<Locked<MediaList>>,
         url: ServoUrl,
@@ -502,7 +500,6 @@ impl ElementStylesheetLoader<'_> {
         };
 
         let owner = element
-            .upcast::<Element>()
             .as_stylesheet_owner()
             .expect("Stylesheet not loaded by <style> or <link> element!");
         let referrer_policy = owner.referrer_policy(cx);
@@ -547,7 +544,7 @@ impl ElementStylesheetLoader<'_> {
     fn parse(
         self,
         listener: StylesheetContext,
-        element: &HTMLElement,
+        element: &Element,
         document: &Document,
         cx: &mut js::context::JSContext,
     ) {
@@ -682,12 +679,12 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
 }
 
 pub(crate) struct AsynchronousStylesheetLoader {
-    element: Trusted<HTMLElement>,
+    element: Trusted<Element>,
     task_source: SendableTaskSource,
 }
 
 impl AsynchronousStylesheetLoader {
-    pub(crate) fn new(element: &HTMLElement) -> Self {
+    pub(crate) fn new(element: &Element) -> Self {
         let window = element.owner_window();
         Self {
             element: Trusted::new(element),

@@ -171,6 +171,7 @@ use crate::dom::html::htmlscriptelement::HTMLScriptElement;
 use crate::dom::html::htmlselectelement::HTMLSelectElement;
 use crate::dom::html::htmlslotelement::{HTMLSlotElement, Slottable};
 use crate::dom::html::htmlstyleelement::HTMLStyleElement;
+use crate::dom::svg::svgstyleelement::SVGStyleElement;
 use crate::dom::html::htmltablecellelement::HTMLTableCellElement;
 use crate::dom::html::htmltablecolelement::HTMLTableColElement;
 use crate::dom::html::htmltableelement::HTMLTableElement;
@@ -6172,7 +6173,23 @@ impl Element {
         }
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#matches-the-environment>
+    pub(crate) fn media_attribute_matches_media_environment(&self) -> bool {
+        // A string matches the environment of the user if it is the empty string,
+        // a string consisting of only ASCII whitespace, or is a media query list that
+        // matches the user's environment according to the definitions given in Media Queries. [MQ]
+        self
+            .get_attribute_string_ref(&local_name!("media"))
+            .is_none_or(|media| {
+                let media = media.as_attr_ref();
+                crate::dom::medialist::MediaList::matches_environment(&self.owner_document(), &media.value())
+            })
+    }
+
     pub(crate) fn as_stylesheet_owner(&self) -> Option<&dyn StylesheetOwner> {
+        if let Some(s) = self.downcast::<SVGStyleElement>() {
+            return Some(s as &dyn StylesheetOwner);
+        }
         if let Some(s) = self.downcast::<HTMLStyleElement>() {
             return Some(s as &dyn StylesheetOwner);
         }

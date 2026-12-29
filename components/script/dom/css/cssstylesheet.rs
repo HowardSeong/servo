@@ -38,7 +38,8 @@ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::document::Document;
 use crate::dom::element::Element;
-use crate::dom::html::htmlstyleelement::HTMLStyleElement;
+use crate::dom::html::htmlstyleelement::{HTMLStyleElement, StyleBlockOwner};
+use crate::dom::svg::svgstyleelement::SVGStyleElement;
 use crate::dom::medialist::MediaList;
 use crate::dom::node::NodeTraits;
 use crate::dom::promise::RootedPromise;
@@ -271,6 +272,10 @@ impl CSSStyleSheet {
             return;
         };
 
+        if let Some(style) = node.downcast::<SVGStyleElement>() {
+            style.will_modify_stylesheet(no_gc);
+            return;
+        }
         let Some(node) = node.downcast::<HTMLStyleElement>() else {
             return;
         };

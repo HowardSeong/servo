@@ -39,6 +39,7 @@ pub(crate) mod svgradialgradientelement;
 pub(crate) mod svgrectelement;
 pub(crate) mod svgstopelement;
 pub(crate) mod svgsvgelement;
+pub(crate) mod svgstyleelement;
 pub(crate) mod svgsymbolelement;
 pub(crate) mod svgtextcontentelement;
 pub(crate) mod svgtextelement;
