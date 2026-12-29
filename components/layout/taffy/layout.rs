@@ -75,6 +75,8 @@ fn with_independent_formatting_context<T>(
 struct TaffyContainerContext<'a> {
     measuring_inline: bool,
     subgrid: Option<&'a Subgrid>,
+    placement_only: bool,
+    placed: Vec<Option<taffy::DetailedGridItemsInfo>>,
     contributions: Vec<super::contributions::Contribution>,
     source_child_nodes: &'a [ArcRefCell<TaffyItemBox>],
     layout_context: &'a LayoutContext<'a>,
@@ -89,6 +91,119 @@ struct TaffyContainerContext<'a> {
 }
 
 impl TaffyContainerContext<'_> {
+    // Ask Taffy for actual source-order placements before appending any
+    // measurement items. No descendant layout or fragment mutation is needed.
+    fn placement_pass(
+        &self,
+        grid: &TaffyContainer,
+        inherited: Option<&Subgrid>,
+        input: taffy::LayoutInput,
+    ) -> Option<taffy::DetailedGridInfo<Atom>> {
+        let mut pass = TaffyContainerContext {
+            measuring_inline: self.measuring_inline,
+            subgrid: inherited,
+            layout_context: self.layout_context,
+            positioning_context: &mut PositioningContext::default(),
+            content_box_size_override: self.content_box_size_override,
+            style: &grid.style,
+            fragment_flags: grid.fragment_flags,
+            placement_only: true,
+            placed: Vec::new(),
+            contributions: Vec::new(),
+            source_child_nodes: &grid.children,
+            specific_layout_info: None,
+            child_specific_layout_infos: Vec::new(),
+        };
+        taffy::compute_grid_layout(
+            &mut pass,
+            DUMMY_NODE_ID,
+            taffy::LayoutInput {
+                run_mode: RunMode::PerformLayout,
+                ..input
+            },
+        );
+        let Some(SpecificLayoutInfo::Grid(info)) = pass.specific_layout_info else {
+            return None;
+        };
+        if info.info.columns.negative_implicit_tracks != 0
+            || info.info.rows.negative_implicit_tracks != 0
+            || info
+                .info
+                .items
+                .iter()
+                .any(|area| area.column_end > i16::MAX as u16 || area.row_end > i16::MAX as u16)
+        {
+            return None;
+        }
+        Some(info.info)
+    }
+
+    fn collect_contributions(&mut self, grid: &TaffyContainer, input: taffy::LayoutInput) {
+        if self.style.writing_mode.is_vertical()
+            || !self.style.writing_mode.is_bidi_ltr()
+            || !grid
+                .children
+                .iter()
+                .any(|node| Subgrid::applies(&node.borrow().style))
+        {
+            return;
+        }
+        let Some(parent) = self.placement_pass(grid, self.subgrid, input) else {
+            return;
+        };
+        let mut areas = parent.items.iter();
+        let gap = taffy::GridContainerStyle::gap(
+            &taffy::LayoutGridContainer::get_grid_container_style(self, DUMMY_NODE_ID),
+        );
+        for (owner, node) in grid.children.iter().enumerate() {
+            let child = node.borrow();
+            let TaffyItemBoxInner::InFlowBox(context) = &child.taffy_level_box else {
+                self.placed.push(None);
+                continue;
+            };
+            let Some(area) = areas.next() else {
+                self.contributions.clear();
+                self.placed.clear();
+                return;
+            };
+            self.placed.push(Some(area.clone()));
+            let Some(sub) = context.grid_container() else {
+                continue;
+            };
+            let Some(tracks) = Subgrid::resolve(
+                &parent,
+                area,
+                &taffy::Layout::default(),
+                &child.style,
+                self.style.writing_mode,
+            ) else {
+                continue;
+            };
+            let Some(local) = self.placement_pass(
+                sub,
+                Some(&tracks),
+                taffy::LayoutInput {
+                    known_dimensions: taffy::Size::NONE,
+                    parent_size: taffy::Size::NONE,
+                    available_space: taffy::Size::MAX_CONTENT,
+                    ..input
+                },
+            ) else {
+                continue;
+            };
+            let before = self.contributions.len();
+            if sub
+                .project_items(owner, node, gap, area, &local, &mut self.contributions)
+                .is_none()
+            {
+                self.contributions.truncate(before);
+            }
+        }
+        if self.contributions.is_empty() {
+            self.placed.clear();
+        }
+    }
+
     fn vertical_tracks(&self) -> bool {
         self.subgrid.is_some() && self.style.writing_mode.is_vertical()
     }
@@ -230,6 +345,9 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
     }
 
     fn set_unrounded_layout(&mut self, node_id: taffy::NodeId, layout: &taffy::Layout) {
+        if self.placement_only {
+            return;
+        }
         let id = usize::from(node_id);
         if let Some(node) = self.source_child_nodes.get(id) {
             node.borrow_mut().taffy_layout = *layout;
@@ -254,6 +372,9 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
         node_id: taffy::NodeId,
         inputs: taffy::LayoutInput,
     ) -> taffy::LayoutOutput {
+        if self.placement_only {
+            return taffy::LayoutOutput::DEFAULT;
+        }
         let id = usize::from(node_id);
         let node = if let Some(node) = self.source_child_nodes.get(id) {
             node
@@ -287,7 +408,9 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
         let mut child = node.borrow_mut();
         let child = &mut *child;
 
-        let orthogonal = self.vertical_tracks() && !child.style.writing_mode.is_vertical();
+        // Intrinsic sizes returned by an independent formatting context are
+        // logical, even when the item is measured on behalf of a subgrid.
+        let orthogonal = self.vertical_tracks() != child.style.writing_mode.is_vertical();
         let inputs = if orthogonal {
             inputs.transpose()
         } else {
@@ -539,6 +662,7 @@ impl taffy::LayoutGridContainer for TaffyContainerContext<'_> {
         let stylo_style = AtomicRef::map(child, |c| &*c.style);
         let mut wrapper = TaffyStyloStyle::new(stylo_style, fragment_flags);
         wrapper.vertical_mode = self.vertical_tracks().then_some(self.style.writing_mode);
+        wrapper.placed = self.placed.get(id).and_then(Option::as_ref);
         wrapper.contribution = contribution;
         wrapper
     }
@@ -607,12 +731,15 @@ impl ComputeInlineContentSizes for TaffyContainer {
             content_box_size_override: containing_block,
             style,
             fragment_flags: self.fragment_flags,
-            contributions: self.contributions(),
+            placement_only: false,
+            placed: Vec::new(),
+            contributions: Vec::new(),
             source_child_nodes: &self.children,
             specific_layout_info: None,
             child_specific_layout_infos: vec![None; self.children.len()],
         };
 
+        grid_context.collect_contributions(self, max_content_inputs);
         let (max_content_output, min_content_output) = match style.get_display().inside() {
             DisplayInside::Grid => {
                 let max_content_output = taffy::compute_grid_layout(
@@ -668,7 +795,9 @@ impl TaffyContainer {
             content_box_size_override,
             style: content_box_size_override.style,
             fragment_flags: self.fragment_flags,
-            contributions: self.contributions(),
+            placement_only: false,
+            placed: Vec::new(),
+            contributions: Vec::new(),
             source_child_nodes: &self.children,
             specific_layout_info: None,
             child_specific_layout_infos: vec![None; self.children.len()],
@@ -723,6 +852,7 @@ impl TaffyContainer {
             },
         };
 
+        container_ctx.collect_contributions(self, layout_input);
         let output = match container_ctx.style.get_display().inside() {
             DisplayInside::Grid => {
                 taffy::compute_grid_layout(&mut container_ctx, DUMMY_NODE_ID, layout_input)

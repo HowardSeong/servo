@@ -22,6 +22,7 @@ pub struct TaffyStyloStyle<'grid, T: Deref<Target = ComputedValues>> {
     pub style: T,
     pub vertical_mode: Option<style::logical_geometry::WritingMode>,
     pub measuring_inline: bool,
+    pub placed: Option<&'grid taffy::DetailedGridItemsInfo>,
     pub contribution: Option<&'grid crate::taffy::contributions::Contribution>,
     pub subgrid: Option<&'grid crate::taffy::subgrid::Subgrid>,
     pub fragment_flags: FragmentFlags,
@@ -51,6 +52,7 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<'_, T> {
             subgrid: None,
             vertical_mode: None,
             measuring_inline: false,
+            placed: None,
             contribution: None,
             fragment_flags,
         }
@@ -494,6 +496,13 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
 impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle<'_, T> {
     #[inline]
     fn grid_row(&self) -> taffy::Line<taffy::GridPlacement<Atom>> {
+        if let Some(area) = self.placed {
+            return taffy::Line {
+                start: taffy::style_helpers::line(area.row_start as i16),
+                end: taffy::style_helpers::line(area.row_end as i16),
+            };
+        }
+
         if let Some(item) = self.contribution {
             return taffy::Line {
                 start: taffy::style_helpers::line(item.row.start),
@@ -509,6 +518,13 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle
 
     #[inline]
     fn grid_column(&self) -> taffy::Line<taffy::GridPlacement<Atom>> {
+        if let Some(area) = self.placed {
+            return taffy::Line {
+                start: taffy::style_helpers::line(area.column_start as i16),
+                end: taffy::style_helpers::line(area.column_end as i16),
+            };
+        }
+
         if let Some(item) = self.contribution {
             return taffy::Line {
                 start: taffy::style_helpers::line(item.column.start),
