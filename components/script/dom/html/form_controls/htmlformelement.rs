@@ -25,6 +25,7 @@ use script_bindings::dom::UnrootedDom;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::match_domstring_ascii;
 use script_bindings::reflector::DomObject;
+use script_bindings::weakref::WeakRef;
 use servo_constellation_traits::{LoadData, LoadOrigin, NavigationHistoryBehavior};
 use style::attr::AttrValue;
 use style::str::split_html_space_chars;
@@ -42,8 +43,6 @@ use crate::dom::bindings::codegen::Bindings::HTMLInputElementBinding::HTMLInputE
 use crate::dom::bindings::codegen::Bindings::HTMLOrSVGOrMathMLElementBinding::FocusOptions;
 use crate::dom::bindings::codegen::Bindings::HTMLTextAreaElementBinding::HTMLTextAreaElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::{NodeConstants, NodeMethods};
-use crate::dom::bindings::codegen::Bindings::NodeListBinding::NodeListMethods;
-use crate::dom::bindings::codegen::Bindings::RadioNodeListBinding::RadioNodeListMethods;
 use crate::dom::bindings::codegen::UnionTypes::RadioNodeListOrElement;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::inheritance::{Castable, ElementTypeId, HTMLElementTypeId, NodeTypeId};
@@ -83,8 +82,10 @@ use crate::dom::html::links::relations::{
 };
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{MoveContext, Node, NodeFlags, NodeTraits, UnbindContext, VecPreOrderInsertionHelper};
-use crate::dom::nodelist::{NodeList, RadioListMode};
+use crate::dom::node::{
+    MoveContext, Node, NodeFlags, NodeTraits, UnbindContext, VecPreOrderInsertionHelper,
+};
+use crate::dom::nodelist::{NodeListType, RadioList, RadioListMode};
 use crate::dom::radionodelist::RadioNodeList;
 use crate::dom::submitevent::SubmitEvent;
 use crate::dom::types::{DocumentFragment, HTMLIFrameElement};
@@ -102,6 +103,10 @@ pub(crate) struct HTMLFormElement {
     constructing_entry_list: Cell<bool>,
     elements: DomOnceCell<HTMLFormControlsCollection>,
     controls: DomRefCell<Vec<Dom<Element>>>,
+    /// Live named collections are shared by form[name] and form.elements.
+    /// Keep only weak references so transient group names can be collected.
+    radio_lists:
+        DomRefCell<HashMapTracedValues<(Atom, bool), WeakRef<RadioNodeList>, FxBuildHasher>>,
 
     /// It is safe to use FxBuildHasher here as `Atom` is in the string_cache.
     #[expect(clippy::type_complexity)]
@@ -139,6 +144,7 @@ impl HTMLFormElement {
             constructing_entry_list: Cell::new(false),
             elements: Default::default(),
             controls: DomRefCell::new(Vec::new()),
+            radio_lists: DomRefCell::new(HashMapTracedValues::new_fx()),
             past_names_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             current_name_generation: Cell::new(0),
             firing_submission_events: Cell::new(false),
@@ -161,6 +167,29 @@ impl HTMLFormElement {
             document,
             proto,
         )
+    }
+
+    pub(crate) fn radio_list(
+        &self,
+        cx: &mut JSContext,
+        mode: RadioListMode,
+        name: &Atom,
+    ) -> DomRoot<RadioNodeList> {
+        let key = (name.clone(), matches!(mode, RadioListMode::Images));
+        if let Some(list) = self.radio_lists.borrow().get(&key).and_then(WeakRef::root) {
+            return list;
+        }
+        let list = RadioNodeList::new(
+            cx,
+            &self.owner_window(),
+            NodeListType::Radio(RadioList::new(self, mode, name.clone())),
+        );
+        let mut lists = self.radio_lists.borrow_mut();
+        if lists.0.len() == lists.0.capacity() {
+            lists.0.retain(|_, list| list.is_alive());
+        }
+        lists.insert(key, WeakRef::new(&*list));
+        list
     }
 
     fn filter_for_radio_list(mode: RadioListMode, child: &Element, name: &Atom) -> bool {
@@ -497,55 +526,39 @@ impl HTMLFormElementMethods<crate::DomTypeHolder> for HTMLFormElement {
 
     /// <https://html.spec.whatwg.org/multipage/#the-form-element%3Adetermine-the-value-of-a-named-property>
     fn NamedGetter(&self, cx: &mut JSContext, name: DOMString) -> Option<RadioNodeListOrElement> {
-        let window = self.owner_window();
-
         let name = Atom::from(name);
-
-        // Step 1
-        let mut candidates =
-            RadioNodeList::new_controls_except_image_inputs(cx, &window, self, &name);
-        let mut candidates_length = candidates.Length(cx);
-
-        // Step 2
-        if candidates_length == 0 {
-            candidates = RadioNodeList::new_images(cx, &window, self, &name);
-            candidates_length = candidates.Length(cx);
+        // Stop at the second match. Built-in property lookups usually miss
+        // and should not allocate two temporary JS collections.
+        for mode in [
+            RadioListMode::ControlsExceptImageInputs,
+            RadioListMode::Images,
+        ] {
+            let first = {
+                let controls = self.controls.borrow();
+                let mut matches = controls
+                    .iter()
+                    .filter(|element| Self::filter_for_radio_list(mode, element, &name));
+                let Some(first) = matches.next() else {
+                    continue;
+                };
+                matches.next().is_none().then(|| first.as_rooted())
+            };
+            let Some(element) = first else {
+                return Some(RadioNodeListOrElement::RadioNodeList(
+                    self.radio_list(cx, mode, &name),
+                ));
+            };
+            let generation = self.current_name_generation.get() + 1;
+            self.past_names_map
+                .safe_borrow_mut(cx.no_gc())
+                .insert(name, (Dom::from_ref(&element), NoTrace(generation)));
+            self.current_name_generation.set(generation);
+            return Some(RadioNodeListOrElement::Element(element));
         }
-
-        let mut past_names_map = self.past_names_map.safe_borrow_mut(cx.no_gc());
-
-        // Step 3
-        if candidates_length == 0 {
-            if past_names_map.contains_key(&name) {
-                return Some(RadioNodeListOrElement::Element(DomRoot::from_ref(
-                    &*past_names_map.get(&name).unwrap().0,
-                )));
-            }
-            return None;
-        }
-
-        // Step 4
-        if candidates_length > 1 {
-            return Some(RadioNodeListOrElement::RadioNodeList(candidates));
-        }
-
-        // Step 5
-        // candidates_length is 1, so we can unwrap item 0
-        let element_node = candidates.upcast::<NodeList>().Item(cx, 0).unwrap();
-        past_names_map.insert(
-            name,
-            (
-                Dom::from_ref(element_node.downcast::<Element>().unwrap()),
-                NoTrace(self.current_name_generation.get() + 1),
-            ),
-        );
-        self.current_name_generation
-            .set(self.current_name_generation.get() + 1);
-
-        // Step 6
-        Some(RadioNodeListOrElement::Element(DomRoot::from_ref(
-            element_node.downcast::<Element>().unwrap(),
-        )))
+        self.past_names_map
+            .borrow()
+            .get(&name)
+            .map(|(element, _)| RadioNodeListOrElement::Element(element.as_rooted()))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-a-rel>

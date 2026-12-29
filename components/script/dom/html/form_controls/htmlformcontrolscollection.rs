@@ -12,14 +12,13 @@ use crate::dom::bindings::codegen::Bindings::HTMLFormControlsCollectionBinding::
 use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, NodeMethods};
 use crate::dom::bindings::codegen::UnionTypes::RadioNodeListOrElement;
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::element::Element;
 use crate::dom::html::htmlcollection::{CollectionFilter, HTMLCollection};
 use crate::dom::html::htmlformelement::HTMLFormElement;
 use crate::dom::node::Node;
-use crate::dom::radionodelist::RadioNodeList;
+use crate::dom::nodelist::RadioListMode;
 use crate::dom::types::{HTMLInputElement, HTMLSelectElement, HTMLTextAreaElement};
 use crate::dom::window::Window;
 
@@ -114,14 +113,14 @@ impl HTMLFormControlsCollectionMethods<crate::DomTypeHolder> for HTMLFormControl
             }
         }
         // Step 4-5
-        let global = self.global();
-        let window = global.as_window();
         // There is only one way to get an HTMLCollection,
         // specifically HTMLFormElement::Elements(),
         // and the collection filter excludes image inputs.
-        Some(RadioNodeListOrElement::RadioNodeList(
-            RadioNodeList::new_controls_except_image_inputs(cx, window, &self.form, &name),
-        ))
+        Some(RadioNodeListOrElement::RadioNodeList(self.form.radio_list(
+            cx,
+            RadioListMode::ControlsExceptImageInputs,
+            &name,
+        )))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-htmlformcontrolscollection-nameditem>
