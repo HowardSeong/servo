@@ -2114,6 +2114,19 @@ impl GlobalScope {
             });
     }
 
+    /// Wake a worker blocked in its event loop after Worker.terminate().
+    /// A JS interrupt alone only reaches a worker executing script.
+    pub(crate) fn wake_terminated_worker(&self, closing: &Arc<AtomicBool>) {
+        if let Some(worker) = self
+            .list_auto_close_worker
+            .borrow()
+            .iter()
+            .find(|worker| Arc::ptr_eq(&worker.closing, closing))
+        {
+            let _ = worker.control_sender.send(DedicatedWorkerControlMsg::Exit);
+        }
+    }
+
     pub(crate) fn disable_owned_worker_animation_frame_providers(&self) {
         for worker in &*self.list_auto_close_worker.borrow() {
             worker

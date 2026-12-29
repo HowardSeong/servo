@@ -344,6 +344,7 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
 
         // Step 2
         self.terminated.set(true);
+        self.global().wake_terminated_worker(&self.closing);
 
         // Step 3
         if let Some(cx) = self.context_for_interrupt.borrow().as_ref() {
