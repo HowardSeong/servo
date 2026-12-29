@@ -133,6 +133,7 @@ use crate::dom::performance::performanceentry::EntryType;
 use crate::dom::promise::RootedPromise;
 use crate::dom::readablestream::{CrossRealmTransformReadable, ReadableStream};
 use crate::dom::serviceworker::ServiceWorker;
+use crate::dom::serviceworkercontainer::ServiceWorkerContainer;
 use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::serviceworkerregistration::ServiceWorkerRegistration;
 use crate::dom::sharedworkerglobalscope::SharedWorkerGlobalScope;
@@ -202,6 +203,9 @@ pub(crate) struct GlobalScope {
 
     /// <https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-object-map>
     worker_map: DomRefCell<HashMapTracedValues<ServiceWorkerId, Dom<ServiceWorker>, FxBuildHasher>>,
+
+    /// Subscribe only while a client is waiting for a matching active worker.
+    pending_worker_ready: MutNullableDom<ServiceWorkerContainer>,
 
     /// Timers (milliseconds) used by the Console API.
     console_timers: DomRefCell<HashMap<TracedDOMString, Instant>>,
@@ -450,6 +454,7 @@ impl GlobalScope {
             registration_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             indexeddb: Default::default(),
             worker_map: DomRefCell::new(HashMapTracedValues::new_fx()),
+            pending_worker_ready: Default::default(),
             console_timers: DomRefCell::new(Default::default()),
             #[cfg(feature = "devtools")]
             devtools_chan,
@@ -612,6 +617,15 @@ impl GlobalScope {
         }
     }
 
+    pub(crate) fn wait_for_active_worker(&self, container: &ServiceWorkerContainer) {
+        self.pending_worker_ready.set(Some(container));
+        container.check_ready();
+    }
+
+    pub(crate) fn finish_waiting_for_active_worker(&self) -> bool {
+        self.pending_worker_ready.take().is_some()
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#update-state-algorithm>
     pub(crate) fn update_service_worker_state(
         &self,
@@ -619,6 +633,14 @@ impl GlobalScope {
         state: ServiceWorkerState,
         worker_id: ServiceWorkerId,
     ) {
+        // Same-origin clients can be waiting before they have a worker
+        // object. Ask the manager to recheck the longest matching scope.
+        if matches!(state, ServiceWorkerState::Activating | ServiceWorkerState::Activated) &&
+            let Some(container) = self.pending_worker_ready.get()
+        {
+            container.check_ready();
+        }
+
         // Step 4.1: Let objectMap be settingsObject’s service worker object map.
         // Step 4.3: Let workerObj be objectMap[worker].
         let Some(worker) = self

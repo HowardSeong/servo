@@ -45,6 +45,7 @@ use crate::dom::{RootedPromise, TracedPromise};
 pub(crate) struct ServiceWorkerContainer {
     eventtarget: EventTarget,
     controller: MutNullableDom<ServiceWorker>,
+    ready: DomRefCell<Option<TracedPromise>>,
 
     /// Pending results for
     /// <https://w3c.github.io/ServiceWorker/#algorithms>
@@ -60,6 +61,7 @@ impl ServiceWorkerContainer {
         ServiceWorkerContainer {
             eventtarget: EventTarget::new_inherited(),
             controller: Default::default(),
+            ready: Default::default(),
             pending_algorithm_results: Default::default(),
             callback: Default::default(),
         }
@@ -163,6 +165,45 @@ impl ServiceWorkerContainer {
             info.active_worker,
         );
         promise.resolve_native(cx, &*registration);
+    }
+
+    /// A pending ready promise must not consume a register/getRegistration
+    /// response, or keep a backend callback alive until a future activation.
+    pub(crate) fn check_ready(&self) {
+        let global = self.global();
+        let Some(storage_key) = global.obtain_storage_key() else {
+            return;
+        };
+        let listener = Trusted::new(self);
+        let source = global.task_manager().dom_manipulation_task_source().to_sendable();
+        let callback = GenericCallback::new(move |message| {
+            let Ok(ServiceWorkerAlgorithmResult::MatchServiceWorkerRegistration(Some(info))) = message else {
+                return;
+            };
+            if info.active_worker.is_none() {
+                return;
+            }
+            let listener = listener.clone();
+            source.queue(task!(resolve_service_worker_ready: move |cx| {
+                let container = listener.root();
+                let global = container.global();
+                if !global.finish_waiting_for_active_worker() {
+                    return;
+                }
+                let promise = container.ready.borrow().as_ref().unwrap().root(cx);
+                container.handle_match_registration_result(cx, Some(info), &promise);
+            }));
+        }).expect("Could not create ready callback");
+        let algorithm = ServiceWorkerAlgorithm::MatchServiceWorkerRegistration {
+            client_url: global.creation_url(),
+            storage_key,
+            result_handler: callback,
+        };
+        if global.script_to_constellation_chan()
+            .send(ScriptToConstellationMessage::ServiceWorkerAlgorithm(algorithm)).is_err()
+        {
+            warn!("Could not check service worker readiness");
+        }
     }
 
     fn handle_algorithm_result(&self, cx: &mut JSContext, result: ServiceWorkerAlgorithmResult) {
@@ -461,6 +502,18 @@ impl ServiceWorkerContainer {
 }
 
 impl ServiceWorkerContainerMethods<crate::DomTypeHolder> for ServiceWorkerContainer {
+    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkercontainer-ready>
+    fn Ready(&self, cx: &mut JSContext) -> RootedPromise {
+        if let Some(promise) = self.ready.borrow().as_ref() {
+            return promise.root(cx);
+        }
+        let global = self.global();
+        let promise = Promise::new(cx, &global);
+        *self.ready.borrow_mut() = Some(promise.to_traced());
+        global.wait_for_active_worker(self);
+        promise
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#service-worker-container-controller-attribute>
     fn GetController(&self) -> Option<DomRoot<ServiceWorker>> {
         None
