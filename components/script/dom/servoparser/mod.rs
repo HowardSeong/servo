@@ -66,6 +66,7 @@ use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::settings_stack::is_execution_stack_empty;
 use crate::dom::bindings::str::{DOMString, USVString};
+use crate::dom::cdatasection::CDATASection;
 use crate::dom::characterdata::CharacterData;
 use crate::dom::comment::Comment;
 use crate::dom::csp::parse_csp_list_from_metadata;
@@ -1810,7 +1811,8 @@ fn insert(
             let text = reference_child
                 .and_then(Node::GetPreviousSibling)
                 .or_else(|| parent.GetLastChild())
-                .and_then(DomRoot::downcast::<Text>);
+                .and_then(DomRoot::downcast::<Text>)
+                .filter(|text| !text.is::<CDATASection>());
 
             if let Some(text) = text {
                 text.upcast::<CharacterData>().append_data(cx, &t);
@@ -1839,6 +1841,14 @@ pub(crate) struct Sink {
 }
 
 impl Sink {
+    #[expect(unsafe_code)]
+    fn create_cdata(&self, text: StrTendril) -> Dom<Node> {
+        // Like create_comment, this runs synchronously on the parser thread.
+        let mut cx = unsafe { temp_cx() };
+        let section = CDATASection::new(&mut cx, String::from(text).into(), &self.document);
+        Dom::from_ref(section.upcast())
+    }
+
     fn same_tree(&self, x: &Dom<Node>, y: &Dom<Node>) -> bool {
         let x = x.downcast::<Element>().expect("Element node expected");
         let y = y.downcast::<Element>().expect("Element node expected");

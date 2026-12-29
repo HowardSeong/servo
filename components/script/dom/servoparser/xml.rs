@@ -39,7 +39,8 @@ impl Tokenizer {
             custom_element_reaction_stack: document.custom_element_reaction_stack(),
         };
 
-        let tb = XmlTreeBuilder::new(sink, Default::default());
+        let mut tb = XmlTreeBuilder::new(sink, Default::default());
+        tb.create_cdata = Some(Sink::create_cdata);
         let tok = XmlTokenizer::new(tb, Default::default());
 
         Tokenizer { inner: tok }
