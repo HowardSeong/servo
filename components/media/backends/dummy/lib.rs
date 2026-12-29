@@ -114,6 +114,10 @@ impl Backend for DummyBackend {
         WebRtcController::new::<Self>(signaller)
     }
 
+    fn supports_media_playback(&self) -> bool {
+        false
+    }
+
     fn can_play_type(&self, _media_type: &str) -> SupportsMediaType {
         SupportsMediaType::No
     }

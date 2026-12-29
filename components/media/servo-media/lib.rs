@@ -68,6 +68,11 @@ pub trait Backend: Send + Sync {
         options: AudioContextOptions,
     ) -> Result<Arc<Mutex<AudioContext>>, AudioSinkError>;
     fn create_webrtc(&self, signaller: Box<dyn WebRtcSignaller>) -> WebRtcController;
+    /// Whether the backend can drive the media element's player events.
+    fn supports_media_playback(&self) -> bool {
+        true
+    }
+
     fn can_play_type(&self, media_type: &str) -> SupportsMediaType;
     fn set_capture_mocking(&self, _mock: bool) {}
     /// Allow muting/unmuting the media instances associated with the given client context identifier.

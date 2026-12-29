@@ -1625,6 +1625,13 @@ impl HTMLMediaElement {
 
     /// <https://html.spec.whatwg.org/multipage/#concept-media-load-resource>
     fn resource_fetch_algorithm(&self, cx: &JSContext, resource: Resource) {
+        // A backend without a decoder never emits metadata or playback
+        // errors. Finish source selection instead of blocking window.load.
+        if !ServoMedia::get().supports_media_playback() {
+            self.resource_selection_algorithm_failure_steps(cx);
+            return;
+        }
+
         if let Err(e) = self.create_media_player(&resource) {
             error!("Create media player error {:?}", e);
             self.resource_selection_algorithm_failure_steps(cx);
