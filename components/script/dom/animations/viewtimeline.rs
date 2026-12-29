@@ -178,13 +178,20 @@ impl ViewTimeline {
     }
 
     pub(crate) fn source(&self, cx: &mut JSContext) -> Option<DomRoot<Element>> {
-        Self::source_for(cx, self.subject.as_deref()?, self.options.pseudo)
+        Self::source_for(
+            cx,
+            self.subject.as_deref()?,
+            self.options.pseudo,
+            self.timeline.Axis(),
+        )
+        .map(|source| source.element)
     }
     fn source_for(
         cx: &mut JSContext,
         subject: &Element,
         pseudo: Option<PseudoElement>,
-    ) -> Option<DomRoot<Element>> {
+        axis: ScrollAxis,
+    ) -> Option<crate::dom::scrolltimeline::ScrollSource> {
         subject.style(cx)?;
         let node = subject.upcast::<Node>();
         if !node.is_connected() {
@@ -195,15 +202,7 @@ impl ViewTimeline {
         let viewport = node.outer_svg_viewport();
         let node = viewport.as_deref().map_or(node, |svg| svg.upcast::<Node>());
         node.border_box_without_reflow()?;
-        if pseudo.is_some() && subject.establishes_scroll_container_without_reflow() {
-            return Some(DomRoot::from_ref(subject));
-        }
-        std::iter::successors(node.containing_block_node_without_reflow(), |ancestor| {
-            ancestor.containing_block_node_without_reflow()
-        })
-        .filter_map(|node| node.downcast::<Element>().map(DomRoot::from_ref))
-        .find(|element| element.establishes_scroll_container_without_reflow())
-        .or_else(|| node.owner_doc().GetScrollingElement(cx))
+        crate::dom::scrolltimeline::nearest_scroller(cx, node, pseudo.is_some(), axis)
     }
 
     pub(crate) fn measure(&self, cx: &mut JSContext) -> Option<ViewGeometry> {
@@ -221,7 +220,9 @@ impl ViewTimeline {
         axis: ScrollAxis,
         options: &ViewOptions,
     ) -> Option<ViewGeometry> {
-        let source = Self::source_for(cx, subject, options.pseudo)?;
+        let scroll = Self::source_for(cx, subject, options.pseudo, axis)?;
+        let axis = scroll.resolved.unwrap_or(axis);
+        let source = scroll.element;
         let node = source.upcast::<Node>();
         let root = node.owner_doc().GetScrollingElement(cx).as_deref() == Some(&*source);
         let style = source.style_without_reflow()?;
@@ -257,6 +258,7 @@ impl ViewTimeline {
         } else {
             (rect.origin.y, rect.size.height)
         };
+        let origin = origin + Au::from_f64_px(scroll.origin_shift);
         let (port_start, port_size) = if root {
             (
                 Au(0),

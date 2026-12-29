@@ -3432,6 +3432,13 @@ impl Window {
         // Step 6.
         // > Perform a scroll of box to position, element as the associated element and behavior as
         // > the scroll behavior.
+        let (x, y) = match element.upcast::<Node>().effective_overflow_without_reflow() {
+            Some(overflow) => (
+                if overflow.x.is_scrollable() { x } else { 0. },
+                if overflow.y.is_scrollable() { y } else { 0. },
+            ),
+            None => (x, y),
+        };
         self.perform_a_scroll(cx, x, y, scroll_id, behavior, Some(element));
     }
 

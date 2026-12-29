@@ -30,6 +30,9 @@ pub(crate) struct ScrollTimeline {
     timeline: AnimationTimeline,
     source: Option<Dom<Element>>,
     axis: ScrollAxis,
+    // A skipped single-axis container may have a different writing mode
+    // from the selected source. Keep the public logical axis unchanged.
+    resolved_axis: Option<ScrollAxis>,
 }
 
 fn css_insets(inset: ViewTimelineInset) -> Insets {
@@ -150,12 +153,100 @@ fn resolve_name(
     found
 }
 
+fn physical_axis(axis: ScrollAxis, vertical: bool) -> ScrollAxis {
+    match axis {
+        ScrollAxis::Block if vertical => ScrollAxis::X,
+        ScrollAxis::Inline if !vertical => ScrollAxis::X,
+        ScrollAxis::Block | ScrollAxis::Inline => ScrollAxis::Y,
+        _ => axis,
+    }
+}
+
+pub(crate) struct ScrollSource {
+    pub(crate) element: DomRoot<Element>,
+    pub(crate) resolved: Option<ScrollAxis>,
+    pub(crate) origin_shift: f64,
+}
+
+pub(crate) fn nearest_scroller(
+    cx: &mut JSContext,
+    node: &Node,
+    include_self: bool,
+    axis: ScrollAxis,
+) -> Option<ScrollSource> {
+    let mut origin_shift = 0.;
+    let viewport = node.owner_doc().GetScrollingElement(cx);
+    let first = if include_self {
+        Some(DomRoot::from_ref(node))
+    } else {
+        node.containing_block_node_without_reflow()
+    };
+    let mut resolved = None;
+    for ancestor in std::iter::successors(first, |ancestor| {
+        ancestor.containing_block_node_without_reflow()
+    }) {
+        let Some(element) = ancestor.downcast::<Element>() else {
+            continue;
+        };
+        if viewport.as_deref() == Some(element) {
+            break;
+        }
+        let Some(overflow) = ancestor.effective_overflow_without_reflow() else {
+            continue;
+        };
+        if !overflow.establishes_scroll_container() {
+            continue;
+        }
+        let mode = element.style_without_reflow()?.writing_mode;
+        let physical = resolved.unwrap_or(physical_axis(axis, mode.is_vertical()));
+        let scrollable = if physical == ScrollAxis::X {
+            overflow.x
+        } else {
+            overflow.y
+        };
+        if scrollable.is_scrollable() {
+            return Some(ScrollSource {
+                element: DomRoot::from_ref(element),
+                resolved,
+                origin_shift,
+            });
+        }
+        // A clipped RTL or vertical-rl scroller has a negative overflow
+        // origin. Map its descendants into the outer scroll coordinate space.
+        let horizontal = physical == ScrollAxis::X;
+        let reversed = if horizontal {
+            if mode.is_vertical() {
+                mode.is_vertical_rl()
+            } else {
+                !mode.is_bidi_ltr()
+            }
+        } else {
+            mode.is_vertical() && !mode.is_inline_tb()
+        };
+        if reversed && let Some((_, extent)) = scroll_frame(cx, &ancestor, false, horizontal) {
+            origin_shift += extent;
+        }
+        resolved = Some(physical);
+    }
+    Some(ScrollSource {
+        element: viewport?,
+        resolved,
+        origin_shift,
+    })
+}
+
 pub(crate) fn resolve(
     cx: &mut JSContext,
     owner: &Element,
     timeline: &CssTimeline,
     pseudo: Option<PseudoElement>,
-) -> Option<(DomRoot<Element>, ScrollAxis, Option<ViewOptions>)> {
+) -> Option<(
+    DomRoot<Element>,
+    ScrollAxis,
+    Option<ViewOptions>,
+    Option<ScrollAxis>,
+)> {
+    let mut resolved = None;
     let node = owner.upcast::<Node>();
     let (source, (axis, insets)) = match timeline {
         CssTimeline::Timeline(name) => resolve_name(owner, name)?,
@@ -166,12 +257,9 @@ pub(crate) fn resolve(
                 // A positioned descendant may skip a scrolling DOM parent.
                 // Use the layout containing block chain, including shadow hosts.
                 Scroller::Nearest => {
-                    std::iter::successors(node.containing_block_node_without_reflow(), |ancestor| {
-                        ancestor.containing_block_node_without_reflow()
-                    })
-                    .filter_map(|node| node.downcast::<Element>().map(DomRoot::from_ref))
-                    .find(|element| element.establishes_scroll_container_without_reflow())
-                    .or_else(|| node.owner_doc().GetScrollingElement(cx))?
+                    let source = nearest_scroller(cx, node, false, public_axis(function.axis))?;
+                    resolved = source.resolved;
+                    source.element
                 },
             };
             (source, (function.axis, None))
@@ -188,13 +276,16 @@ pub(crate) fn resolve(
         ),
         _ => return None,
     };
-    let axis = match axis {
+    Some((source, public_axis(axis), insets, resolved))
+}
+
+fn public_axis(axis: Axis) -> ScrollAxis {
+    match axis {
         Axis::X => ScrollAxis::X,
         Axis::Y => ScrollAxis::Y,
         Axis::Block => ScrollAxis::Block,
         Axis::Inline => ScrollAxis::Inline,
-    };
-    Some((source, axis, insets))
+    }
 }
 
 pub(crate) fn range_progress(offset: f64, start: f64, end: f64) -> f64 {
@@ -225,20 +316,27 @@ pub(crate) fn progress(
 }
 
 fn geometry(cx: &mut JSContext, source: &Element, axis: ScrollAxis) -> Option<(f64, f64)> {
-    let vertical = source.style(cx)?.writing_mode.is_vertical();
-    // A viewport scroller can have visible overflow. A regular element with
-    // visible overflow has no scroll timeline even if its content is larger.
+    source.style(cx)?;
     let node = source.upcast::<Node>();
     let viewport = node.owner_doc().GetScrollingElement(cx).as_deref() == Some(source);
-    if !viewport && !source.establishes_scroll_container_without_reflow() {
+    let (overflow, vertical) = if viewport {
+        let layout_api::ScrollContainerResponse::Viewport(overflow, mode) = node
+            .owner_window()
+            .scroll_container_query(cx, None, layout_api::ScrollContainerQueryFlags::empty())?
+        else {
+            return None;
+        };
+        (overflow, mode.is_vertical())
+    } else {
+        (
+            node.effective_overflow_without_reflow()?,
+            source.style_without_reflow()?.writing_mode.is_vertical(),
+        )
+    };
+    let horizontal = physical_axis(axis, vertical) == ScrollAxis::X;
+    if !(if horizontal { overflow.x } else { overflow.y }).is_scrollable() {
         return None;
     }
-    let horizontal = match axis {
-        ScrollAxis::X => true,
-        ScrollAxis::Y => false,
-        ScrollAxis::Inline => !vertical,
-        ScrollAxis::Block => vertical,
-    };
     scroll_frame(cx, node, viewport, horizontal)
 }
 
@@ -270,6 +368,7 @@ impl ScrollTimeline {
             timeline: AnimationTimeline::new_inherited(Duration::ZERO),
             source: source.map(Dom::from_ref),
             axis,
+            resolved_axis: None,
         }
     }
     pub(crate) fn new(
@@ -278,17 +377,22 @@ impl ScrollTimeline {
         proto: Option<HandleObject>,
         source: Option<&Element>,
         axis: ScrollAxis,
+        resolved_axis: Option<ScrollAxis>,
     ) -> DomRoot<Self> {
-        reflect_dom_object_with_proto(
-            cx,
-            Box::new(Self::new_inherited(source, axis)),
-            window,
-            proto,
-        )
+        let mut timeline = Self::new_inherited(source, axis);
+        timeline.resolved_axis = resolved_axis;
+        reflect_dom_object_with_proto(cx, Box::new(timeline), window, proto)
     }
 
-    pub(crate) fn matches(&self, source: &Element, axis: ScrollAxis) -> bool {
-        self.axis == axis && self.source.as_deref() == Some(source)
+    pub(crate) fn matches(
+        &self,
+        source: &Element,
+        axis: ScrollAxis,
+        resolved: Option<ScrollAxis>,
+    ) -> bool {
+        self.resolved_axis == resolved
+            && self.axis == axis
+            && self.source.as_deref() == Some(source)
     }
 
     pub(crate) fn geometry(&self, cx: &mut JSContext) -> Option<(f64, f64, Option<ViewGeometry>)> {
@@ -301,7 +405,11 @@ impl ScrollTimeline {
                 Some(geometry),
             ));
         }
-        let (offset, extent) = geometry(cx, self.source.as_deref()?, self.axis)?;
+        let (offset, extent) = geometry(
+            cx,
+            self.source.as_deref()?,
+            self.resolved_axis.unwrap_or(self.axis),
+        )?;
         Some((offset, extent, None))
     }
     pub(crate) fn position(&self, cx: &mut JSContext) -> Option<f64> {
@@ -321,7 +429,7 @@ impl ScrollTimelineMethods<crate::DomTypeHolder> for ScrollTimeline {
             Some(source) => source.as_ref().map(|element| element.as_rooted()),
             None => window.Document().GetScrollingElement(cx),
         };
-        Self::new(cx, window, proto, source.as_deref(), options.axis)
+        Self::new(cx, window, proto, source.as_deref(), options.axis, None)
     }
 
     fn GetSource(&self, cx: &mut JSContext) -> Option<DomRoot<Element>> {

@@ -848,7 +848,6 @@ impl Element {
     /// Whether this element is styled such that it establishes a scroll container.
     /// <https://www.w3.org/TR/css-overflow-3/#scroll-container>
     pub(crate) fn establishes_scroll_container(&self, cx: &mut JSContext) -> bool {
-        // The CSS computed value has made sure that either both axes are scrollable or none are scrollable.
         self.upcast::<Node>()
             .effective_overflow(cx)
             .is_some_and(|overflow| overflow.establishes_scroll_container())

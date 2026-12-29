@@ -1118,7 +1118,7 @@ impl BoxFragmentWithStyle<'_> {
         }
 
         // Non-scrollable overflow path
-        if overflow.x == ComputedOverflow::Clip || overflow.y == ComputedOverflow::Clip {
+        if !overflow.establishes_scroll_container() {
             let overflow_clip_margin = style.get_margin().overflow_clip_margin;
             let mut overflow_clip_rect = match overflow_clip_margin.visual_box {
                 OverflowClipMarginBox::ContentBox => self.content_rect(),

@@ -623,9 +623,7 @@ impl AxesOverflow {
 
     /// Whether or not the `overflow` value establishes a scroll container.
     pub fn establishes_scroll_container(&self) -> bool {
-        // Checking one axis suffices, because the computed value ensures that
-        // either both axes are scrollable, or none is scrollable.
-        self.x.is_scrollable()
+        self.x.is_scrollable() || self.y.is_scrollable()
     }
 }
 

@@ -125,6 +125,12 @@ impl BoxTree {
         // Gecko propagates from the <body> regardless of its `display`.
         // See https://github.com/w3c/csswg-drafts/issues/12643
         let body_style = body.style(context);
+        // Containment prevents body writing-mode propagation to the viewport.
+        if !root_element_style.get_box().get_contain().is_empty() ||
+            !body_style.get_box().get_contain().is_empty()
+        {
+            return root_element_style;
+        }
         let body_display = body_style.get_display();
         if *body_display == StyleDisplay::Contents || *body_display == StyleDisplay::None {
             return root_element.style(context);

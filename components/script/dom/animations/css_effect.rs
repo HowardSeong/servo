@@ -221,7 +221,7 @@ impl Animation {
             let paused = css.paused.is_some();
             if !animation.ignore_css_timeline.get() {
                 if !css.timeline.is_auto() {
-                    if let Some((source, axis, insets)) =
+                    if let Some((source, axis, insets, resolved)) =
                         crate::dom::scrolltimeline::resolve(cx, owner, &css.timeline, css.pseudo)
                     {
                         if !animation
@@ -233,7 +233,7 @@ impl Animation {
                                     .is_some_and(|t| t.matches(&source, axis, values)),
                                 None => current
                                     .downcast::<ScrollTimeline>()
-                                    .is_some_and(|t| t.matches(&source, axis)),
+                                    .is_some_and(|t| t.matches(&source, axis, resolved)),
                             })
                         {
                             let timeline = match insets {
@@ -247,7 +247,14 @@ impl Animation {
                                         values,
                                     ))
                                 },
-                                None => ScrollTimeline::new(cx, window, None, Some(&source), axis),
+                                None => ScrollTimeline::new(
+                                    cx,
+                                    window,
+                                    None,
+                                    Some(&source),
+                                    axis,
+                                    resolved,
+                                ),
                             };
                             animation.set_the_timeline(Some(timeline.upcast()));
                             animation.start_time.set(Some(0.));
