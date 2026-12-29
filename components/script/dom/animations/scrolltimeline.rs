@@ -58,7 +58,7 @@ fn resolve_name(element: &Element, name: &TimelineName) -> Option<(DomRoot<Eleme
     let mut scope = None;
     for node in element
         .upcast::<Node>()
-        .inclusive_ancestors(ShadowIncluding::No)
+        .inclusive_ancestors(ShadowIncluding::Yes)
     {
         if let Some(ancestor) = node.downcast::<Element>() {
             // Prefer an ancestor declaration even if more sources exist in the scope.
@@ -70,12 +70,21 @@ fn resolve_name(element: &Element, name: &TimelineName) -> Option<(DomRoot<Eleme
                 break;
             }
         }
-        scope = Some(node);
+        // Lookup can cross a shadow host for ancestor declarations. Keep
+        // fallback traversal within the original tree when no scope was set.
+        if node.is::<crate::dom::types::ShadowRoot>() {
+            scope.get_or_insert(node);
+        }
     }
 
     // Without an explicit boundary the root of this tree is the lookup scope.
     // An inner matching scope owns its entire subtree, including its root.
-    let root = scope?;
+    let root = scope.or_else(|| {
+        element
+            .upcast::<Node>()
+            .inclusive_ancestors(ShadowIncluding::No)
+            .last()
+    })?;
     let mut descendants = root.traverse_preorder(ShadowIncluding::No);
     descendants.next();
     let mut found = None;
@@ -109,12 +118,16 @@ pub(crate) fn resolve(
             let source = match function.scroller {
                 Scroller::SelfElement => DomRoot::from_ref(owner),
                 Scroller::Root => node.owner_doc().GetScrollingElement(cx)?,
-                Scroller::Nearest => node
-                    .inclusive_ancestors(ShadowIncluding::No)
-                    .skip(1)
+                // A positioned descendant may skip a scrolling DOM parent.
+                // Use the layout containing block chain, including shadow hosts.
+                Scroller::Nearest => {
+                    std::iter::successors(node.containing_block_node_without_reflow(), |ancestor| {
+                        ancestor.containing_block_node_without_reflow()
+                    })
                     .filter_map(|node| node.downcast::<Element>().map(DomRoot::from_ref))
                     .find(|element| element.establishes_scroll_container_without_reflow())
-                    .or_else(|| node.owner_doc().GetScrollingElement(cx))?,
+                    .or_else(|| node.owner_doc().GetScrollingElement(cx))?
+                },
             };
             (source, function.axis)
         },
