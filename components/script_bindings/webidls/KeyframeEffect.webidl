@@ -11,7 +11,7 @@ interface KeyframeEffect : AnimationEffect {
 //   constructor(KeyframeEffect source);
    attribute Element? target;
    [SetterThrows] attribute CSSOMString? pseudoElement;
-//   attribute CompositeOperation composite;
+   attribute CompositeOperation composite;
    [Throws] sequence<object> getKeyframes();
    [Throws] undefined        setKeyframes(object? keyframes);
 };

@@ -69,9 +69,10 @@ unsafe impl Sync for ServoDangerousStyleElement<'_> {}
 impl<'dom> ServoDangerousStyleElement<'dom> {
     /// Script-controlled transitions must remain at the transition cascade level.
     /// Feeding a seek back as a new animation would itself start another transition.
-    fn merge_script_samples(
+    pub(crate) fn merge_script_samples(
         &self,
-        context: &SharedStyleContext,
+        guard: &style::shared_lock::SharedRwLockReadGuard,
+        before_order: Option<u64>,
         css: Option<Arc<StyleLocked<PropertyDeclarationBlock>>>,
         transition_level: bool,
     ) -> Option<Arc<StyleLocked<PropertyDeclarationBlock>>> {
@@ -79,6 +80,7 @@ impl<'dom> ServoDangerousStyleElement<'dom> {
             .element
             .animation_samples_for_layout()
             .iter()
+            .take_while(|(order, _, _, _)| before_order.is_none_or(|limit| *order < limit))
             .filter(|(_, pseudo, transition, _)| {
                 pseudo.is_none() && *transition == transition_level
             })
@@ -88,7 +90,7 @@ impl<'dom> ServoDangerousStyleElement<'dom> {
         }
         let mut block = css
             .as_ref()
-            .map(|rule| rule.read_with(context.guards.author).clone())
+            .map(|rule| rule.read_with(guard).clone())
             .unwrap_or_default();
         for (_, _, _, sample) in samples {
             for (declaration, importance) in sample.declaration_importance_iter() {
@@ -217,7 +219,7 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
             context.current_time_for_animations,
             &document.shared_style_locks().author,
         );
-        self.merge_script_samples(context, css, false)
+        self.merge_script_samples(context.guards.author, None, css, false)
     }
 
     fn pseudo_animation_rule(
@@ -251,7 +253,7 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
             context.current_time_for_animations,
             &document.shared_style_locks().author,
         );
-        self.merge_script_samples(context, css, true)
+        self.merge_script_samples(context.guards.author, None, css, true)
     }
 
     fn state(&self) -> ElementState {

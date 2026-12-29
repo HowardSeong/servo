@@ -22,6 +22,7 @@ struct CssEffect {
     id: u64,
     name: DOMString,
     transition: bool,
+    composition: style::values::computed::AnimationComposition,
     pseudo: Option<PseudoElement>,
     start: f64,
     paused: Option<f64>,
@@ -56,6 +57,7 @@ fn snapshot(owner: &Element) -> Vec<CssEffect> {
                 id: transition.script_id,
                 name: property.property_id().to_css_string().into(),
                 transition: true,
+                composition: style::values::computed::AnimationComposition::Replace,
                 pseudo,
                 start: transition.start_time - transition.delay,
                 paused: None,
@@ -80,6 +82,7 @@ fn snapshot(owner: &Element) -> Vec<CssEffect> {
                 id: animation.script_id,
                 name: animation.name.to_string().into(),
                 transition: false,
+                composition: animation.composition,
                 pseudo,
                 start: animation.started_at - animation.delay - iteration * animation.duration,
                 paused: match animation.state {
@@ -165,7 +168,7 @@ impl Animation {
                     {
                         effect.set_transition_easing(&first.easing);
                     }
-                    frames.set_css_frames(owner, css.pseudo, css.frames, css.transition);
+                    frames.set_css_frames(owner, css.pseudo, css.frames, css.transition, css.composition);
                 }
                 effect.set_css_timing(
                     css.delay,

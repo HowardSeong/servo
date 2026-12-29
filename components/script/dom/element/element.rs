@@ -528,6 +528,60 @@ impl Element {
         result.into_iter().map(|(_, animation)| animation).collect()
     }
 
+    /// Resolve the effect stack immediately below a script animation. Exclude
+    /// its previous sample and later animations so repeated seeks do not compound.
+    pub(crate) fn underlying_animation_style(
+        &self,
+        stylist: &style::stylist::Stylist,
+        base: &ServoArc<ComputedValues>,
+        parent: Option<&ComputedValues>,
+        order: u64,
+    ) -> ServoArc<ComputedValues> {
+        use style::animation::AnimationSetKey;
+        use style::context::{CascadeInputs, TreeCountingCaches};
+        use style::properties::CascadeReparenting;
+        use style::rule_cache::RuleCacheConditions;
+        use style::rule_tree::{CascadeLevel, CascadeOrigin};
+        use style::shared_lock::StylesheetGuards;
+        use style::stylesheets::layer_rule::LayerOrder;
+        let document = self.owner_document();
+        let locks = document.shared_style_locks();
+        let guards = StylesheetGuards {
+            author: &locks.author.read(),
+            ua_or_user: &locks.ua_or_user.read(),
+        };
+        let css = document.animation_manager().sets().get_animation_declarations(
+            &AnimationSetKey::new_for_non_pseudo(self.upcast::<Node>().to_opaque()),
+            document.current_animation_timeline_value(),
+            &locks.author,
+        );
+        let traced_self = Dom::from_ref(self);
+        with_layout_state(|| {
+            // SAFETY: self stays rooted for the entire synchronous style calculation.
+            #[expect(unsafe_code)]
+            let layout: LayoutDom<'_, Element> = unsafe { traced_self.to_layout() };
+            let element = ServoDangerousStyleElement::from(layout);
+            let declarations = element.merge_script_samples(guards.author, Some(order), css, false);
+            let mut rules = base.rules().clone();
+            stylist.rule_tree().replace_single_rule_at_level(
+                CascadeLevel::new(CascadeOrigin::Animations),
+                LayerOrder::root(),
+                declarations.as_ref().map(|rule| rule.borrow_arc()),
+                &mut rules,
+            );
+            if rules == *base.rules() {
+                return base.clone();
+            }
+            let mut inputs = CascadeInputs::new_from_style(base);
+            inputs.rules = Some(rules);
+            stylist.cascade_style_and_visited(
+                Some(element), None, &inputs, &guards, parent, parent,
+                CascadeReparenting::No, &Default::default(), None,
+                &mut RuleCacheConditions::default(), &mut TreeCountingCaches::default(),
+            )
+        })
+    }
+
     pub(crate) fn set_animation_sample(
         &self,
         no_gc: &NoGC,

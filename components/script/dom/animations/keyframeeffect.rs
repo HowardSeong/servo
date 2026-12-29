@@ -22,7 +22,7 @@ use js::rust::{
 use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::KeyframeEffectBinding::{
-    BaseKeyframe, BasePropertyIndexedKeyframe, CompositeOperationOrAuto,
+    BaseKeyframe, BasePropertyIndexedKeyframe, CompositeOperation, CompositeOperationOrAuto,
 };
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::codegen::GenericUnionTypes::UnrestrictedDoubleOrKeyframeEffectOptions;
@@ -133,6 +133,7 @@ impl AnimationPseudo {
 #[dom_struct]
 pub(crate) struct KeyframeEffect {
     animationeffect: AnimationEffect,
+    composite: std::cell::Cell<CompositeOperation>,
 
     /// <https://drafts.csswg.org/web-animations-1/#effect-target-target-element>
     #[no_trace]
@@ -147,6 +148,7 @@ impl KeyframeEffect {
     pub(crate) fn new_inherited(window: &Window) -> Self {
         Self {
             animationeffect: AnimationEffect::new_inherited(window),
+            composite: std::cell::Cell::new(CompositeOperation::Replace),
             target_element: Default::default(),
             pseudo: Default::default(),
             keyframes: Default::default(),
@@ -205,8 +207,15 @@ impl KeyframeEffect {
         pseudo: Option<PseudoElement>,
         frames: Vec<style::animation::ScriptKeyframe>,
         transition: bool,
+        composition: style::values::computed::AnimationComposition,
     ) {
         use style::properties::PropertyDeclarationId;
+        use style::values::computed::AnimationComposition;
+        self.composite.set(match composition {
+            AnimationComposition::Replace => CompositeOperation::Replace,
+            AnimationComposition::Add => CompositeOperation::Add,
+            AnimationComposition::Accumulate => CompositeOperation::Accumulate,
+        });
         self.target_element.set(Some(target));
         *self.pseudo.borrow_mut() = pseudo.map(AnimationPseudo::Styled);
         *self.keyframes.borrow_mut() = frames
@@ -234,7 +243,12 @@ impl KeyframeEffect {
                     } else {
                         frame.easing.to_css_string().into()
                     },
-                    composite: CompositeOperationOrAuto::Auto,
+                    composite: match frame.composition {
+                        Some(AnimationComposition::Replace) => CompositeOperationOrAuto::Replace,
+                        Some(AnimationComposition::Add) => CompositeOperationOrAuto::Add,
+                        Some(AnimationComposition::Accumulate) => CompositeOperationOrAuto::Accumulate,
+                        None => CompositeOperationOrAuto::Auto,
+                    },
                     declarations,
                 }
             })
@@ -272,6 +286,15 @@ impl KeyframeEffect {
 }
 
 impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
+    fn Composite(&self) -> CompositeOperation {
+        self.composite.get()
+    }
+
+    fn SetComposite(&self, cx: &mut JSContext, value: CompositeOperation) {
+        self.composite.set(value);
+        self.animationeffect.resample(cx);
+    }
+
     fn GetPseudoElement(&self) -> Option<DOMString> {
         self.pseudo.borrow().as_ref().map(|pseudo| match pseudo {
             AnimationPseudo::Styled(value) => cssparser::ToCss::to_css_string(value).into(),
@@ -323,6 +346,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
                 }
             },
             UnrestrictedDoubleOrKeyframeEffectOptions::KeyframeEffectOptions(options) => {
+                effect.composite.set(options.composite);
                 effect.SetPseudoElement(cx, options.pseudoElement)?;
                 let timing = options.parent;
                 OptionalEffectTiming {
@@ -340,13 +364,6 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
         effect
             .upcast::<AnimationEffect>()
             .update_the_timing_properties(&timing)?;
-
-        // TODO: Step 6. If options is a KeyframeEffectOptions object, assign the composite property of effect
-        // to the corresponding value from options.
-        //
-        // When assigning this property, the error-handling defined for the corresponding setter on the
-        //  KeyframeEffect interface is applied. If the setter requires an exception to be thrown for the value
-        //  specified by options, this procedure must throw the same exception and abort all further steps.
 
         // Step 7. Initialize the set of keyframes by performing the procedure defined for setKeyframes()
         // passing keyframes as the input.
@@ -969,7 +986,7 @@ impl KeyframeEffect {
         };
         let block = progress
             .filter(|_| !self.keyframes.borrow().is_empty())
-            .and_then(|progress| self.sample_properties(cx, &target, progress));
+            .and_then(|progress| self.sample_properties(cx, &target, progress, order));
         target.set_animation_sample(
             cx.no_gc(),
             order,
@@ -984,6 +1001,7 @@ impl KeyframeEffect {
         cx: &mut JSContext,
         target: &Element,
         progress: f64,
+        order: u64,
     ) -> Option<PropertyDeclarationBlock> {
         use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
         use crate::dom::node::Node;
@@ -997,7 +1015,15 @@ impl KeyframeEffect {
         use style::values::computed::Context;
         use style::values::generics::easing::BeforeFlag;
 
-        let base = target.style_without_reflow().or_else(|| target.style(cx))?;
+        let needs_underlying = self.Composite() != CompositeOperation::Replace ||
+            self.keyframes.borrow().iter().any(|frame| matches!(
+                frame.composite, CompositeOperationOrAuto::Add | CompositeOperationOrAuto::Accumulate
+            ));
+        let base = if needs_underlying {
+            target.style(cx)?
+        } else {
+            target.style_without_reflow().or_else(|| target.style(cx))?
+        };
         let parent = target
             .upcast::<Node>()
             .GetParentElement()
@@ -1005,6 +1031,11 @@ impl KeyframeEffect {
         let window = self.upcast::<AnimationEffect>().window();
         let mut layout = window.layout_mut();
         let stylist = layout.stylist_mut();
+        let base = if needs_underlying {
+            target.underlying_animation_style(stylist, &base, parent.as_deref(), order)
+        } else {
+            base
+        };
         let device = stylist.device();
         let builder =
             StyleBuilder::for_derived_style(device, Some(stylist), &base, parent.as_deref());
@@ -1028,6 +1059,24 @@ impl KeyframeEffect {
                     &base,
                     device.default_computed_values(),
                 ) {
+                    let operation = match frame.composite {
+                        CompositeOperationOrAuto::Auto => self.Composite(),
+                        CompositeOperationOrAuto::Replace => CompositeOperation::Replace,
+                        CompositeOperationOrAuto::Add => CompositeOperation::Add,
+                        CompositeOperationOrAuto::Accumulate => CompositeOperation::Accumulate,
+                    };
+                    let value = if operation != CompositeOperation::Replace
+                        && let Some(underlying) = AnimationValue::from_computed_values(value.id(), &base)
+                    {
+                        let procedure = match operation {
+                            CompositeOperation::Add => Procedure::Add,
+                            CompositeOperation::Accumulate => Procedure::Accumulate { count: 1 },
+                            CompositeOperation::Replace => unreachable!(),
+                        };
+                        underlying.animate(&value, procedure).unwrap_or(value)
+                    } else {
+                        value
+                    };
                     if let Some(track) = tracks
                         .iter_mut()
                         .find(|track| track[0].1.id() == value.id())
