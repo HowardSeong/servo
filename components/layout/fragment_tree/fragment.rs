@@ -331,6 +331,10 @@ impl Fragment {
                         fragment.cumulative_content_box_rect(cumulative_content_rect_calculation);
                     rect.cast_unit().translate(content.origin.to_vector())
                 },
+                BoxAreaType::Scrollport => fragment.offset_by_cumulative_content_offset(
+                    &fragment.with_style().scrollport_rect(),
+                    cumulative_content_rect_calculation,
+                ),
                 BoxAreaType::Padding => {
                     fragment.cumulative_padding_box_rect(cumulative_content_rect_calculation)
                 },

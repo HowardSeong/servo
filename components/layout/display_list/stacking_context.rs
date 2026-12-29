@@ -1006,7 +1006,16 @@ impl BoxFragmentWithStyle<'_> {
         };
 
         let parent_info_for_children = parent_info.for_children(self, new_perspective_node);
+        let legend = self.scroll_legend();
         for child in &self.children {
+            if legend.is_some_and(|item| std::ptr::eq(item, child)) {
+                let outside = containing_block.new_replacing_rect(&content_rect);
+                let info = containing_block_info.new_for_non_absolute_descendants(&outside);
+                child.build_stacking_context_tree(
+                    stacking_context_tree, &info, stacking_context, &parent_info_for_children,
+                );
+                continue;
+            }
             child.build_stacking_context_tree(
                 stacking_context_tree,
                 &new_containing_block_info,
@@ -1175,7 +1184,7 @@ impl BoxFragmentWithStyle<'_> {
         }
 
         let scroll_frame_rect = self
-            .padding_rect()
+            .scrollport_rect()
             .translate(containing_block_rect.origin.to_vector())
             .to_webrender();
         let scroll_frame_content_rect = self

@@ -553,6 +553,7 @@ pub enum BoxAreaType {
     /// fragment and its ancestors are transformed into viewport space.
     ContentRelative(Rect<Au, CSSPixel>),
     Padding,
+    Scrollport,
     Border,
 }
 

@@ -123,11 +123,10 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
 
         // > Step 6: For each of root’s in-flow, non-positioned, block-level descendants, in
         // > tree order, paint a block’s decorations given the descendant and canvas.
-        let inner_state = state.push_box_fragment(root);
-        for child in root.children.iter() {
+        state.visit_children(root, |child_state, child| {
             saw_inline_level_or_replaced |=
-                self.traverse_block_level_descendants_decorations(&inner_state, child);
-        }
+                self.traverse_block_level_descendants_decorations(child_state, child);
+        });
 
         // Collapsed table borders are painted after block-level descendants. This isn't
         // well specified, but is being discussed in <https://github.com/w3c/csswg-drafts/issues/11570>.
@@ -157,7 +156,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
             // a stacking container, so we fall back gracefully to this (perhaps smaller) rectangle.
             // To fix this, we'd need to put the containing line box rectangle on the `StackingContext`
             // data structure or onto the `TextFragment` itself somehow.
-            let line_box_rect = PhysicalRect::new(inner_state.origin, root.content_rect().size);
+            let line_box_rect = root.content_rect().translate(state.origin.to_vector());
             self.traverse_box_in_a_line_box(
                 state,
                 root,
@@ -261,11 +260,10 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                     return true;
                 }
 
-                let state_for_children = state.push_box_fragment(box_fragment);
-                for child in box_fragment.children.iter() {
+                state.visit_children(box_fragment, |child_state, child| {
                     saw_inline_level_or_replaced |= self
-                        .traverse_block_level_descendants_decorations(&state_for_children, child);
-                }
+                        .traverse_block_level_descendants_decorations(child_state, child);
+                });
 
                 // Collapsed table borders are painted after block-level descendants. This isn't
                 // well specified, but is being discussed in <https://github.com/w3c/csswg-drafts/issues/11570>.
@@ -326,14 +324,13 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
             return;
         }
 
-        let inner_state = state.push_box_fragment(fragment);
-        for child in fragment.children.iter() {
+        state.visit_children(fragment, |child_state, child| {
             self.traverse_line_boxes_and_replaced(
-                &inner_state,
+                child_state,
                 child,
                 false, /* at_root_of_stacking_context */
             );
-        }
+        });
     }
 
     fn traverse_line_boxes_and_replaced(
@@ -608,6 +605,27 @@ impl Default for TraversalState {
 }
 
 impl TraversalState {
+    fn visit_children(
+        &self,
+        parent: &BoxFragmentWithStyle<'_>,
+        mut visit: impl FnMut(&Self, &Fragment),
+    ) {
+        let inner = self.push_box_fragment(parent);
+        let legend = parent.scroll_legend();
+        for child in &parent.children {
+            if legend.is_some_and(|item| std::ptr::eq(item, child)) {
+                // Preserve fieldset decorations and offset, but use the outer
+                // clip and spatial node for the non-scrolling legend.
+                let mut outside = inner.clone();
+                outside.spatial_id = self.spatial_id;
+                outside.clip_id = self.clip_id;
+                visit(&outside, child);
+            } else {
+                visit(&inner, child);
+            }
+        }
+    }
+
     pub(crate) fn push_box_fragment(&self, box_fragment: &BoxFragmentWithStyle<'_>) -> Self {
         let style = box_fragment.style();
         Self {

@@ -79,6 +79,7 @@ pub(crate) struct Animation {
     scroll_position: Cell<Option<f64>>,
     scroll_origin: Cell<f64>,
     scroll_span: Cell<f64>,
+    at_scroll_limit: Cell<bool>,
     #[no_trace]
     #[ignore_malloc_size_of = "Stylo"]
     attachment_range: DomRefCell<Option<style::animation::AttachmentRange>>,
@@ -109,6 +110,7 @@ impl Animation {
             scroll_position: Cell::new(None),
             scroll_origin: Cell::new(0.),
             scroll_span: Cell::new(100.),
+            at_scroll_limit: Cell::new(false),
             attachment_range: Default::default(),
             css_controlled: Cell::new(false),
             last_interval_end: Cell::new(0.),
@@ -222,6 +224,11 @@ impl Animation {
                 self.scroll_position.set(None);
                 return;
             };
+            // For a view timeline the end of the cover interval and the
+            // actual scroll limit need not coincide.
+            self.at_scroll_limit.set(view.as_ref().map_or(offset == extent, |geometry| {
+                geometry.offset == geometry.scroll_extent
+            }));
             let range = self.attachment_range.borrow();
             if let Some(range) = range.as_ref() {
                 let (start, end) = view
@@ -245,12 +252,8 @@ impl Animation {
     /// effect spans the range, that last sample still belongs to the effect.
     pub(crate) fn at_scroll_endpoint(&self) -> bool {
         self.uses_scroll_clock()
-            && !self
-                .timeline
-                .get()
-                .is_some_and(|t| t.is::<crate::dom::types::ViewTimeline>())
+            && self.at_scroll_limit.get()
             && self.scroll_position.get() == Some(1.)
-            && self.scroll_origin.get() + self.scroll_span.get() == 100.
             && self.effective_rate().abs() == 1.
     }
 

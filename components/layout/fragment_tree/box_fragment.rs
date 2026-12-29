@@ -251,6 +251,22 @@ impl BoxFragment {
         writing_mode: WritingMode,
     ) -> Self {
         let rare_data = BoxFragmentRareData::new(specific_layout_info);
+        let mut children = children;
+        // The rendered legend overlaps the block-start border. The fieldset's
+        // block-start padding separates the legend from the scrolling content.
+        if base_fragment_info.flags.contains(FragmentFlags::IS_FIELDSET) &&
+            style.establishes_scroll_container(base_fragment_info.flags) &&
+            let Some((legend, rest)) = children.0.split_first_mut() &&
+            BoxFragmentWithStyle::is_in_flow_legend(&legend.fragment)
+        {
+            let border = LogicalSides::from_physical(&sides.border, writing_mode).block_start;
+            let padding = LogicalSides::from_physical(&sides.padding, writing_mode).block_start;
+            let overlap = border.min(legend.logical_rect.size.block);
+            legend.logical_rect.start_corner.block -= overlap + padding;
+            for child in rest {
+                child.logical_rect.start_corner.block -= overlap;
+            }
+        }
         let children = children.into_physical_fragments(
             writing_mode,
             LogicalVec2::from_physical_size(&content_size, writing_mode),
@@ -643,6 +659,47 @@ impl<'a> BoxFragmentWithStyle<'a> {
         &self.style
     }
 
+    /// A rendered legend belongs to the fieldset itself. Only the inner
+    /// anonymous content box scrolls, starting after the legend's border.
+    pub(crate) fn scroll_legend(&self) -> Option<&Fragment> {
+        if !self.base.flags.contains(FragmentFlags::IS_FIELDSET) ||
+            !self.style().establishes_scroll_container(self.base.flags)
+        {
+            return None;
+        }
+        self.children.iter().find(|child| Self::is_in_flow_legend(child))
+    }
+
+    fn is_in_flow_legend(child: &Fragment) -> bool {
+        child.retrieve_box_fragment().is_some_and(|fragment| {
+            let style = fragment.style();
+            fragment.base.flags.contains(FragmentFlags::IS_LEGEND) &&
+                !style.get_box().position.is_absolutely_positioned() &&
+                !style.get_box().float.is_floating()
+        })
+    }
+
+    pub(crate) fn scrollport_rect(&self) -> PhysicalRect<Au> {
+        let mut port = self.padding_rect();
+        let Some(legend) = self.scroll_legend().and_then(|child| child.retrieve_box_fragment()) else {
+            return port;
+        };
+        let bounds = legend.border_rect().translate(self.content_rect().origin.to_vector());
+        let mode = self.style().writing_mode;
+        if !mode.is_vertical() {
+            let inset = (bounds.max_y() - port.origin.y).clamp(Au(0), port.size.height);
+            port.origin.y += inset;
+            port.size.height -= inset;
+        } else if mode.is_vertical_rl() {
+            port.size.width = (bounds.origin.x - port.origin.x).clamp(Au(0), port.size.width);
+        } else {
+            let inset = (bounds.max_x() - port.origin.x).clamp(Au(0), port.size.width);
+            port.origin.x += inset;
+            port.size.width -= inset;
+        }
+        port
+    }
+
     /// Return the clipped scrollable overflow based on its scroll origin, determined by
     /// overflow direction. Return [`None`] if the scrollable overflow from child is wholly
     /// unreachable. For an element, the clip rect is the padding rect and for viewport,
@@ -757,7 +814,8 @@ impl<'a> BoxFragmentWithStyle<'a> {
             return Rect::zero();
         }
 
-        let physical_padding_rect = self.padding_rect();
+        let physical_padding_rect = self.scrollport_rect();
+        let legend = self.scroll_legend();
         let content_origin = self.base.rect().origin.to_vector();
 
         // > The scrollable overflow area is the union of:
@@ -787,6 +845,9 @@ impl<'a> BoxFragmentWithStyle<'a> {
             self.children
                 .iter()
                 .fold(physical_padding_rect, |acc, child| {
+                    if legend.is_some_and(|item| std::ptr::eq(item, child)) {
+                        return acc;
+                    }
                     let scrollable_overflow_from_child = child
                         .scrollable_overflow_for_parent()
                         .translate(content_origin);
@@ -824,6 +885,9 @@ impl<'a> BoxFragmentWithStyle<'a> {
                 .children
                 .iter()
                 .fold(scrollable_overflow, |acc, child| {
+                    if legend.is_some_and(|item| std::ptr::eq(item, child)) {
+                        return acc;
+                    }
                     let Some(padding_contribution) =
                         child.scrollable_overflow_padding_contribution_for_parent()
                     else {

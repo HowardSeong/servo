@@ -56,7 +56,7 @@ pub(crate) struct ViewTimeline {
 
 pub(crate) struct ViewGeometry {
     pub offset: f64,
-    scroll_extent: f64,
+    pub(crate) scroll_extent: f64,
     pub start: f64,
     pub end: f64,
     contain_start: f64,
@@ -83,6 +83,13 @@ impl ViewGeometry {
     pub(crate) fn bounds(&self, range: &AttachmentRange) -> (f64, f64) {
         let resolve = |name, lp: &computed::LengthPercentage| {
             let (start, end) = self.interval(name);
+            // Avoid rounding exact edges through a second f32 conversion.
+            if let Some(percent) = lp.to_percentage() {
+                if percent.0 == 1. {
+                    return end;
+                }
+                return start + (end - start) * f64::from(percent.0);
+            }
             start + f64::from(lp.resolve(computed::Length::new((end - start) as f32)).px())
         };
         (
@@ -266,7 +273,7 @@ impl ViewTimeline {
             )
         } else {
             let port = window
-                .timeline_box_after_reflow(node, None, BoxAreaType::Padding)?
+                .timeline_box_after_reflow(node, None, BoxAreaType::Scrollport)?
                 .rect;
             if horizontal {
                 (port.origin.x, port.size.width)

@@ -207,6 +207,8 @@ impl From<ServoLayoutNode<'_>> for BaseFragmentInfo {
                 flags.insert(FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT);
             }
             match element.local_name() {
+                &local_name!("fieldset") => flags.insert(FragmentFlags::IS_FIELDSET),
+                &local_name!("legend") => flags.insert(FragmentFlags::IS_LEGEND),
                 &local_name!("br") => {
                     flags.insert(FragmentFlags::IS_BR_ELEMENT);
                 },
@@ -314,6 +316,8 @@ bitflags! {
         const IS_CONTAINER_TIMING_IGNORE = 1 << 15;
         /// Whether this is an HTML `<select>` element.
         const IS_SELECT_ELEMENT = 1 << 16;
+        const IS_FIELDSET = 1 << 17;
+        const IS_LEGEND = 1 << 18;
     }
 }
 
