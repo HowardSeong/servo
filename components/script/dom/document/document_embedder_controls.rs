@@ -236,6 +236,9 @@ impl DocumentEmbedderControls {
             ) => {
                 select_element.handle_embedder_response(cx, response);
             },
+            (ControlElement::Select(select_element), EmbedderControlResponse::SelectElementCanceled) => {
+                select_element.upcast::<Element>().set_open_state(cx.no_gc(), false);
+            },
             (
                 ControlElement::ColorInput(input_element),
                 EmbedderControlResponse::ColorPicker(response),

@@ -470,15 +470,14 @@ impl SelectElement {
         self.position
     }
 
-    /// Consecutive `<option>` elements outside of an `<optgroup>` will be combined
-    /// into a single anonymous group without a label.
+    /// Visible options and labeled groups in document order.
     pub fn options(&self) -> &[SelectElementOptionOrOptgroup] {
         &self.select_element_request.options
     }
 
     /// Set the options that are selected.
     ///
-    /// `selected_options` is a vector of indices into the array returned by [`Self::options`].
+    /// Use option IDs from the flat DOM option list, including hidden options.
     ///
     /// If other options have previously been selected, this set of options
     /// will replace them.
@@ -486,8 +485,7 @@ impl SelectElement {
         self.select_element_request.selected_options = selected_options
     }
 
-    /// Get the currently selected options, represented by indices into the array
-    /// returned by [`Self::options`].
+    /// Return selected option IDs in the flat DOM option list.
     pub fn selected_options(&self) -> Vec<usize> {
         self.select_element_request.selected_options.clone()
     }
@@ -495,6 +493,16 @@ impl SelectElement {
     /// Whether this `<select>` supports selecting multiple options.
     pub fn allow_select_multiple(&self) -> bool {
         self.select_element_request.allow_select_multiple
+    }
+
+    /// Dismiss the picker without overwriting DOM changes made while it was open.
+    pub fn cancel(mut self) {
+        self.response_sent = true;
+        self.constellation_proxy
+            .send(EmbedderToConstellationMessage::EmbedderControlResponse(
+                self.id,
+                EmbedderControlResponse::SelectElementCanceled,
+            ));
     }
 
     /// Resolve the prompt with the options that have been selected by calling [`Self::select`] previously.

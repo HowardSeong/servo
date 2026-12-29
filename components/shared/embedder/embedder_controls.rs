@@ -185,6 +185,7 @@ pub enum EmbedderControlResponse {
     ColorPicker(Option<RgbColor>),
     FilePicker(Option<Vec<SelectedFile>>),
     ContextMenu(Option<ContextMenuAction>),
+    SelectElementCanceled,
 }
 
 /// Response to file selection request

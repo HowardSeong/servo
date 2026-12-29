@@ -14,6 +14,7 @@ use embedder_traits::{SelectElementOption, SelectElementOptionOrOptgroup};
 use html5ever::{local_name, LocalName, Prefix};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
+use keyboard_types::{Key, KeyboardEvent, Modifiers, NamedKey};
 use script_bindings::cell::{DomRefCell, Ref};
 use script_bindings::dom::UnrootedDom;
 use style::attr::AttrValue;
@@ -484,48 +485,103 @@ impl HTMLSelectElement {
             .collect()
     }
 
-    pub(crate) fn show_menu(&self, cx: &mut JSContext) {
-        // Collect list of optgroups and options
-        let mut index = 0;
-        let mut embedder_option_from_option = |no_gc: &NoGC, option: &HTMLOptionElement| {
-            let embedder_option = SelectElementOption {
-                id: index,
-                label: option.displayed_label().into(),
-                is_disabled: option.is_option_disabled(no_gc),
-            };
-            index += 1;
-            embedder_option
+    fn option_is_hidden(option: &HTMLOptionElement) -> bool {
+        option.upcast::<Element>().has_attribute(&local_name!("hidden")) ||
+            option.upcast::<Node>().ancestors()
+                .take_while(|node| !node.is::<HTMLSelectElement>())
+                .any(|node| node.downcast::<Element>().is_some_and(|element| {
+                    element.has_attribute(&local_name!("hidden"))
+                }))
+    }
+
+    pub(crate) fn handle_select_key(&self, cx: &mut JSContext, event: &KeyboardEvent) -> bool {
+        if !self.may_have_embedder_control() || event.is_composing {
+            return false;
+        }
+        if (event.modifiers.is_empty() && matches!(&event.key, Key::Character(c) if c == " ")) ||
+            (event.modifiers == Modifiers::ALT &&
+                matches!(event.key, Key::Named(NamedKey::ArrowDown | NamedKey::ArrowUp)))
+        {
+            if !event.repeat {
+                self.show_menu(cx);
+            }
+            return true;
+        }
+        if !event.modifiers.is_empty() || self.Multiple() {
+            return false;
+        }
+        let Key::Named(key) = event.key else {
+            return false;
         };
-        let options = self
-            .upcast::<Node>()
-            .children()
-            .flat_map(|child| {
-                if let Some(option) = child.downcast::<HTMLOptionElement>() {
-                    return Some(embedder_option_from_option(cx.no_gc(), option).into());
+        let forward = match key {
+            NamedKey::ArrowDown | NamedKey::ArrowRight | NamedKey::Home => true,
+            NamedKey::ArrowUp | NamedKey::ArrowLeft | NamedKey::End => false,
+            _ => return false,
+        };
+        let selected = usize::try_from(self.SelectedIndex(cx)).ok();
+        let mut next = None;
+        for (index, option) in self.list_of_options(cx.no_gc()).enumerate() {
+            if !matches!(key, NamedKey::Home | NamedKey::End) &&
+                let Some(selected) = selected &&
+                if forward { index <= selected } else { index >= selected }
+            {
+                continue;
+            }
+            if option.is_option_disabled(cx.no_gc()) || Self::option_is_hidden(&option) {
+                continue;
+            }
+            next = Some(index);
+            if forward {
+                break;
+            }
+        }
+        if next != selected && let Some(index) = next {
+            self.handle_embedder_response(cx, vec![index]);
+        }
+        true
+    }
+
+    pub(crate) fn show_menu(&self, cx: &mut JSContext) {
+        // Use the same option list for picker ids and responses, including
+        // options inside wrappers. Hidden entries still occupy a DOM index.
+        let mut options = Vec::new();
+        let mut selected_options = Vec::new();
+        let mut previous_group = None;
+        for (id, option) in self.list_of_options(cx.no_gc()).enumerate() {
+            if option.Selected() {
+                selected_options.push(id);
+            }
+            if Self::option_is_hidden(&option) {
+                continue;
+            }
+            let row = SelectElementOption {
+                id,
+                label: option.displayed_label().into(),
+                is_disabled: option.is_option_disabled(cx.no_gc()),
+            };
+            let group = option.upcast::<Node>().ancestors()
+                .take_while(|node| !node.is::<HTMLSelectElement>())
+                .find_map(DomRoot::downcast::<HTMLOptGroupElement>);
+            if let Some(group) = group {
+                if previous_group.as_ref() == Some(&group) &&
+                    let Some(SelectElementOptionOrOptgroup::Optgroup { options, .. }) = options.last_mut()
+                {
+                    options.push(row);
+                } else {
+                    options.push(SelectElementOptionOrOptgroup::Optgroup {
+                        label: group.Label().into(),
+                        options: vec![row],
+                    });
                 }
-
-                if let Some(optgroup) = child.downcast::<HTMLOptGroupElement>() {
-                    let options = optgroup
-                        .upcast::<Node>()
-                        .children()
-                        .flat_map(DomRoot::downcast::<HTMLOptionElement>)
-                        .map(|option| embedder_option_from_option(cx.no_gc(), &option))
-                        .collect();
-                    let label = optgroup.Label().into();
-
-                    return Some(SelectElementOptionOrOptgroup::Optgroup { label, options });
-                }
-
-                None
-            })
-            .collect();
-
-        let selected_options = self
-            .list_of_options(cx.no_gc())
-            .enumerate()
-            .filter(|(_, option)| option.Selected())
-            .map(|(index, _)| index)
-            .collect();
+                previous_group = Some(group);
+            } else {
+                previous_group = None;
+                options.push(row.into());
+            }
+        }
+        if options.is_empty() {
+            return;
+        }
 
         self.owner_document()
             .embedder_controls()

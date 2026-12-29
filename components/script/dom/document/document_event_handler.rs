@@ -88,7 +88,7 @@ use crate::dom::node::{self, Node, NodeTraits};
 use crate::dom::pointerevent::{PointerEvent, PointerId};
 use crate::dom::types::{
     Element, Event, EventTarget, GlobalScope, HTMLAnchorElement, HTMLImageElement,
-    HTMLLabelElement, MouseEvent, Touch, TouchEvent, TouchList, WheelEvent, Window,
+    HTMLLabelElement, HTMLSelectElement, MouseEvent, Touch, TouchEvent, TouchList, WheelEvent, Window,
 };
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollRequirement, ScrollingBoxAxis};
 use crate::dom::window::windowproxy::WindowOpenType;
@@ -2683,6 +2683,14 @@ impl DocumentEventHandler {
             .unwrap_or_else(|| document.upcast());
 
         let event = &event.event;
+        // Give the focused select its default action before page scrolling.
+        // Canceled keydown events never reach this handler.
+        if let Some(select) = node.downcast::<HTMLSelectElement>() &&
+            select.handle_select_key(cx, event)
+        {
+            return input_event_result | InputEventResult::Consumed;
+        }
+
         if let Some(editing_action) = editing_action_from_keyboard_event(event) {
             let editing_host = document.editing_context(cx.no_gc(), node);
             if editing_host.perform_editing_action(cx, editing_action) {
