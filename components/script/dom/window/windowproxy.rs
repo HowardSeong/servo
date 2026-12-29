@@ -1121,8 +1121,10 @@ impl WindowProxy {
                     .expect("Must always be fully active"),
             ))
         } else if let Some(parent_proxy) = self.parent() {
-            // Step 4. Assert: parentDoc is fully active.
-            assert!(parent_proxy.currently_active().is_some());
+            // A cross-origin response can arrive after its parent navigated
+            // away. In that case ScriptThread deliberately leaves the remote
+            // proxy inactive. The lookup returns None before sending any IPC.
+            // Treat this like the inactive local parent above.
             parent_proxy.document_origin_and_internal_ancestor_origin_objects_list()
         } else {
             None
