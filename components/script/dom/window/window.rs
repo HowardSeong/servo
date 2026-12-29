@@ -3296,6 +3296,15 @@ impl Window {
         self.box_area_query_without_reflow(node, area, exclude_transform_and_inline)
     }
 
+    pub(crate) fn content_transform_after_reflow(
+        &self,
+        node: &Node,
+    ) -> Option<euclid::default::Transform3D<f32>> {
+        let layout = self.layout.borrow();
+        layout.ensure_stacking_context_tree(self.viewport_details.get());
+        layout.query_content_transform(node.to_trusted_node_address())
+    }
+
     pub(crate) fn box_areas_query(
         &self,
         cx: &mut JSContext,

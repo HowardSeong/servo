@@ -12,6 +12,7 @@ use crate::dom::bindings::codegen::Bindings::SVGGraphicsElementBinding::{
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::document::Document;
+use crate::dom::dommatrix::DOMMatrix;
 use crate::dom::domrect::DOMRect;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeTraits};
@@ -24,6 +25,25 @@ pub(crate) struct SVGGraphicsElement {
 }
 
 impl SVGGraphicsElement {
+    fn coordinate_matrix(
+        &self,
+        cx: &mut js::context::JSContext,
+        screen: bool,
+    ) -> Option<DomRoot<DOMMatrix>> {
+        let node = self.upcast::<Node>();
+        let outer = node.outer_svg_viewport();
+        let viewport = outer
+            .as_deref()
+            .or_else(|| self.downcast::<SVGSVGElement>())?;
+        let matrix = viewport.graphics_transform(cx, node, screen)?;
+        Some(DOMMatrix::new(
+            cx,
+            self.owner_window().upcast(),
+            matrix.is_2d(),
+            matrix,
+        ))
+    }
+
     pub(crate) fn new_inherited(
         tag_name: LocalName,
         prefix: Option<Prefix>,
@@ -56,6 +76,16 @@ impl VirtualMethods for SVGGraphicsElement {
 }
 
 impl SVGGraphicsElementMethods<crate::DomTypeHolder> for SVGGraphicsElement {
+    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGGraphicsElement__getCTM>
+    fn GetCTM(&self, cx: &mut js::context::JSContext) -> Option<DomRoot<DOMMatrix>> {
+        self.coordinate_matrix(cx, false)
+    }
+
+    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGGraphicsElement__getScreenCTM>
+    fn GetScreenCTM(&self, cx: &mut js::context::JSContext) -> Option<DomRoot<DOMMatrix>> {
+        self.coordinate_matrix(cx, true)
+    }
+
     /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGGraphicsElement__getBBox>
     fn GetBBox(
         &self,

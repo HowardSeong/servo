@@ -132,6 +132,26 @@ pub(crate) fn process_box_area_request(
     })
 }
 
+/// Map the content origin of a replaced element to client coordinates.
+/// Unlike an axis-aligned bounding box this preserves rotation and skew.
+pub(crate) fn process_content_transform(
+    layout_thread: &LayoutThread,
+    tree: &StackingContextTree,
+    node: ServoLayoutNode<'_>,
+) -> Option<euclid::default::Transform3D<f32>> {
+    use euclid::default::Transform3D;
+    node.with_fragments(|fragments| {
+        let origin = fragments.first()?
+            .cumulative_box_area_rect(BoxAreaType::Content, layout_thread.into())?.origin;
+        let root = root_transform_for_fragments(&tree.paint_info.scroll_tree, fragments)?;
+        let transform = match root {
+            FastLayoutTransform::Offset(offset) => Transform3D::translation(offset.x, offset.y, 0.),
+            FastLayoutTransform::Transform { transform, .. } => transform.to_untyped(),
+        };
+        Some(Transform3D::translation(origin.x.to_f32_px(), origin.y.to_f32_px(), 0.).then(&transform))
+    })
+}
+
 pub(crate) fn process_box_areas_request(
     layout_thread: &LayoutThread,
     stacking_context_tree: &StackingContextTree,

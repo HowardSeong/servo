@@ -29,11 +29,17 @@ use layout_api::BoxAreaType;
 use style::attr::AttrValue;
 use xml5ever::serialize::TraversalScope;
 
+#[derive(Clone, Copy, MallocSizeOf)]
+struct GraphicsTransform {
+    coefficients: [f32; 6],
+}
+
 /// Geometry relative to the replaced SVG's content origin. Scrolling and
 /// repositioning the outer box do not require reparsing the graphics tree.
 #[derive(MallocSizeOf)]
 pub(super) struct GraphicsBounds {
     size: Size2D<Au, CSSPixel>,
+    transforms: FxHashMap<usize, GraphicsTransform>,
     rects: FxHashMap<usize, GraphicsRect>,
 }
 
@@ -162,12 +168,19 @@ impl SVGSVGElement {
         }
         let xml: String = copy.xml_serialize(TraversalScope::IncludeNode).ok()?.into();
         let tree = self.parse_geometry(&xml)?;
+        let coefficients = |t: usvg::Transform| GraphicsTransform {
+            coefficients: [t.sx, t.ky, t.kx, t.sy, t.tx, t.ty],
+        };
+        let mut transforms = FxHashMap::default();
         let mut rects = FxHashMap::default();
         let mut pending = vec![tree.root()];
         while let Some(group) = pending.pop() {
             for node in group.children() {
                 if let usvg::Node::Group(child) = node {
                     pending.push(child);
+                }
+                if let Some(key) = keys.get(node.id()) {
+                    transforms.insert(*key, coefficients(node.abs_transform()));
                 }
                 if let Some(key) = keys.get(node.id())
                     && let Some(bounds) = node.abs_bounding_box()
@@ -201,15 +214,18 @@ impl SVGSVGElement {
                 GraphicsRect::from_bounds(bounds, local, user_space.stroke_bounding_box()),
             );
         }
-        Some(GraphicsBounds { size, rects })
+        transforms.insert(
+            self.upcast::<Node>().to_opaque().0,
+            coefficients(user_space.abs_transform()),
+        );
+        Some(GraphicsBounds {
+            size,
+            rects,
+            transforms,
+        })
     }
 
-    fn graphics_rect(
-        &self,
-        cx: &mut JSContext,
-        node: &Node,
-        require_visible_viewport: bool,
-    ) -> Option<GraphicsRect> {
+    fn ensure_geometry(&self, cx: &mut JSContext, require_visible_viewport: bool) -> Option<()> {
         let viewport =
             self.owner_window()
                 .box_area_query(cx, self.upcast(), BoxAreaType::Content, true)?;
@@ -225,9 +241,62 @@ impl SVGSVGElement {
             let bounds = self.collect_graphics_bounds(cx, viewport.size)?;
             *self.graphics_bounds.borrow_mut() = Some(bounds);
         }
+        Some(())
+    }
+
+    fn graphics_rect(
+        &self,
+        cx: &mut JSContext,
+        node: &Node,
+        require_visible_viewport: bool,
+    ) -> Option<GraphicsRect> {
+        self.ensure_geometry(cx, require_visible_viewport)?;
         let cache = self.graphics_bounds.borrow();
         let rect = cache.as_ref()?.rects.get(&node.to_opaque().0)?;
         Some(*rect)
+    }
+
+    pub(crate) fn graphics_transform(
+        &self,
+        cx: &mut JSContext,
+        node: &Node,
+        screen: bool,
+    ) -> Option<euclid::default::Transform3D<f64>> {
+        use euclid::default::Transform3D;
+        self.ensure_geometry(cx, false)?;
+        let cache = self.graphics_bounds.borrow();
+        let geometry = cache.as_ref()?;
+        let mut local = Transform3D::<f64>::identity();
+        // Empty groups can be absent from the paint tree. Accumulate their
+        // transforms up to the first ancestor with a resolved viewport.
+        for ancestor in node.inclusive_ancestors(ShadowIncluding::No) {
+            if let Some(transform) = geometry.transforms.get(&ancestor.to_opaque().0) {
+                let [a, b, c, d, e, f] = transform.coefficients.map(f64::from);
+                local = local.then(&Transform3D::new_2d(a, b, c, d, e, f));
+                break;
+            }
+            if let Some(element) = ancestor.downcast::<Element>()
+                && let Some(value) = element.GetAttribute("transform".into())
+                && let Ok(t) = value.parse::<svgtypes::Transform>()
+            {
+                local = local.then(&Transform3D::new_2d(t.a, t.b, t.c, t.d, t.e, t.f));
+            }
+        }
+        if !screen {
+            return Some(local);
+        }
+        let mut css = self
+            .owner_window()
+            .content_transform_after_reflow(self.upcast())?
+            .cast::<f64>();
+        // Trigonometric evaluation of CSS quarter turns can leave a tiny
+        // residual for sin(pi) or cos(pi/2). Preserve authored SVG scales.
+        for component in [&mut css.m11, &mut css.m12, &mut css.m21, &mut css.m22] {
+            if component.abs() < 4. * f64::EPSILON {
+                *component = 0.;
+            }
+        }
+        Some(local.then(&css))
     }
 
     pub(crate) fn graphics_client_rect(

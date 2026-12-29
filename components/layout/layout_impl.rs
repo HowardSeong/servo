@@ -427,6 +427,18 @@ impl Layout for LayoutThread {
     /// to implement `getBoundingClientRect()` and support many other API where the such query is
     /// required.
     ///
+    fn query_content_transform(
+        &self,
+        node: TrustedNodeAddress,
+    ) -> Option<euclid::default::Transform3D<f32>> {
+        with_layout_state(|| {
+            let tree = self.stacking_context_tree.borrow();
+            let tree = tree.as_ref()?;
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            crate::query::process_content_transform(self, tree, node)
+        })
+    }
+
     /// Part of <https://drafts.csswg.org/cssom-view-1/#element-get-the-bounding-box>.
     #[servo_tracing::instrument(skip_all)]
     fn query_box_area(
