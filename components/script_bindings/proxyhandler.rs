@@ -399,7 +399,7 @@ pub(crate) fn is_accessor_descriptor(d: &PropertyDescriptor) -> bool {
 }
 
 /// <https://tc39.es/ecma262/#sec-isdatadescriptor>
-fn is_data_descriptor(d: &PropertyDescriptor) -> bool {
+pub(crate) fn is_data_descriptor(d: &PropertyDescriptor) -> bool {
     d.hasWritable_() || d.hasValue_()
 }
 
@@ -700,6 +700,57 @@ pub fn report_cross_origin_denial<D: DomTypes>(
         <D as DomHelpers<D>>::throw_dom_exception(cx, &global, Error::Security(None));
     }
     false
+}
+
+/// Web IDL legacy platform object [[Set]] without a named setter. The named
+/// getter may hide a prototype setter on reads, but not during assignment.
+/// <https://webidl.spec.whatwg.org/#legacy-platform-object-set>
+///
+/// # Safety
+/// The engine supplies rooted handles and a writable operation result.
+pub(crate) unsafe extern "C" fn set_ignoring_named_getter(
+    cx: *mut RawJSContext,
+    proxy: RawHandleObject,
+    id: RawHandleId,
+    v: RawHandleValue,
+    receiver: RawHandleValue,
+    result: *mut ObjectOpResult,
+) -> bool {
+    unsafe {
+        let mut cx = JSContext::from_ptr(NonNull::new(cx).unwrap());
+        let mut realm = CurrentRealm::assert(&mut cx);
+        let proxy = HandleObject::from_raw(proxy);
+        let id = Handle::from_raw(id);
+        rooted!(&in(&mut realm) let mut expando = ptr::null_mut::<JSObject>());
+        get_expando_object(proxy, expando.handle_mut());
+        rooted!(&in(&mut realm) let mut descriptor = PropertyDescriptor::default());
+        let mut missing = true;
+        let holder = if crate::utils::get_array_index_from_id(id).is_some() {
+            proxy
+        } else {
+            expando.handle()
+        };
+        if !holder.is_null()
+            && !JS_GetOwnPropertyDescriptorById(
+                &mut realm,
+                holder,
+                id,
+                descriptor.handle_mut(),
+                &mut missing,
+            )
+        {
+            return false;
+        }
+        SetPropertyIgnoringNamedGetter(
+            &mut realm,
+            proxy,
+            id,
+            Handle::from_raw(v),
+            Handle::from_raw(receiver),
+            (!missing).then(|| descriptor.handle()),
+            result,
+        )
+    }
 }
 
 /// Implementation of `[[Set]]` for [`Location`].

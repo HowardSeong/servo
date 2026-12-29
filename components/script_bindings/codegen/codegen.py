@@ -4305,17 +4305,8 @@ class CGDefineProxyHandler(CGAbstractMethod):
         return CGAbstractMethod.define(self)
 
     def definition_body(self) -> CGThing:
-        customDefineProperty = "proxyhandler::define_property"
-        if (
-            self.descriptor.isMaybeCrossOriginObject()
-            or self.descriptor.operations["IndexedSetter"]
-            or self.descriptor.operations["NamedSetter"]
-        ):
-            customDefineProperty = "defineProperty::<D>"
-
-        customDelete = "proxyhandler::delete"
-        if self.descriptor.isMaybeCrossOriginObject() or self.descriptor.operations["NamedDeleter"]:
-            customDelete = "delete::<D>"
+        customDefineProperty = "defineProperty::<D>"
+        customDelete = "delete::<D>"
 
         customGetPrototypeIfOrdinary = "Some(proxyhandler::get_prototype_if_ordinary)"
         customGetPrototype = "None"
@@ -4335,6 +4326,12 @@ class CGDefineProxyHandler(CGAbstractMethod):
             assert not self.descriptor.operations["IndexedGetter"]
             assert not self.descriptor.operations["NamedGetter"]
             customSet = "Some(proxyhandler::maybe_cross_origin_set_rawcx::<D>)"
+        elif (
+            self.descriptor.supportsNamedProperties()
+            and self.descriptor.interface.getExtendedAttribute("LegacyOverrideBuiltIns")
+            and not self.descriptor.operations["NamedSetter"]
+        ):
+            customSet = "Some(proxyhandler::set_ignoring_named_getter)"
 
         getOwnEnumerablePropertyKeys = "own_property_keys::<D>"
         if (
@@ -7224,6 +7221,7 @@ class CGDOMJSProxyHandler_defineProperty(CGAbstractExternMethod):
             set += (
                 "let index = get_array_index_from_id(id);\n"
                 "if let Some(index) = index {\n"
+                "    if !proxyhandler::is_data_descriptor(&desc) { return (*opresult).fail_not_data_descriptor(); }\n"
                 "    let this = UnwrapProxy::<D>(proxy.into());\n"
                 "    let this = &*this;\n"
                 f"{CGIndenter(CGProxyIndexedSetter(self.descriptor)).define()}"
@@ -7231,7 +7229,7 @@ class CGDOMJSProxyHandler_defineProperty(CGAbstractExternMethod):
                 "}\n"
             )
         elif self.descriptor.operations["IndexedGetter"]:
-            set += "if get_array_index_from_id(id).is_some() {\n    return (*opresult).failNoIndexedSetter();\n}\n"
+            set += "if get_array_index_from_id(id).is_some() {\n    return (*opresult).fail_no_indexed_setter();\n}\n"
 
         namedSetter = self.descriptor.operations["NamedSetter"]
         if namedSetter:
@@ -7242,6 +7240,7 @@ class CGDOMJSProxyHandler_defineProperty(CGAbstractExternMethod):
                 )
             set += (
                 "if id.is_string() || id.is_int() {\n"
+                "    if !proxyhandler::is_data_descriptor(&desc) { return (*opresult).fail_not_data_descriptor(); }\n"
                 f"{CGIndenter(CGProxyNamedSetter(self.descriptor)).define()}"
                 "    return (*opresult).succeed();\n"
                 "}\n"
@@ -7293,12 +7292,44 @@ class CGDOMJSProxyHandler_delete(CGAbstractExternMethod):
                 """
             )
 
+        # Web IDL legacy platform objects cannot delete supported indices.
+        if self.descriptor.operations["IndexedGetter"]:
+            set += (
+                "if let Some(index) = get_array_index_from_id(id) {\n"
+                "    let this = UnwrapProxy::<D>(proxy.into());\n"
+                "    let this = &*this;\n"
+                f"{CGIndenter(CGProxyIndexedGetter(self.descriptor)).define()}\n"
+                "    if result.is_some() { return (*res).fail_cant_delete(); }\n"
+                "    return (*res).succeed();\n"
+                "}\n"
+            )
+
         if self.descriptor.operations["NamedDeleter"]:
             if self.descriptor.hasLegacyUnforgeableMembers:
                 raise TypeError(
                     "Can't handle a deleter on an interface that has unforgeables. Figure out how that should work!"
                 )
             set += CGProxyNamedDeleter(self.descriptor).define()
+        elif self.descriptor.supportsNamedProperties():
+            set += """
+rooted!(&in(cx) let mut expando = ptr::null_mut::<JSObject>());
+get_expando_object(proxy, expando.handle_mut());
+if !expando.is_null() {
+    let mut own = false;
+    if !js::rust::wrappers2::JS_AlreadyHasOwnPropertyById(cx, expando.handle(), id, &mut own) {
+        return false;
+    }
+    if own {
+        return proxyhandler::delete(cx.raw_cx(), proxy.into(), id.into(), res);
+    }
+}
+"""
+            set += named_property_visibility(
+                self.descriptor,
+                "id.is_string() || id.is_int()",
+                CGProxyNamedPresenceChecker(self.descriptor).define()
+                + "\nif result.is_some() { return (*res).fail_cant_delete(); }",
+            )
         set += "return proxyhandler::delete(cx.raw_cx(), proxy.into(), id.into(), res);"
         return set
 
@@ -8185,18 +8216,9 @@ class CGDescriptor(CGThing):
                 cgThings.append(CGDOMJSProxyHandler_get(descriptor))
                 cgThings.append(CGDOMJSProxyHandler_hasOwn(descriptor))
 
-                if (
-                    descriptor.isMaybeCrossOriginObject()
-                    or descriptor.operations["IndexedSetter"]
-                    or descriptor.operations["NamedSetter"]
-                ):
-                    cgThings.append(CGDOMJSProxyHandler_defineProperty(descriptor))
-
-                # We want to prevent indexed deleters from compiling at all.
+                cgThings.append(CGDOMJSProxyHandler_defineProperty(descriptor))
                 assert not descriptor.operations["IndexedDeleter"]
-
-                if descriptor.isMaybeCrossOriginObject() or descriptor.operations["NamedDeleter"]:
-                    cgThings.append(CGDOMJSProxyHandler_delete(descriptor))
+                cgThings.append(CGDOMJSProxyHandler_delete(descriptor))
 
                 if descriptor.isMaybeCrossOriginObject():
                     cgThings.append(CGDOMJSProxyHandler_getPrototype(descriptor))
