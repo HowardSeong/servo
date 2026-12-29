@@ -31,6 +31,7 @@ use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{ChildrenMutation, Node, NodeTraits};
+use crate::dom::svg::svganimatedstring::SVGAnimatedString;
 use crate::dom::svg::svgpathelement::SVGPathElement;
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
 
@@ -79,6 +80,7 @@ pub(crate) struct SVGElement {
     element: Element,
     style_decl: MutNullableDom<CSSStyleProperties>,
     dataset: MutNullableDom<DOMStringMap>,
+    class_name: MutNullableDom<SVGAnimatedString>,
 }
 
 impl SVGElement {
@@ -100,6 +102,7 @@ impl SVGElement {
             element: Element::new_inherited_with_state(state, tag_name, ns!(svg), prefix, document),
             style_decl: Default::default(),
             dataset: Default::default(),
+            class_name: Default::default(),
         }
     }
 
@@ -188,6 +191,11 @@ impl VirtualMethods for SVGElement {
 }
 
 impl SVGElementMethods<crate::DomTypeHolder> for SVGElement {
+    fn ClassName(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedString> {
+        self.class_name
+            .or_init(|| SVGAnimatedString::for_class(cx, self.as_element()))
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#the-style-attribute>
     fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleProperties> {
         self.style_decl.or_init(|| {

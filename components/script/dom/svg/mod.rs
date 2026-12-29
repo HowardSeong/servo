@@ -4,6 +4,11 @@
 
 pub(crate) mod svgaelement;
 pub(crate) mod svganimatedlength;
+pub(crate) mod svganimatedstring;
+pub(crate) mod svgpoint;
+pub(crate) mod svgrect;
+pub(crate) mod svgnumber;
+pub(crate) mod svgmatrix;
 pub(crate) mod svglength;
 pub(crate) mod svgcircleelement;
 pub(crate) mod svgdefselement;

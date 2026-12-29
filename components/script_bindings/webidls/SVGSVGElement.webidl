@@ -21,12 +21,12 @@ interface SVGSVGElement : SVGGraphicsElement {
 
   //void deselectAll();
 
-  //SVGNumber createSVGNumber();
+  [NewObject] SVGNumber createSVGNumber();
   SVGLength createSVGLength();
   //SVGAngle createSVGAngle();
-  //DOMPoint createSVGPoint();
-  //DOMMatrix createSVGMatrix();
-  //DOMRect createSVGRect();
+  [NewObject] SVGPoint createSVGPoint();
+  [NewObject] SVGMatrix createSVGMatrix();
+  [NewObject] SVGRect createSVGRect();
   //SVGTransform createSVGTransform();
   //SVGTransform createSVGTransformFromMatrix(DOMMatrixReadOnly matrix);
 

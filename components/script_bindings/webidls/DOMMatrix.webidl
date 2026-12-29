@@ -5,7 +5,7 @@
 // https://drafts.csswg.org/geometry/#dommatrix
 
 [Exposed=(Window,Worker,PaintWorklet),
- LegacyWindowAlias=(SVGMatrix,WebKitCSSMatrix),
+ LegacyWindowAlias=WebKitCSSMatrix,
  Serializable]
 interface DOMMatrix : DOMMatrixReadOnly {
     [Throws] constructor(optional (DOMString or sequence<unrestricted double>) init);

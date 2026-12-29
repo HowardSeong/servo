@@ -45,6 +45,10 @@ use crate::dom::svg::svganimatedlength::SVGAnimatedLength;
 use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
 use crate::dom::svg::svglength::SVGLength;
+use crate::dom::svg::svgmatrix::SVGMatrix;
+use crate::dom::svg::svgnumber::SVGNumber;
+use crate::dom::svg::svgpoint::SVGPoint;
+use crate::dom::svg::svgrect::SVGRect;
 
 #[dom_struct]
 pub(crate) struct SVGSVGElement {
@@ -345,6 +349,22 @@ impl SVGSVGElementMethods<crate::DomTypeHolder> for SVGSVGElement {
         self.height.or_init(|| {
             SVGAnimatedLength::new(cx, self.upcast::<Element>(), LocalName::from("height"))
         })
+    }
+
+    fn CreateSVGPoint(&self, cx: &mut JSContext) -> DomRoot<SVGPoint> {
+        SVGPoint::new(cx, &self.global())
+    }
+
+    fn CreateSVGMatrix(&self, cx: &mut JSContext) -> DomRoot<SVGMatrix> {
+        SVGMatrix::new(cx, &self.global())
+    }
+
+    fn CreateSVGRect(&self, cx: &mut JSContext) -> DomRoot<SVGRect> {
+        SVGRect::new(cx, &self.global())
+    }
+
+    fn CreateSVGNumber(&self, cx: &mut JSContext) -> DomRoot<SVGNumber> {
+        SVGNumber::new(cx, &self.global())
     }
 
     fn CreateSVGLength(&self, cx: &mut JSContext) -> DomRoot<SVGLength> {
