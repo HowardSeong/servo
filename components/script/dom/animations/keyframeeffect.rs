@@ -62,6 +62,73 @@ use crate::dom::bindings::root::MutNullableDom;
 use crate::dom::element::Element;
 use crate::dom::window::Window;
 
+/// Some valid animation targets have no layout pseudo in Stylo. Preserve their
+/// identity for script without applying their declarations to the originating element.
+#[derive(Clone, PartialEq, MallocSizeOf)]
+pub(crate) enum AnimationPseudo {
+    Styled(PseudoElement),
+    Functional(String),
+}
+
+impl AnimationPseudo {
+    fn parse_function(input: &str) -> Fallible<Self> {
+        let mut parser = Parser::new(input);
+        let name = parser
+            .expect_function()
+            .map_err(|_| Error::Syntax(None))?
+            .to_ascii_lowercase();
+        let transition = matches!(
+            name.as_str(),
+            "view-transition-old"
+                | "view-transition-new"
+                | "view-transition-group"
+                | "view-transition-image-pair"
+                | "view-transition-group-children"
+        );
+        if !transition && name != "highlight" && name != "part" {
+            return Err(Error::Syntax(None));
+        }
+        let argument = parser
+            .parse_nested_block(|args| -> Result<String, style_traits::ParseError> {
+                use style_traits::ToCss;
+                let mut result = String::new();
+                if name == "part" {
+                    loop {
+                        let ident = args.expect_ident()?;
+                        cssparser::serialize_identifier(ident, &mut result).unwrap();
+                        if args.is_exhausted() {
+                            break;
+                        }
+                        result.push(' ');
+                    }
+                } else {
+                    if transition && args.try_parse(|p| p.expect_delim('*')).is_ok() {
+                        result.push('*');
+                    } else {
+                        let excluded: &[&str] = if transition {
+                            &["none", "match-element"]
+                        } else {
+                            &[]
+                        };
+                        result = style::values::CustomIdent::parse(args, excluded)?.to_css_string();
+                    }
+                    if transition {
+                        while args.try_parse(|p| p.expect_delim('.')).is_ok() {
+                            result.push('.');
+                            result.push_str(
+                                &style::values::CustomIdent::parse(args, &[])?.to_css_string(),
+                            );
+                        }
+                    }
+                }
+                Ok(result)
+            })
+            .map_err(|_| Error::Syntax(None))?;
+        parser.expect_exhausted().map_err(|_| Error::Syntax(None))?;
+        Ok(Self::Functional(format!("::{name}({argument})")))
+    }
+}
+
 /// <https://drafts.csswg.org/web-animations-1/#keyframeeffect>
 #[dom_struct]
 pub(crate) struct KeyframeEffect {
@@ -69,7 +136,7 @@ pub(crate) struct KeyframeEffect {
 
     /// <https://drafts.csswg.org/web-animations-1/#effect-target-target-element>
     #[no_trace]
-    pseudo: DomRefCell<Option<PseudoElement>>,
+    pseudo: DomRefCell<Option<AnimationPseudo>>,
     target_element: MutNullableDom<Element>,
 
     /// <https://drafts.csswg.org/web-animations-1/#keyframe>
@@ -103,7 +170,7 @@ impl KeyframeEffect {
     pub(crate) fn parse_pseudo_element(
         document: &crate::dom::document::Document,
         value: Option<DOMString>,
-    ) -> Fallible<Option<PseudoElement>> {
+    ) -> Fallible<Option<AnimationPseudo>> {
         use selectors::Parser as _;
         use selectors::parser::is_css2_pseudo_element;
         value
@@ -116,6 +183,9 @@ impl KeyframeEffect {
                             .filter(|name| is_css2_pseudo_element(name))
                     })
                     .ok_or(Error::Syntax(None))?;
+                if name.contains('(') {
+                    return AnimationPseudo::parse_function(name);
+                }
                 SelectorParser {
                     stylesheet_origin: Origin::Author,
                     namespaces: &Default::default(),
@@ -123,6 +193,7 @@ impl KeyframeEffect {
                     for_supports_rule: false,
                 }
                 .parse_pseudo_element(name)
+                .map(AnimationPseudo::Styled)
                 .map_err(|_| Error::Syntax(None))
             })
             .transpose()
@@ -147,7 +218,7 @@ impl KeyframeEffect {
         self.matches_pseudo(other.pseudo.borrow().as_ref())
     }
 
-    pub(crate) fn matches_pseudo(&self, pseudo: Option<&PseudoElement>) -> bool {
+    pub(crate) fn matches_pseudo(&self, pseudo: Option<&AnimationPseudo>) -> bool {
         self.pseudo.borrow().as_ref() == pseudo
     }
 
@@ -160,10 +231,10 @@ impl KeyframeEffect {
 
 impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
     fn GetPseudoElement(&self) -> Option<DOMString> {
-        self.pseudo
-            .borrow()
-            .as_ref()
-            .map(|pseudo| cssparser::ToCss::to_css_string(pseudo).into())
+        self.pseudo.borrow().as_ref().map(|pseudo| match pseudo {
+            AnimationPseudo::Styled(value) => cssparser::ToCss::to_css_string(value).into(),
+            AnimationPseudo::Functional(value) => value.clone().into(),
+        })
     }
     fn SetPseudoElement(&self, cx: &mut JSContext, value: Option<DOMString>) -> Fallible<()> {
         let effect = self.upcast::<AnimationEffect>();
@@ -846,10 +917,18 @@ impl KeyframeEffect {
         let Some(target) = self.target_element.get() else {
             return;
         };
+        let pseudo = match self.pseudo.borrow().as_ref() {
+            Some(AnimationPseudo::Styled(value)) => Some(value.clone()),
+            Some(AnimationPseudo::Functional(_)) => {
+                target.set_animation_sample(cx.no_gc(), order, None, None);
+                return;
+            },
+            None => None,
+        };
         let block = progress
             .filter(|_| !self.keyframes.borrow().is_empty())
             .and_then(|progress| self.sample_properties(cx, &target, progress));
-        target.set_animation_sample(cx.no_gc(), order, self.pseudo.borrow().clone(), block);
+        target.set_animation_sample(cx.no_gc(), order, pseudo, block);
     }
 
     fn sample_properties(

@@ -86,7 +86,7 @@ use crate::css::stylesheet_loader::StylesheetOwner;
 use crate::dom::accessors::AttrStrRef;
 use crate::dom::activation::Activatable;
 use crate::dom::animation::Animation;
-use crate::dom::animations::keyframeeffect::KeyframeEffect;
+use crate::dom::animations::keyframeeffect::{AnimationPseudo, KeyframeEffect};
 use crate::dom::attr::{Attr, is_relevant_attribute};
 use crate::dom::bindings::cell::AtomicSafeBorrowMut;
 use crate::dom::bindings::codegen::Bindings::AttrBinding::AttrMethods;
@@ -489,7 +489,7 @@ impl Element {
     pub(crate) fn collect_animations(
         root: &Node,
         subtree: bool,
-        pseudo: Option<&PseudoElement>,
+        pseudo: Option<&AnimationPseudo>,
     ) -> Vec<DomRoot<Animation>> {
         use script_bindings::codegen::GenericBindings::AnimationBinding::AnimationMethods;
         let mut result = Vec::new();
