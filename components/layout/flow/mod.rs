@@ -1440,11 +1440,22 @@ impl IndependentFormattingContext {
         let orthogonal = self.is_block_container()
             && self.style().writing_mode.is_vertical()
                 != containing_block.style.writing_mode.is_vertical();
-        let (layout, inline_size, block_size) = if orthogonal
-            && let Some(available) = containing_block_for_children
+        let (layout, inline_size, block_size) = if orthogonal {
+            // When the parent's block size is indefinite, use the initial
+            // containing block in the child's inline axis for fit-content.
+            // Falling through to parallel flow would sum the children's widths
+            // instead of measuring their inline contributions.
+            let available = containing_block_for_children
                 .block_size()
                 .or(block_stretch_size)
-        {
+                .unwrap_or_else(|| {
+                    let viewport = layout_context.style_context.stylist.device().au_viewport_size();
+                    if self.style().writing_mode.is_vertical() {
+                        viewport.height
+                    } else {
+                        viewport.width
+                    }
+                });
             let sizes = layout_style
                 .content_box_sizes_and_padding_border_margin(&containing_block.into())
                 .content_box_sizes;
