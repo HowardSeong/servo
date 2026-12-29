@@ -704,9 +704,12 @@ impl ShapedTextSlice {
 
     /// Split an overlong word at shaped cluster boundaries in logical order.
     /// Keep trailing whitespace on the last piece so normal trimming still applies.
-    pub fn emergency_wrap(&self, width: Au) -> Vec<Arc<Self>> {
+    /// The first line may already contain part of this word from earlier
+    /// inline boxes. Return whether the next cluster must start a new line.
+    pub fn emergency_wrap(&self, width: Au, preceding: Au) -> (bool, Vec<Arc<Self>>) {
         let mut breaks = Vec::new();
-        let mut advance = Au::zero();
+        let mut break_before = false;
+        let mut advance = preceding;
         let mut characters = Utf32CodeUnits(0);
         let content = self.glyph_count()
             - self.trailing_white_space.removable.count
@@ -717,11 +720,15 @@ impl ShapedTextSlice {
             Either::Right(self.glyphs())
         };
         for (index, glyph) in glyphs.take(content).enumerate() {
-            if characters.0 > 0
+            if (characters.0 > 0 || (index == 0 && preceding > Au::zero()))
                 && glyph.character_count().0 > 0
                 && advance + glyph.advance() > width
             {
-                breaks.push(index);
+                if index == 0 {
+                    break_before = true;
+                } else {
+                    breaks.push(index);
+                }
                 advance = Au::zero();
                 characters = Utf32CodeUnits(0);
             }
@@ -735,7 +742,7 @@ impl ShapedTextSlice {
         }
         pieces.push(Arc::new(remaining));
         pieces.reverse();
-        pieces
+        (break_before, pieces)
     }
 
     fn split_off_count(&mut self, trimmed_glyph_count: usize) -> Arc<Self> {

@@ -291,12 +291,15 @@ impl TextRunSegment {
                 );
                 character_range_start = end;
             };
+            let preceding = ifc.current_line_segment.inline_size;
+            let content = run.total_advance() - run.removable_advance() - run.hangable_advance();
             if can_break
                 && ifc.text_wrap_mode != super::TextWrapMode::Nowrap
-                && run.total_advance() - run.removable_advance() - run.hangable_advance() > width
+                && preceding + content > width
             {
-                for (index, piece) in run.emergency_wrap(width).iter().enumerate() {
-                    if index > 0 {
+                let (break_before, pieces) = run.emergency_wrap(width, preceding);
+                for (index, piece) in pieces.iter().enumerate() {
+                    if index > 0 || break_before {
                         ifc.process_soft_wrap_opportunity();
                     }
                     push(ifc, piece);
