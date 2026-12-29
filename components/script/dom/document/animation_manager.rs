@@ -439,7 +439,10 @@ impl AnimationManager {
         pipeline_id: PipelineId,
     ) {
         for animation in set.animations.iter_mut() {
-            if animation.state == AnimationState::Running && animation.has_ended(now) {
+            if !animation.script_controlled
+                && animation.state == AnimationState::Running
+                && animation.has_ended(now)
+            {
                 animation.state = AnimationState::Finished;
                 self.add_animation_event(
                     key,
@@ -599,6 +602,54 @@ impl AnimationManager {
             });
     }
 
+    /// A script seek or effect replacement can cross the end boundary independently
+    /// of the original CSS duration. Queue events on the owning element as usual.
+    pub(crate) fn update_script_animation_boundary(
+        &self,
+        window: &Window,
+        node: OpaqueNode,
+        id: u64,
+        finished: bool,
+        elapsed: f64,
+    ) {
+        let mut sets = self.sets.sets.write();
+        for (key, set) in sets.iter_mut().filter(|(key, _)| key.node == node) {
+            let Some(animation) = set.animations.iter_mut().find(|entry| entry.script_id == id) else {
+                continue;
+            };
+            if animation.state == AnimationState::Canceled ||
+                (animation.state == AnimationState::Finished) == finished
+            {
+                return;
+            }
+            let pipeline_id = window.pipeline_id();
+            if finished && animation.state == AnimationState::Pending {
+                self.add_animation_event(
+                    key, animation, TransitionOrAnimationEventType::AnimationStart,
+                    window.Document().current_animation_timeline_value(), pipeline_id,
+                );
+            }
+            animation.state = if finished {
+                AnimationState::Finished
+            } else {
+                AnimationState::Running
+            };
+            self.pending_events.borrow_mut().push(TransitionOrAnimationEvent {
+                pipeline_id,
+                event_type: if finished {
+                    TransitionOrAnimationEventType::AnimationEnd
+                } else {
+                    TransitionOrAnimationEventType::AnimationStart
+                },
+                node,
+                pseudo_element: key.pseudo_element,
+                property_or_animation_name: animation.name.clone(),
+                elapsed_time: elapsed,
+            });
+            return;
+        }
+    }
+
     fn add_animation_event(
         &self,
         key: &AnimationSetKey,
@@ -711,7 +762,8 @@ impl AnimationManager {
                 .map_or_else(DOMString::new, |pseudo_element| {
                     DOMString::from(pseudo_element.to_css_string())
                 });
-            let elapsed_time = Finite::new(event.elapsed_time as f32).unwrap();
+            // A finite CSS duration may exceed the range of AnimationEvent's float.
+            let elapsed_time = Finite::wrap(event.elapsed_time.min(f32::MAX as f64) as f32);
             let window = node.owner_window();
 
             if event.event_type.is_transition_event() {

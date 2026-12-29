@@ -61,6 +61,7 @@ pub(crate) struct Animation {
     finish_queued: Cell<bool>,
     finish_notified: Cell<bool>,
     pending_play: Cell<bool>,
+    pending_transition_start: Cell<Option<f64>>,
     ready: DomRefCell<Option<TracedPromise>>,
     finished: DomRefCell<Option<TracedPromise>>,
     tick_frame: Cell<Option<u32>>,
@@ -69,6 +70,7 @@ pub(crate) struct Animation {
     css_owner: MutNullableDom<crate::dom::element::Element>,
     css_id: Cell<Option<u64>>,
     css_controlled: Cell<bool>,
+    last_interval_end: Cell<f64>,
     // Script sampling and overriding animation-play-state are independent.
     ignore_css_play_state: Cell<bool>,
     last_css_paused: Cell<bool>,
@@ -89,6 +91,7 @@ impl Animation {
             css_owner: Default::default(),
             css_id: Cell::new(None),
             css_controlled: Cell::new(false),
+            last_interval_end: Cell::new(0.),
             ignore_css_play_state: Cell::new(false),
             last_css_paused: Cell::new(false),
             css_index: Cell::new(0),
@@ -110,6 +113,7 @@ impl Animation {
             finish_queued: Cell::new(false),
             finish_notified: Cell::new(false),
             pending_play: Cell::new(false),
+            pending_transition_start: Cell::new(None),
             ready: Default::default(),
         }
     }
@@ -155,6 +159,7 @@ impl Animation {
         effect: Option<&AnimationEffect>,
     ) {
         if let Some(old) = self.associated_effect.get() {
+            self.last_interval_end.set(old.interval_end());
             if let Some(keyframes) = old.downcast::<KeyframeEffect>() {
                 keyframes.untrack(cx, self.order());
                 keyframes.apply_sample(cx, self.order(), None);
@@ -239,9 +244,15 @@ impl Animation {
             return;
         }
         self.commit_rate();
+        let transition_start = self.pending_transition_start.take();
         if self.pending_play.get() && self.rate() != 0. {
             if let (Some(now), Some(time)) = (self.timeline_time(), self.hold_time.get()) {
-                self.start_time.set(Some(now - time / self.rate()));
+                // Stylo already sampled the transition from its style-change time.
+                // Resolve the promise on this frame without restarting its clock.
+                let start = transition_start
+                    .filter(|_| !self.css_controlled.get() && self.is_css_transition())
+                    .unwrap_or(now - time / self.rate());
+                self.start_time.set(Some(start));
                 // Preserve a seek to or past the playback boundary while play was pending.
                 if (self.rate() > 0. && time < self.end_time()) || (self.rate() < 0. && time > 0.) {
                     self.hold_time.set(None);
@@ -297,6 +308,9 @@ impl Animation {
     }
     pub(crate) fn resample(&self, cx: &mut JSContext) {
         let done = self.play_state() == AnimationPlayState::Finished;
+        if !self.has_pending_action() && (done || self.finish_notified.get()) {
+            self.update_css_boundary(done);
+        }
         if done && !self.has_pending_action() {
             if !self.finish_notified.get() && !self.finish_queued.replace(true) {
                 self.global().enqueue_microtask(

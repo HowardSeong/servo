@@ -186,6 +186,9 @@ impl Animation {
                     && (document.current_animation_timeline_value() - css.start).abs() < 0.000001
                 {
                     animation.hold_time.set(Some(0.));
+                    if css.transition {
+                        animation.pending_transition_start.set(Some(css.start * 1000.));
+                    }
                     animation.queue_action(true);
                 } else if is_new {
                     animation.start_time.set(Some(css.start * 1000.));
@@ -239,6 +242,22 @@ impl Animation {
 
     pub(crate) fn is_css_transition(&self) -> bool {
         self.css_id.get().is_some() && self.is::<CSSTransition>()
+    }
+
+    pub(super) fn update_css_boundary(&self, finished: bool) {
+        if !self.css_controlled.get() || self.is_css_transition() || self.local_time().is_none() {
+            return;
+        }
+        let Some(id) = self.css_id.get() else { return };
+        let Some(owner) = self.css_owner.get() else { return };
+        let node = owner.upcast::<Node>();
+        let end = self.GetEffect().map_or_else(
+            || self.last_interval_end.get(),
+            |effect| effect.interval_end(),
+        );
+        node.owner_doc().animation_manager().update_script_animation_boundary(
+            self.global().as_window(), node.to_opaque(), id, finished, end / 1000.,
+        );
     }
 
     pub(crate) fn take_css_control(&self) {

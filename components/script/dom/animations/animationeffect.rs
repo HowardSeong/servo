@@ -188,6 +188,11 @@ impl AnimationEffect {
         }
         self.animation.set(animation);
     }
+    pub(crate) fn interval_end(&self) -> f64 {
+        let timing = self.specified_timing_properties.borrow();
+        (timing.end_time() - *timing.start_delay).clamp(0., timing.active_duration())
+    }
+
     pub(crate) fn end_time(&self) -> f64 {
         self.specified_timing_properties.borrow().end_time()
     }
