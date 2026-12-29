@@ -230,6 +230,7 @@ impl SVGSVGElement {
                         LonghandId::FontVariantLigatures,
                         LonghandId::LetterSpacing,
                         LonghandId::WordSpacing,
+                        LonghandId::Direction,
                         LonghandId::WritingMode,
                         LonghandId::TextOrientation,
                     ] {
