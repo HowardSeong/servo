@@ -11,7 +11,6 @@ use js::context::JSContext;
 use layout_api::HitTestFlags;
 use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
 use script_bindings::codegen::GenericBindings::ShadowRootBinding::ShadowRootMethods;
-use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::error::{Error, ErrorResult};
 use servo_arc::Arc;
 use servo_config::pref;
@@ -274,7 +273,7 @@ impl DocumentOrShadowRoot {
     /// <https://html.spec.whatwg.org/multipage/#dom-documentorshadowroot-activeelement-dev>
     pub(crate) fn active_element(&self, this: &Node) -> Option<DomRoot<Element>> {
         // Step 1. Let candidate be this's node document's focused area's DOM anchor.
-        let document = self.window.Document();
+        let document = this.owner_doc();
         let candidate = document
             .focus_handler()
             .focused_area()

@@ -292,6 +292,14 @@ impl DocumentFocusHandler {
         }
         if let Some(newly_focused_element) = new_focusable_area.element() {
             recursively_set_focus_status(no_gc, newly_focused_element, true);
+            // A blur handler or its microtasks can focus another element
+            // during focus fixup. Even if script synchronously flushes style,
+            // check the new focus target on the next rendering opportunity.
+            newly_focused_element
+                .owner_document()
+                .add_rendering_update_reason(
+                    crate::dom::document::RenderingUpdateReason::FocusChanged,
+                );
 
             // We should never show a focus ring on an iframe, since focus is handled separately
             // inside of that iframe

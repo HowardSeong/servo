@@ -5913,6 +5913,9 @@ impl VirtualMethods for Element {
         }
 
         self.register_current_id_and_name_attribute(cx);
+        if context.tree_connected && self.has_attribute(&local_name!("autofocus")) {
+            self.owner_document().enqueue_autofocus(self);
+        }
     }
 
     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {

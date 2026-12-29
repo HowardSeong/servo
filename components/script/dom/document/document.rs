@@ -435,6 +435,8 @@ bitflags! {
         /// one more rendering update possibility after this happens, so that any potential screenshot
         /// reflects the up-to-date contents.
         const FontReadyPromiseFulfilled = 1 << 2;
+        const AutofocusCandidate = 1 << 3;
+        const FocusChanged = 1 << 4;
     }
 }
 
@@ -581,6 +583,9 @@ pub(crate) struct Document {
     referrer: Option<String>,
     /// <https://html.spec.whatwg.org/multipage/#target-element>
     target_element: MutNullableDom<Element>,
+    /// In insertion order on the top-level document, not in tree order.
+    autofocus_candidates: DomRefCell<VecDeque<Dom<Element>>>,
+    autofocus_processed: Cell<bool>,
     /// <https://html.spec.whatwg.org/multipage/#concept-document-policy-container>
     #[no_trace]
     #[conditional_malloc_size_of]
@@ -4698,6 +4703,8 @@ impl Document {
             inherited_cookie_url,
             referrer,
             target_element: MutNullableDom::new(None),
+            autofocus_candidates: Default::default(),
+            autofocus_processed: Cell::new(false),
             policy_container: DomRefCell::new(StdArc::new(PolicyContainer::default())),
             preloaded_resources: Default::default(),
             ignore_destructive_writes_counter: Default::default(),
@@ -4826,6 +4833,106 @@ impl Document {
     /// Get the [`Document`]'s [`DocumentEventHandler`].
     pub(crate) fn event_handler(&self) -> &DocumentEventHandler {
         &self.event_handler
+    }
+
+    // A same-origin grandchild cannot request focus through an intervening
+    // cross-origin or remote browsing context.
+    fn autofocus_top_document(&self) -> Option<DomRoot<Document>> {
+        let mut current = DomRoot::from_ref(self);
+        loop {
+            if !current.is_fully_active()
+                || !self.origin().same_origin(&current.origin())
+                || current.has_active_sandboxing_flag(
+                    SandboxingFlagSet::SANDBOXED_AUTOMATIC_FEATURES_BROWSING_CONTEXT_FLAG,
+                )
+            {
+                return None;
+            }
+            if current.window().is_top_level() {
+                return Some(current);
+            }
+            let parent = current
+                .window()
+                .window_proxy()
+                .frame_element()?
+                .owner_document();
+            current = parent;
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#the-autofocus-attribute>
+    pub(crate) fn enqueue_autofocus(&self, element: &Element) {
+        let Some(top) = self.autofocus_top_document() else {
+            return;
+        };
+        if top.autofocus_processed.get() {
+            return;
+        }
+        let mut queue = top.autofocus_candidates.borrow_mut();
+        queue.retain(|candidate| &**candidate != element);
+        queue.push_back(Dom::from_ref(element));
+        top.add_rendering_update_reason(RenderingUpdateReason::AutofocusCandidate);
+    }
+
+    pub(crate) fn finish_autofocus(&self) {
+        if let Some(top) = self.autofocus_top_document() {
+            top.autofocus_processed.set(true);
+            top.autofocus_candidates.borrow_mut().clear();
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#flush-autofocus-candidates>
+    pub(crate) fn flush_autofocus_candidates(&self, cx: &mut JSContext) {
+        use crate::dom::bindings::codegen::Bindings::HTMLOrSVGOrMathMLElementBinding::FocusOptions;
+        if self.autofocus_candidates.borrow().is_empty() {
+            return;
+        }
+        if self.focus_handler().focused_area().element().is_some()
+            || self.target_element.get().is_some()
+        {
+            self.finish_autofocus();
+            return;
+        }
+        loop {
+            // Never keep a queue borrow across layout or a focus event.
+            let Some(element) = self
+                .autofocus_candidates
+                .borrow()
+                .front()
+                .map(|entry| DomRoot::from_ref(&**entry))
+            else {
+                return;
+            };
+            let document = element.owner_document();
+            if document.has_a_stylesheet_that_is_blocking_scripts() && document.is_fully_active() {
+                return;
+            }
+            self.autofocus_candidates.borrow_mut().pop_front();
+            let node = element.upcast::<Node>();
+            if !node.is_connected()
+                || document.autofocus_top_document().as_deref() != Some(self)
+                || document.target_element.get().is_some()
+                || node
+                    .inclusive_ancestors(ShadowIncluding::Yes)
+                    .any(|ancestor| {
+                        ancestor.downcast::<Element>().is_some_and(|element| {
+                            element.is::<crate::dom::types::HTMLDialogElement>()
+                                || element.has_attribute(&local_name!("popover"))
+                        })
+                    })
+            {
+                continue;
+            }
+            if node
+                .get_the_focusable_area(cx, FocusTrigger::Script)
+                .is_none()
+            {
+                continue;
+            }
+            self.finish_autofocus();
+            element.focus(cx, &FocusOptions::default(), FocusTrigger::Script);
+            return;
+        }
     }
 
     /// Get the [`Document`]'s [`DocumentFocusHandler`].

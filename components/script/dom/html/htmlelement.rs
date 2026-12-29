@@ -924,12 +924,7 @@ impl HTMLElement {
             .focus_handler()
             .focus(cx, control, FocusTrigger::Script);
 
-        // TODO: Step 7. Let topDocument be the active document of control's node document's
-        // node navigable's top-level traversable.
-        // TODO: Step 8. If control's node document's origin is not the same as the origin of
-        // topDocument, then return.
-        // TODO: Step 9. Empty topDocument's autofocus candidates.
-        // TODO: Step 10. Set topDocument's autofocus processed flag to true.
+        self.owner_document().finish_autofocus();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#check-popover-validity>

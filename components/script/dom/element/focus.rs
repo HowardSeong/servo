@@ -18,11 +18,43 @@ use crate::dom::Node;
 use crate::dom::bindings::codegen::Bindings::HTMLOrSVGOrMathMLElementBinding::FocusOptions;
 use crate::dom::bindings::root::UnrootedDom;
 use crate::dom::document::focus::FocusableAreaKind;
+use crate::dom::html::htmlareaelement::HTMLAreaElement;
+use crate::dom::html::htmlimageelement::HTMLImageElement;
+use crate::dom::iterators::ShadowIncluding;
+use crate::dom::node::NodeTraits;
 use crate::dom::node::focus::FocusTrigger;
 use crate::dom::types::{Element, HTMLElement};
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollRequirement};
 
 impl Element {
+    // An image map area has no layout box of its own. Use the first
+    // rendered image referencing the area instead of the map's display.
+    fn has_focus_surface(&self, cx: &mut JSContext) -> bool {
+        let Some(area) = self.downcast::<HTMLAreaElement>() else {
+            return self.has_css_layout_box_deprecated(cx);
+        };
+        self.owner_document()
+            .upcast::<Node>()
+            .traverse_preorder(ShadowIncluding::No)
+            .any(|node| {
+                let Some(image) = node.downcast::<HTMLImageElement>() else {
+                    return false;
+                };
+                image
+                    .areas()
+                    .is_some_and(|areas| areas.iter().any(|entry| &**entry == area))
+                    && image.upcast::<Element>().has_css_layout_box_deprecated(cx)
+                    && image.upcast::<Element>().has_css_layout_box()
+                    && !node.is_inert_without_reflow()
+                    && image
+                        .upcast::<Element>()
+                        .style_without_reflow()
+                        .is_some_and(|style| {
+                            style.get_inherited_box().visibility == Visibility::Visible
+                        })
+            })
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#focusable-area>
     ///
     /// The list of focusable areas at this point in the specification is both incomplete and leaves
@@ -36,10 +68,10 @@ impl Element {
     pub(crate) fn focusable_area_kind(&self, cx: &mut JSContext) -> FocusableAreaKind {
         // Do not allow unrendered, disconnected, disabled or inert nodes to be focusable areas ever.
         let node: &Node = self.upcast();
-        if !node.is_connected() ||
-            !self.has_css_layout_box_deprecated(cx) ||
-            self.is_actually_disabled() ||
-            node.is_inert(cx)
+        if !node.is_connected()
+            || !self.has_focus_surface(cx)
+            || self.is_actually_disabled()
+            || node.is_inert(cx)
         {
             return Default::default();
         }
@@ -96,7 +128,7 @@ impl Element {
         let is_focusable_area_due_to_type = match type_id {
             // >  - a elements that have an href attribute
             NodeTypeId::Element(ElementTypeId::HTMLElement(
-                HTMLElementTypeId::HTMLAnchorElement,
+                HTMLElementTypeId::HTMLAnchorElement | HTMLElementTypeId::HTMLAreaElement,
             )) => self.has_attribute(&local_name!("href")),
 
             // >  - input elements whose type attribute are not in the Hidden state

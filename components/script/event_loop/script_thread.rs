@@ -1205,8 +1205,7 @@ impl ScriptThread {
             // `process_pending_input_events` handles the focusing steps as well as other events
             // from `Paint`.
 
-            // TODO: Should this be broken and to match the specification more closely? For instance see
-            // https://html.spec.whatwg.org/multipage/#flush-autofocus-candidates.
+            document.flush_autofocus_candidates(cx);
             self.process_pending_input_events(cx, *pipeline_id);
 
             // > 8. For each doc of docs, run the resize steps for doc. [CSSOMVIEW]

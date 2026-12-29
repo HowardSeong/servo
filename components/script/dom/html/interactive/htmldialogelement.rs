@@ -507,10 +507,7 @@ impl HTMLDialogElement {
                 .focus(cx, &control.take().unwrap(), FocusTrigger::Script);
         }
 
-        // TODO: Step 7. Let topDocument be control's node navigable's top-level traversable's active document.
-        // TODO: Step 8. If control's node document's origin is not the same as the origin of topDocument, then return.
-        // TODO: Step 9. Empty topDocument's autofocus candidates.
-        // TODO: Step 10. Set topDocument's autofocus processed flag to true.
+        self.owner_document().finish_autofocus();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dialog-setup-steps>
