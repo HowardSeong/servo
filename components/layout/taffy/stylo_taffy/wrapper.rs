@@ -92,7 +92,7 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<'_, T> {
         sides
     }
 
-    fn grid_size<U: taffy::style_helpers::TaffyZero>(
+    fn grid_size<U: taffy::style_helpers::TaffyAuto>(
         &self,
         size: taffy::Size<U>,
     ) -> taffy::Size<U> {
@@ -105,10 +105,10 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<'_, T> {
         // Only the subgrid itself contributes on its standalone axis.
         if let Some(item) = self.contribution {
             if !item.columns_shared {
-                size.width = U::ZERO;
+                size.width = U::AUTO;
             }
             if !item.rows_shared {
-                size.height = U::ZERO;
+                size.height = U::AUTO;
             }
         }
         size
