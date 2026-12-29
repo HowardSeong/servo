@@ -23,6 +23,9 @@ pub(crate) struct Subgrid {
 pub(crate) struct Axis {
     pub list: TrackList<LengthPercentage, i32>,
     pub gap: f32,
+    // Taffy requires nonnegative track sizes. Keep the signed displacement
+    // of each following line when the local gutter consumes a whole track.
+    line_adjustments: Vec<f32>,
 }
 
 fn local_names(list: &LineNameList<i32>, count: usize) -> Vec<Vec<CustomIdent>> {
@@ -77,6 +80,14 @@ pub(crate) fn serialize(list: &LineNameList<i32>, tracks: usize) -> String {
 }
 
 impl Axis {
+    pub fn adjustment(&self, line: u16, implicit: u16) -> f32 {
+        let index = line.saturating_sub(1).saturating_sub(implicit);
+        self.line_adjustments
+            .get(usize::from(index))
+            .copied()
+            .unwrap_or_default()
+    }
+
     fn project(
         template: &GenericGridTemplateComponent<LengthPercentage, i32>,
         parent: &taffy::DetailedGridTracksInfo<Atom>,
@@ -106,6 +117,8 @@ impl Axis {
             .max(0.);
         let mut line_names = local_names(names, count + 1);
         let mut values = Vec::with_capacity(count);
+        let mut line_adjustments = Vec::with_capacity(count);
+        let mut adjustment = 0.;
         for (index, names) in line_names.iter_mut().enumerate() {
             let parent_line = if reverse { end - index } else { start + index };
             names.extend(
@@ -133,6 +146,8 @@ impl Axis {
             if index + 1 == count {
                 size -= edges.1;
             }
+            line_adjustments.push(adjustment);
+            adjustment += size.min(0.);
             let breadth = LengthPercentage::new_length(CSSPixelLength::new(size.max(0.)));
             values.push(TrackListValue::TrackSize(TrackSize::Breadth(
                 TrackBreadth::Breadth(breadth),
@@ -140,6 +155,7 @@ impl Axis {
         }
         Some(Self {
             gap,
+            line_adjustments,
             list: TrackList {
                 auto_repeat_index: usize::MAX,
                 values: values.into(),

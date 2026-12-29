@@ -90,17 +90,33 @@ impl TaffyContainerContext<'_> {
     /// Resolve inherited tracks once parent placement and track sizing are complete.
     /// Parent lines can move without changing the child's total available size,
     /// so an ordinary size-only formatting context cache is insufficient.
-    fn layout_subgrid(&mut self, child: &mut TaffyItemBox, child_id: usize, item_index: usize) {
+    fn finish_grid_item(&mut self, child: &mut TaffyItemBox, child_id: usize, item_index: usize) {
         let TaffyItemBoxInner::InFlowBox(context) = &child.taffy_level_box else {
-            return;
-        };
-        let Some(grid) = context.grid_container() else {
             return;
         };
         let Some(SpecificLayoutInfo::Grid(parent)) = &self.specific_layout_info else {
             return;
         };
         let Some(placement) = parent.info.items.get(item_index) else {
+            return;
+        };
+        if let Some(inherited) = self.subgrid {
+            if let Some(columns) = &inherited.columns {
+                let dx = columns.adjustment(
+                    placement.column_start,
+                    parent.info.columns.negative_implicit_tracks,
+                );
+                child.taffy_layout.location.x +=
+                    if self.style.writing_mode.is_bidi_ltr() { dx } else { -dx };
+            }
+            if let Some(rows) = &inherited.rows {
+                child.taffy_layout.location.y += rows.adjustment(
+                    placement.row_start,
+                    parent.info.rows.negative_implicit_tracks,
+                );
+            }
+        }
+        let Some(grid) = context.grid_container() else {
             return;
         };
         let layout = &child.taffy_layout;
@@ -644,7 +660,7 @@ impl TaffyContainer {
                 }
 
                 if matches!(child.taffy_level_box, TaffyItemBoxInner::InFlowBox(_)) {
-                    container_ctx.layout_subgrid(&mut child, child_id, in_flow_index);
+                    container_ctx.finish_grid_item(&mut child, child_id, in_flow_index);
                     in_flow_index += 1;
                 }
                 let layout = &child.taffy_layout;

@@ -412,11 +412,17 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
 
     #[inline]
     fn align_content(&self) -> taffy::AlignContent {
+        if self.subgrid.is_some_and(|grid| grid.rows.is_some()) {
+            return taffy::AlignContent::START;
+        }
         convert::content_alignment(self.style.get_position().align_content)
     }
 
     #[inline]
     fn justify_content(&self) -> taffy::JustifyContent {
+        if self.subgrid.is_some_and(|grid| grid.columns.is_some()) {
+            return taffy::JustifyContent::START;
+        }
         convert::content_alignment(self.style.get_position().justify_content)
     }
 
