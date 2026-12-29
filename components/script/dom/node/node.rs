@@ -726,6 +726,16 @@ impl Node {
         )
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#delegating-its-rendering-to-its-children>
+    pub(crate) fn delegates_rendering(&self) -> bool {
+        matches!(
+            self.owner_window()
+                .layout()
+                .node_rendering_type(self.to_trusted_node_address(), None),
+            NodeRenderingType::DelegatesRendering
+        )
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#being-rendered>
     pub(crate) fn is_being_rendered(&self, pseudo_element: Option<PseudoElement>) -> bool {
         matches!(

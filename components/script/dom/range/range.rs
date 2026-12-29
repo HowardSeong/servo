@@ -11,7 +11,7 @@ use dom_struct::dom_struct;
 use euclid::Rect;
 use js::context::{JSContext, NoGC};
 use js::jsapi::JSTracer;
-use layout_api::BoxAreaType;
+use layout_api::{BoxAreaType, QueryMsg};
 use servo_base::text::{RangeAny, Utf16CodeUnits, Utf32CodeUnits};
 use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
@@ -437,8 +437,10 @@ impl Range {
             return vec![];
         }
 
-        // Include every selected text fragment but only the outermost
-        // fully selected elements. Element offsets refer to child indices.
+        // A display:contents ancestor contributes no border box. Include
+        // the first boxes below it, retaining DOM order and all selected
+        // text fragments. Flush before consulting the layout box types.
+        start.owner_window().layout_reflow(cx, QueryMsg::StyleQuery);
         let nodes: Vec<_> = self
             .CommonAncestorContainer()
             .traverse_preorder(ShadowIncluding::No)
@@ -448,8 +450,10 @@ impl Range {
                 }
                 node.is::<Element>()
                     && self.contains(cx.no_gc(), node)
+                    && !node.delegates_rendering()
                     && !node
-                        .GetParentNode()
+                        .ancestors()
+                        .find(|ancestor| !ancestor.delegates_rendering())
                         .is_some_and(|parent| self.contains(cx.no_gc(), &parent))
             })
             .collect();
