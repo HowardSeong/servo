@@ -377,7 +377,7 @@ impl IntersectionObserver {
         cx: &mut JSContext,
         document: &Document,
         time: CrossProcessInstant,
-        root_bounds: Rect<Au, CSSPixel>,
+        root_bounds: Option<Rect<Au, CSSPixel>>,
         bounding_client_rect: Rect<Au, CSSPixel>,
         intersection_rect: Rect<Au, CSSPixel>,
         is_intersecting: bool,
@@ -397,7 +397,7 @@ impl IntersectionObserver {
             )
         };
 
-        let root_bounds = rect_to_domrectreadonly(root_bounds);
+        let root_bounds = root_bounds.map(&mut rect_to_domrectreadonly);
         let bounding_client_rect = rect_to_domrectreadonly(bounding_client_rect);
         let intersection_rect = rect_to_domrectreadonly(intersection_rect);
 
@@ -412,7 +412,7 @@ impl IntersectionObserver {
             self.owner_doc.window(),
             None,
             time,
-            Some(&root_bounds),
+            root_bounds.as_deref(),
             &bounding_client_rect,
             &intersection_rect,
             is_intersecting,
@@ -514,9 +514,16 @@ impl IntersectionObserver {
     ///
     /// <https://w3c.github.io/IntersectionObserver/#intersectionobserver-root-intersection-rectangle>
     pub(crate) fn root_intersection_rectangle(&self) -> Option<Rect<Au, CSSPixel>> {
-        let intersection_rectangle = match self.concrete_root() {
+        let root = self.concrete_root()?;
+        let root_scrolls = match &root {
+            ElementOrDocument::Element(element) => {
+                element.establishes_scroll_container_without_reflow()
+            },
+            ElementOrDocument::Document(_) => true,
+        };
+        let intersection_rectangle = match root {
             // Handle if root is an element.
-            Some(ElementOrDocument::Element(element)) => {
+            ElementOrDocument::Element(element) => {
                 // TODO: recheck scrollbar approach and clip-path clipping from Chromium implementation.
                 if IntersectionObserver::has_content_clip(&element) {
                     // > Otherwise, if the intersection root has a content clip, it’s the element’s padding area.
@@ -527,7 +534,7 @@ impl IntersectionObserver {
                 }
             },
             // Handle if root is a Document, which includes implicit root and explicit Document root.
-            Some(ElementOrDocument::Document(document)) => {
+            ElementOrDocument::Document(document) => {
                 // > If the intersection root is a document, it’s the size of the document's viewport
                 // > (note that this processing step can only be reached if the document is fully active).
                 // TODO: viewport should consider native scrollbar if exist. Recheck Servo's scrollbar approach.
@@ -537,7 +544,6 @@ impl IntersectionObserver {
                     Au::from_f32_px(viewport.height),
                 )))
             },
-            None => None,
         };
 
         // > When calculating the root intersection rectangle for a same-origin-domain target,
@@ -546,13 +552,24 @@ impl IntersectionObserver {
         // > indicating the amount the top, right, bottom, and left edges, respectively, are offset by,
         // > with positive lengths indicating an outward offset. Percentages are resolved relative to
         // > the width of the undilated rectangle.
-        // TODO(stevennovaryo): add check for same-origin-domain
         intersection_rectangle.map(|intersection_rectangle| {
             let margin = Self::resolve_percentages_with_basis(
                 &self.root_margin.borrow(),
                 intersection_rectangle,
             );
-            intersection_rectangle.outer_rect(margin)
+            // The loop through containing blocks stops before the root.
+            // A scrollable root also gets scrollMargin, resolved against
+            // the original scrollport, independently of rootMargin.
+            let expanded = intersection_rectangle.outer_rect(margin);
+            if root_scrolls {
+                let scroll_margin = Self::resolve_percentages_with_basis(
+                    &self.scroll_margin.borrow(),
+                    intersection_rectangle,
+                );
+                expanded.outer_rect(scroll_margin)
+            } else {
+                expanded
+            }
         })
     }
 
@@ -729,7 +746,7 @@ impl IntersectionObserver {
             if time - registration.last_update_time.get() <
                 Duration::from_millis(self.delay.get().max(0) as u64)
             {
-                return;
+                continue;
             }
 
             // Step 3
@@ -737,8 +754,28 @@ impl IntersectionObserver {
             registration.last_update_time.set(time);
 
             // step 4-14
-            let intersection_output =
-                self.maybe_compute_intersection_output(cx, target, root_bounds);
+            // Only expose root geometry and margin adjustments to a
+            // same-origin-domain target. A remote top-level document may
+            // have no local proxy, including for sandboxed subframes.
+            let same_origin_domain = self.concrete_root().is_some_and(|root| {
+                let root_document = match root {
+                    ElementOrDocument::Document(document) => document,
+                    ElementOrDocument::Element(element) => element.owner_document(),
+                };
+                let target_document = target.owner_document();
+                root_document.origin().same_origin_domain(&target_document.origin())
+            });
+            let intersection_output = if same_origin_domain {
+                self.maybe_compute_intersection_output(cx, target, root_bounds)
+            } else {
+                // No remote clipping information is available here. Do not
+                // infer intersection from the child viewport or disclose
+                // the enclosing viewport. Keep the target's own geometry.
+                IntersectionObservationOutput {
+                    target_rect: target.upcast::<Node>().border_box_without_reflow().unwrap_or_default(),
+                    ..IntersectionObservationOutput::default_skipped()
+                }
+            };
 
             // Step 15-17
             // > 15. Let previousThresholdIndex be the registration’s previousThresholdIndex property.
@@ -758,13 +795,11 @@ impl IntersectionObserver {
                 intersection_output.is_intersecting != previous_is_intersecting ||
                 intersection_output.is_visible != previous_is_visible
             {
-                // TODO(stevennovaryo): Per IntersectionObserverEntry interface, the rootBounds
-                //                      should be null for cross-origin-domain target.
                 self.queue_an_intersectionobserverentry(
                     cx,
                     document,
                     time,
-                    intersection_output.root_bounds,
+                    same_origin_domain.then_some(intersection_output.root_bounds),
                     intersection_output.target_rect,
                     intersection_output.intersection_rect,
                     intersection_output.is_intersecting,
