@@ -20,4 +20,6 @@ interface SVGLength {
   [Throws] attribute float value;
   [SetterThrows] attribute float valueInSpecifiedUnits;
   [SetterThrows] attribute DOMString valueAsString;
+  [Throws] undefined newValueSpecifiedUnits(unsigned short unitType, float valueInSpecifiedUnits);
+  [Throws] undefined convertToSpecifiedUnits(unsigned short unitType);
 };

@@ -11,9 +11,7 @@ use js::rust::HandleObject;
 use script_bindings::str::DOMString;
 use style::attr::AttrValue;
 use style::parser::ParserContext;
-use style::properties::{
-    LonghandId, PropertyDeclaration, PropertyId, SourcePropertyDeclaration, longhands,
-};
+use style::properties::{PropertyDeclaration, PropertyId, SourcePropertyDeclaration, longhands};
 use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
 use style::values::generics::NonNegative;
 use style::values::specified;
@@ -32,31 +30,49 @@ use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{Node, NodeTraits};
-use crate::dom::svg::svgcircleelement::SVGCircleElement;
-use crate::dom::svg::svgellipseelement::SVGEllipseElement;
-use crate::dom::svg::svgimageelement::SVGImageElement;
+use crate::dom::node::{ChildrenMutation, Node, NodeTraits};
 use crate::dom::svg::svgpathelement::SVGPathElement;
-use crate::dom::svg::svgrectelement::SVGRectElement;
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
 
-const PRESENTATION_PROPERTIES: &[LonghandId] = &[
-    LonghandId::Fill,
-    LonghandId::FillOpacity,
-    LonghandId::FillRule,
-    LonghandId::Stroke,
-    LonghandId::StrokeWidth,
-    LonghandId::StrokeLinecap,
-    LonghandId::StrokeLinejoin,
-    LonghandId::StrokeDasharray,
-    LonghandId::StrokeDashoffset,
-    LonghandId::StrokeMiterlimit,
-    LonghandId::StrokeOpacity,
-    LonghandId::Display,
-    LonghandId::Visibility,
-    LonghandId::Opacity,
-    LonghandId::Clip,
-];
+/// Only SVG presentation attributes participate in the CSS cascade.
+/// Geometry and transform aliases depend on the target element.
+/// <https://svgwg.org/svg2-draft/styling.html#PresentationAttributes>
+fn presentation_property<'a>(tag: &str, attribute: &'a str) -> Option<&'a str> {
+    match attribute {
+        "cx" | "cy" if matches!(tag, "circle" | "ellipse") => Some(attribute),
+        "r" if tag == "circle" => Some(attribute),
+        "rx" | "ry" if matches!(tag, "ellipse" | "rect") => Some(attribute),
+        "x" | "y" | "width" | "height" if matches!(tag, "foreignObject" | "image" | "rect") => {
+            Some(attribute)
+        },
+        "fill"
+            if matches!(
+                tag,
+                "animate" | "animateMotion" | "animateTransform" | "set"
+            ) =>
+        {
+            None
+        },
+        "patternTransform" if tag == "pattern" => Some("transform"),
+        "gradientTransform" if matches!(tag, "linearGradient" | "radialGradient") => {
+            Some("transform")
+        },
+        "transform" if !matches!(tag, "linearGradient" | "radialGradient" | "pattern") => {
+            Some(attribute)
+        },
+        "alignment-baseline" | "baseline-shift" | "clip" | "clip-path" | "color" | "cursor"
+        | "direction" | "display" | "dominant-baseline" | "fill" | "fill-opacity" | "fill-rule"
+        | "filter" | "font-family" | "font-size" | "font-stretch" | "font-style"
+        | "font-variant" | "font-weight" | "image-rendering" | "letter-spacing" | "opacity"
+        | "overflow" | "pointer-events" | "stroke" | "stroke-dasharray" | "stroke-dashoffset"
+        | "stroke-linecap" | "stroke-linejoin" | "stroke-miterlimit" | "stroke-opacity"
+        | "stroke-width" | "text-decoration" | "text-rendering" | "transform-origin"
+        | "unicode-bidi" | "visibility" | "white-space" | "word-spacing" | "writing-mode" => {
+            Some(attribute)
+        },
+        _ => None,
+    }
+}
 
 #[dom_struct]
 pub(crate) struct SVGElement {
@@ -102,6 +118,21 @@ impl SVGElement {
         )
     }
 
+    // Filter primitives, gradients and other SVG descendants may change
+    // without generating CSS style damage. Invalidate the enclosing image
+    // for those changes too. Detached serialization copies have no cache.
+    fn invalidate_enclosing_images(&self, no_gc: &NoGC) {
+        let node = self.upcast::<Node>();
+        if !node.is_connected() {
+            return;
+        }
+        for ancestor in node.ancestors() {
+            if let Some(svg) = ancestor.downcast::<SVGSVGElement>() {
+                svg.invalidate_cached_descendants(no_gc);
+            }
+        }
+    }
+
     fn as_element(&self) -> &Element {
         self.upcast::<Element>()
     }
@@ -121,6 +152,7 @@ impl VirtualMethods for SVGElement {
         self.super_type()
             .unwrap()
             .attribute_mutated(cx, attr, mutation);
+        self.invalidate_enclosing_images(cx.no_gc());
         let element = self.as_element();
         if let (&local_name!("nonce"), mutation) = (attr.local_name(), mutation) {
             match mutation {
@@ -135,23 +167,21 @@ impl VirtualMethods for SVGElement {
         }
     }
 
+    fn children_changed(&self, cx: &mut JSContext, mutation: &ChildrenMutation) {
+        self.super_type().unwrap().children_changed(cx, mutation);
+        self.invalidate_enclosing_images(cx.no_gc());
+    }
+
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
         let name = attr.local_name();
-        PRESENTATION_PROPERTIES.iter().any(|id| id.name() == &**name) ||
-            matches!(
-                name,
-                &local_name!("cx") |
-                    &local_name!("cy") |
-                    &local_name!("r") |
-                    &local_name!("rx") |
-                    &local_name!("ry") |
-                    &local_name!("x") |
-                    &local_name!("y") |
-                    &local_name!("width") |
-                    &local_name!("height") |
-                    &local_name!("d")
-            ) ||
-            self.super_type()
+        let tag = self.as_element().local_name();
+        presentation_property(tag, name).is_some()
+            || matches!(
+                (&**tag, &**name),
+                ("path", "d") | ("svg", "width" | "height")
+            )
+            || self
+                .super_type()
                 .unwrap()
                 .attribute_affects_presentational_hints(attr)
     }
@@ -194,8 +224,8 @@ impl SVGElementMethods<crate::DomTypeHolder> for SVGElement {
             .into_parent();
         while let Some(node) = ancestor {
             let element = node.downcast::<Element>()?;
-            if element.namespace() != &ns!(svg) ||
-                element.local_name() == &local_name!("foreignObject")
+            if element.namespace() != &ns!(svg)
+                || element.local_name() == &local_name!("foreignObject")
             {
                 return None;
             }
@@ -255,7 +285,12 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
     ) {
         let element = self.upcast::<Element>();
 
-        if element.is::<SVGSVGElement>() {
+        if element.is::<SVGSVGElement>()
+            && !element
+                .upcast::<Node>()
+                .parent_node_ref()
+                .is_some_and(|parent| parent.is::<SVGElement>())
+        {
             if let Some(width) = element
                 .get_attr_for_layout(&ns!(), &local_name!("width"))
                 .and_then(AttrValue::as_length_percentage)
@@ -288,52 +323,29 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
             Default::default(),
         );
 
-        // Parse one longhand, not a declaration list. The normal CSS
-        // declaration parser preserves deferred var() values and CSS-wide
-        // keywords while the SVG context accepts unitless lengths.
-        let mut parse_attribute = |id: LonghandId| {
-            let Some(value) = element.get_attr_val_for_layout(&ns!(), &LocalName::from(id.name()))
-            else {
+        // Parse one property, never a declaration list. Only visit names
+        // present on the element, including any shorthand attributes.
+        element.each_attr_name_for_layout(|name| {
+            let Some(property) = presentation_property(element.local_name(), name) else {
+                return;
+            };
+            let Ok(id) = PropertyId::parse(property, &parser_context) else {
+                return;
+            };
+            let Some(value) = element.get_attr_val_for_layout(&ns!(), name) else {
                 return;
             };
             let mut source = SourcePropertyDeclaration::default();
             let mut parser = cssparser::Parser::new(value);
             let result = parser.parse_entirely(|input| {
-                PropertyDeclaration::parse_into(
-                    &mut source,
-                    PropertyId::NonCustom(id.into()),
-                    &mut parser_context,
-                    input,
-                )
+                PropertyDeclaration::parse_into(&mut source, id, &mut parser_context, input)
             });
             if result.is_ok() {
                 for property in source.drain().declarations {
                     push(property);
                 }
             }
-        };
-        for &id in PRESENTATION_PROPERTIES {
-            parse_attribute(id);
-        }
-
-        // Only the applicable shapes map geometry attributes to CSS.
-        if element.is::<SVGCircleElement>() || element.is::<SVGEllipseElement>() {
-            parse_attribute(LonghandId::Cx);
-            parse_attribute(LonghandId::Cy);
-        }
-        if element.is::<SVGCircleElement>() {
-            parse_attribute(LonghandId::R);
-        }
-        if element.is::<SVGEllipseElement>() || element.is::<SVGRectElement>() {
-            parse_attribute(LonghandId::Rx);
-            parse_attribute(LonghandId::Ry);
-        }
-        if element.is::<SVGRectElement>() || element.is::<SVGImageElement>() {
-            parse_attribute(LonghandId::X);
-            parse_attribute(LonghandId::Y);
-            parse_attribute(LonghandId::Width);
-            parse_attribute(LonghandId::Height);
-        }
+        });
         // <path>: https://svgwg.org/svg2-draft/paths.html#PathElement
         if element.downcast::<SVGPathElement>().is_some() {
             // The d CSS property only accepts `none` or `path(<string>)`,

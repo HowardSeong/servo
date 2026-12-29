@@ -26,8 +26,10 @@ use xml5ever::serialize::TraversalScope;
 
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+use crate::dom::bindings::codegen::Bindings::SVGSVGElementBinding::SVGSVGElementMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
+use crate::dom::bindings::root::MutNullableDom;
 use crate::dom::bindings::root::{DomRoot, LayoutDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::console::Console;
@@ -39,12 +41,18 @@ use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{
     ChildrenMutation, CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext,
 };
+use crate::dom::svg::svganimatedlength::SVGAnimatedLength;
 use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+use crate::dom::svg::svglength::SVGLength;
 
 #[dom_struct]
 pub(crate) struct SVGSVGElement {
     svggraphicselement: SVGGraphicsElement,
+    x: MutNullableDom<SVGAnimatedLength>,
+    y: MutNullableDom<SVGAnimatedLength>,
+    width: MutNullableDom<SVGAnimatedLength>,
+    height: MutNullableDom<SVGAnimatedLength>,
     #[no_trace]
     uuid: Uuid,
     viewbox_ratio: Cell<Option<f32>>,
@@ -62,6 +70,10 @@ impl SVGSVGElement {
         document: &Document,
     ) -> SVGSVGElement {
         SVGSVGElement {
+            x: Default::default(),
+            y: Default::default(),
+            width: Default::default(),
+            height: Default::default(),
             svggraphicselement: SVGGraphicsElement::new_inherited(local_name, prefix, document),
             uuid: Uuid::new_v4(),
             viewbox_ratio: Default::default(),
@@ -118,7 +130,8 @@ impl SVGSVGElement {
         let data_url = format!("data:image/svg+xml;base64,{base64_encoded_source}");
         match ServoUrl::parse(&data_url) {
             Ok(url) => {
-                if matches!(&*self.cached_serialized_data_url.borrow(), Some(Ok(old)) if old == &url) {
+                if matches!(&*self.cached_serialized_data_url.borrow(), Some(Ok(old)) if old == &url)
+                {
                     return false;
                 }
                 if self.cached_serialized_data_url.borrow().is_some() {
@@ -177,8 +190,8 @@ impl SVGSVGElement {
 
     fn process_use_elements(&self, cx: &mut JSContext, root_node: &Node) {
         for node in root_node.traverse_preorder(ShadowIncluding::No) {
-            if let Some(element) = node.downcast::<Element>() &&
-                element.local_name() == &local_name!("use")
+            if let Some(element) = node.downcast::<Element>()
+                && element.local_name() == &local_name!("use")
             {
                 self.process_single_use_element(cx, element, root_node)
             }
@@ -228,6 +241,12 @@ impl SVGSVGElement {
         let _ = root_node.AppendChild(cx, &cloned_node);
     }
 
+    pub(crate) fn invalidate_cached_descendants(&self, no_gc: &NoGC) {
+        if self.cached_serialized_data_url.borrow().is_some() {
+            self.invalidate_cached_serialized_subtree_and_rasterization_result(no_gc);
+        }
+    }
+
     fn invalidate_cached_serialized_subtree_and_rasterization_result(&self, no_gc: &NoGC) {
         let owner_window = self.owner_window();
         owner_window
@@ -248,8 +267,11 @@ impl SVGSVGElement {
 
     /// <https://www.w3.org/TR/SVG11/coords.html#ViewBoxAttribute>
     pub fn ratio_from_view_box(&self, view_box: Option<&DOMString>) -> Option<f32> {
-        let view_box = view_box?;
+        let (width, height) = self.view_box_dimensions(view_box?)?;
+        Some(width / height)
+    }
 
+    pub(crate) fn view_box_dimensions(&self, view_box: &DOMString) -> Option<(f32, f32)> {
         let view_box_str = view_box.str();
         let mut iter = view_box_str
             .split(|c| char_is_whitespace(c) || c == ',')
@@ -274,7 +296,7 @@ impl SVGSVGElement {
         }
 
         if iter.next().is_none() {
-            Some(width as f32 / height as f32)
+            Some((width as f32, height as f32))
         } else {
             None
         }
@@ -299,6 +321,34 @@ impl<'dom> LayoutDom<'dom, SVGSVGElement> {
             view_box_ratio,
             svg_id,
         }
+    }
+}
+
+impl SVGSVGElementMethods<crate::DomTypeHolder> for SVGSVGElement {
+    fn X(&self, cx: &mut js::context::JSContext) -> DomRoot<SVGAnimatedLength> {
+        self.x
+            .or_init(|| SVGAnimatedLength::new(cx, self.upcast::<Element>(), LocalName::from("x")))
+    }
+
+    fn Y(&self, cx: &mut js::context::JSContext) -> DomRoot<SVGAnimatedLength> {
+        self.y
+            .or_init(|| SVGAnimatedLength::new(cx, self.upcast::<Element>(), LocalName::from("y")))
+    }
+
+    fn Width(&self, cx: &mut js::context::JSContext) -> DomRoot<SVGAnimatedLength> {
+        self.width.or_init(|| {
+            SVGAnimatedLength::new(cx, self.upcast::<Element>(), LocalName::from("width"))
+        })
+    }
+
+    fn Height(&self, cx: &mut js::context::JSContext) -> DomRoot<SVGAnimatedLength> {
+        self.height.or_init(|| {
+            SVGAnimatedLength::new(cx, self.upcast::<Element>(), LocalName::from("height"))
+        })
+    }
+
+    fn CreateSVGLength(&self, cx: &mut JSContext) -> DomRoot<SVGLength> {
+        SVGLength::standalone(cx, &self.global())
     }
 }
 

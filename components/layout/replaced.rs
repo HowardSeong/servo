@@ -352,9 +352,7 @@ impl ReplacedContents {
         context: &LayoutContext,
         image_url: &ComputedUrl,
     ) -> Option<Self> {
-        let ComputedUrl::Valid(image_url) = image_url else {
-            return None;
-        };
+        let image_url = image_url.url()?;
         let (image, width, height) = match context.image_resolver.get_or_request_image_or_meta(
             node.opaque(),
             image_url.clone().into(),
