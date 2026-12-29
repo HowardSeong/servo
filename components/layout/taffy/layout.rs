@@ -212,9 +212,6 @@ impl TaffyContainerContext<'_> {
                 return;
             };
             self.placed.push(Some(area.clone()));
-            if !project_children {
-                continue;
-            }
             let Some(sub) = context.grid_container() else {
                 continue;
             };
@@ -247,6 +244,11 @@ impl TaffyContainerContext<'_> {
                         ..Default::default()
                     },
                 );
+            }
+            // RTL grids still need their local named lines when measuring
+            // a nested subgrid on its independent axis.
+            if !project_children {
+                continue;
             }
             let mut projected = Vec::new();
             if sub
