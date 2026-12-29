@@ -371,6 +371,31 @@ pub fn process_resolved_style_request(
             }
         }
 
+        // CSSOM resolves both origins against the physical reference box.
+        // Keep fractional CSS pixels and omit the default zero depth.
+        if matches!(longhand_id, LonghandId::TransformOrigin | LonghandId::PerspectiveOrigin) &&
+            let Some(box_fragment) = fragment.retrieve_box_fragment()
+        {
+            let size = box_fragment.border_rect().size;
+            let (horizontal, vertical, depth) = if longhand_id == LonghandId::TransformOrigin {
+                let origin = &style.get_box().transform_origin;
+                (&origin.horizontal, &origin.vertical, origin.depth.px())
+            } else {
+                let origin = &style.get_box().perspective_origin;
+                (&origin.horizontal, &origin.vertical, 0.)
+            };
+            let css_length = |px| {
+                style::values::computed::Length::new(style.effective_zoom.unzoom(px)).to_css_string()
+            };
+            let x = css_length(horizontal.percentage_relative_to(size.width.into()).px());
+            let y = css_length(vertical.percentage_relative_to(size.height.into()).px());
+            return if depth == 0. {
+                format!("{x} {y}")
+            } else {
+                format!("{x} {y} {}", css_length(depth))
+            };
+        }
+
         // If we can compute the string do it, but otherwise fallback to a cruder
         // serialization of the value.
         if let Some(box_fragment) = fragment.retrieve_box_fragment() &&
