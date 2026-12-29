@@ -152,12 +152,136 @@ pub(crate) fn process_content_transform(
     })
 }
 
+fn text_range_rects(
+    layout_thread: &LayoutThread,
+    tree: &StackingContextTree,
+    node: ServoLayoutNode<'_>,
+    range: servo_base::text::RangeAny<Utf32CodeUnits>,
+) -> CSSPixelRectVec {
+    use crate::flow::inline::TypesetOrientation;
+    // Text runs do not have their own layout box base. Their fragments
+    // belong to the containing inline or block, potentially across lines.
+    let Some(parent) = node
+        .inner_layout_data()
+        .and_then(|data| data.self_box.borrow().as_ref()?.parent())
+    else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    let mut nearest_caret: Option<(u32, PhysicalRect<Au>)> = None;
+    parent.with_base(|base| {
+        for container in base.fragments().iter() {
+            let Some(origin) =
+                container.cumulative_box_area_rect(BoxAreaType::Content, layout_thread.into())
+            else {
+                continue;
+            };
+            let Some(transform) = root_transform_for_fragments(
+                &tree.paint_info.scroll_tree,
+                std::slice::from_ref(container),
+            ) else {
+                continue;
+            };
+            let Some(children) = container.children() else {
+                continue;
+            };
+            let mut pieces: Vec<PhysicalRect<Au>> = Vec::new();
+            for child in children.iter() {
+                // Anonymous line and positioning fragments can intervene
+                // between a text run and its containing layout box.
+                child.find(&origin, 0, &mut |child, _, origin| -> Option<()> {
+                    let Fragment::Text(text) = child else {
+                        return None;
+                    };
+                    if !text.base.tag.as_ref().is_some_and(|tag| {
+                        tag.node == node.opaque() && tag.pseudo_element_chain.is_empty()
+                    }) {
+                        return None;
+                    }
+                    let selected = text.run_data.map_dom_range_to_transformed_range(range);
+                    let covered = &text.character_range_in_dom_node;
+                    if !selected.is_empty()
+                        && (selected.start >= covered.end || selected.end <= covered.start)
+                    {
+                        return None;
+                    }
+                    let mut rect = text.base.rect().translate(origin.origin.to_vector());
+                    let orientation = text.orientation;
+                    let line_origin = orientation.line_left_and_line_over_corner(&rect);
+                    let point = |offset| {
+                        line_origin
+                            + orientation.line_right_advance_to_physical(
+                                text.inline_advance_of_selection_offset(offset),
+                            )
+                    };
+                    let start = point(selected.start);
+                    let end = point(selected.end);
+                    if orientation == TypesetOrientation::Horizontal {
+                        rect.origin.x = start.x.min(end.x);
+                        rect.size.width = start.x.max(end.x) - rect.origin.x;
+                    } else {
+                        rect.origin.y = start.y.min(end.y);
+                        rect.size.height = start.y.max(end.y) - rect.origin.y;
+                    }
+                    if selected.is_empty() {
+                        // A ligature can start in a previous DOM node, leaving fewer
+                        // shaped offsets in this node. Use the closest caret edge.
+                        let boundary = selected.start.clamp(covered.start, covered.end);
+                        let distance = boundary.0.abs_diff(selected.start.0);
+                        if nearest_caret.is_none_or(|(best, _)| distance < best)
+                            && let Some(client) = transform_au_rectangle(rect, transform)
+                        {
+                            nearest_caret = Some((distance, client));
+                        }
+                        return None;
+                    }
+                    // Shaping may split one continuous line at a word boundary.
+                    // Join touching pieces before transforming to viewport space.
+                    if let Some(previous) = pieces.last_mut() {
+                        let adjacent = if orientation == TypesetOrientation::Horizontal {
+                            previous.min_y() == rect.min_y()
+                                && previous.max_y() == rect.max_y()
+                                && (previous.max_x() == rect.min_x()
+                                    || rect.max_x() == previous.min_x())
+                        } else {
+                            previous.min_x() == rect.min_x()
+                                && previous.max_x() == rect.max_x()
+                                && (previous.max_y() == rect.min_y()
+                                    || rect.max_y() == previous.min_y())
+                        };
+                        if adjacent {
+                            *previous = previous.union(&rect);
+                            return None;
+                        }
+                    }
+                    pieces.push(rect);
+                    None
+                });
+            }
+            result.extend(
+                pieces
+                    .into_iter()
+                    .filter_map(|rect| transform_au_rectangle(rect, transform)),
+            );
+        }
+    });
+    if result.is_empty()
+        && let Some((_, caret)) = nearest_caret
+    {
+        result.push(caret);
+    }
+    result
+}
+
 pub(crate) fn process_box_areas_request(
     layout_thread: &LayoutThread,
     stacking_context_tree: &StackingContextTree,
     node: ServoLayoutNode<'_>,
     area: BoxAreaType,
 ) -> CSSPixelRectVec {
+    if let BoxAreaType::TextRange(range) = area {
+        return text_range_rects(layout_thread, stacking_context_tree, node, range);
+    }
     node.with_fragments(|fragments| {
         let transform =
             root_transform_for_fragments(&stacking_context_tree.paint_info.scroll_tree, fragments);

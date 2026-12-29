@@ -326,6 +326,7 @@ impl Fragment {
                 BoxAreaType::Content => {
                     fragment.cumulative_content_box_rect(cumulative_content_rect_calculation)
                 },
+                BoxAreaType::TextRange(_) => return None,
                 BoxAreaType::ContentRelative(rect) => {
                     let content =
                         fragment.cumulative_content_box_rect(cumulative_content_rect_calculation);

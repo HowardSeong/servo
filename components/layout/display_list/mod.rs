@@ -2737,7 +2737,10 @@ impl BaseFragment {
 }
 
 impl TextFragment {
-    fn inline_advance_of_selection_offset(&self, selection_character_offset: Utf32CodeUnits) -> Au {
+    pub(crate) fn inline_advance_of_selection_offset(
+        &self,
+        selection_character_offset: Utf32CodeUnits,
+    ) -> Au {
         let Some(shaped_text_slice) = &self.shaped_text_slice else {
             return Au::zero();
         };

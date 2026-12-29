@@ -4,7 +4,6 @@
 
 use std::cell::LazyCell;
 use std::cmp::Ordering;
-use std::iter;
 use std::rc::Rc;
 
 use app_units::Au;
@@ -12,6 +11,8 @@ use dom_struct::dom_struct;
 use euclid::Rect;
 use js::context::{JSContext, NoGC};
 use js::jsapi::JSTracer;
+use layout_api::BoxAreaType;
+use servo_base::text::{RangeAny, Utf16CodeUnits, Utf32CodeUnits};
 use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
 use script_bindings::dom::{MutDom, UnrootedDom};
@@ -380,8 +381,6 @@ impl Range {
 
     /// <https://drafts.csswg.org/cssom-view/#dom-range-getclientrects>
     fn client_rects(&self, cx: &mut JSContext) -> Vec<Rect<Au, CSSPixel>> {
-        // FIXME: For text nodes that are only partially selected, this should return the client
-        // rect of the selected part, not the whole text node.
         let start = self.start_container();
         let end = self.end_container();
         // > The getClientRects() method, when invoked, must return an empty DOMRectList
@@ -390,34 +389,56 @@ impl Range {
             return vec![];
         }
 
-        // Per the spec, only Text nodes contribute rects when the range is collapsed
-        // (including when the boundary points are identical).
+        let rects_for_node = |cx: &mut JSContext, node: &Node| {
+            let Some(data) = node.downcast::<CharacterData>() else {
+                return node.border_boxes(cx);
+            };
+            let range = {
+                let text = data.data();
+                let start_offset = (node == &*start)
+                    .then(|| Utf16CodeUnits(self.start_offset()).to_utf32_code_units_in(&text));
+                // CSSOM View includes the entire scalar when a range ends
+                // between the leading and trailing surrogate.
+                let end_offset = (node == &*end).then(|| {
+                    let offset = self.end_offset();
+                    if offset == 0 {
+                        Utf32CodeUnits(0)
+                    } else {
+                        Utf16CodeUnits(offset - 1).to_utf32_code_units_in(&text) + Utf32CodeUnits(1)
+                    }
+                });
+                RangeAny::new(start_offset, end_offset)
+            };
+            node.owner_window()
+                .box_areas_query(cx, node, BoxAreaType::TextRange(range))
+        };
+        if start == end && start.is::<CharacterData>() {
+            return rects_for_node(cx, &start);
+        }
         if self.collapsed() {
-            if start.is::<CharacterData>() {
-                return start.border_boxes(cx);
-            } else {
-                return vec![];
-            }
+            return vec![];
         }
 
-        let document = start.owner_doc();
-        let nodes: Vec<DomRoot<Node>> = {
-            let unrooted_end = end.as_unrooted(cx.no_gc());
-            start
-                .following_nodes_unrooted(
-                    cx.no_gc(),
-                    document.upcast::<Node>(),
-                    ShadowIncluding::No,
-                )
-                .take_while(|node| *node != *end)
-                .chain(iter::once(unrooted_end))
-                .map(|node| node.as_rooted())
-                .collect()
-        };
+        // Include every selected text fragment but only the outermost
+        // fully selected elements. Element offsets refer to child indices.
+        let nodes: Vec<_> = self
+            .CommonAncestorContainer()
+            .traverse_preorder(ShadowIncluding::No)
+            .filter(|node| {
+                if node.is::<Text>() {
+                    return **node == *start || **node == *end || self.contains(cx.no_gc(), node);
+                }
+                node.is::<Element>()
+                    && self.contains(cx.no_gc(), node)
+                    && !node
+                        .GetParentNode()
+                        .is_some_and(|parent| self.contains(cx.no_gc(), &parent))
+            })
+            .collect();
 
         nodes
             .iter()
-            .flat_map(move |node| node.border_boxes(cx))
+            .flat_map(|node| rects_for_node(cx, node))
             .collect()
     }
 
@@ -1420,8 +1441,12 @@ impl RangeMethods<crate::DomTypeHolder> for Range {
         // Step 4. Otherwise, return a DOMRect object describing the smallest rectangle that includes all
         // of the rectangles in list of which the height or width is not zero.
         let bounding_rect = list
-            .into_iter()
-            .fold(euclid::Rect::zero(), |acc, rect| acc.union(&rect));
+            .iter()
+            .copied()
+            .filter(|rect| !rect.is_empty())
+            .reduce(|acc, rect| acc.union(&rect))
+            .or_else(|| list.first().copied())
+            .unwrap_or_else(Rect::zero);
 
         DOMRect::new(
             cx,

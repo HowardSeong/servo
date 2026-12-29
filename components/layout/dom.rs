@@ -153,7 +153,7 @@ pub(super) enum LayoutBox {
 }
 
 impl LayoutBox {
-    fn parent(&self) -> Option<LayoutBox> {
+    pub(crate) fn parent(&self) -> Option<LayoutBox> {
         match self {
             LayoutBox::Text(text_run) => text_run
                 .borrow()

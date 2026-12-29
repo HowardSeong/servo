@@ -552,6 +552,8 @@ pub enum BoxAreaType {
     /// A rectangle in the content box's coordinate system, before the
     /// fragment and its ancestors are transformed into viewport space.
     ContentRelative(Rect<Au, CSSPixel>),
+    /// Portion of a DOM text node, in untransformed character offsets.
+    TextRange(RangeAny<Utf32CodeUnits>),
     Padding,
     Scrollport,
     Border,
