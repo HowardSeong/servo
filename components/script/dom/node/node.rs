@@ -1594,7 +1594,7 @@ impl Node {
         }
 
         // Step 17. Add transient registered observers given node and oldParent.
-        // TODO: Implement this.
+        MutationObserver::add_transient_observers(cx, node, &old_parent);
 
         // Step 18. If child is non-null:
         if let Some(child) = child {
@@ -3396,7 +3396,8 @@ impl Node {
             node.assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Force);
         }
 
-        // TODO: Step 15. transient registered observers
+        // Step 15. Add transient registered observers.
+        MutationObserver::add_transient_observers(cx, node, parent);
 
         // Step 16.
         if let SuppressObserver::Unsuppressed = suppress_observers {
