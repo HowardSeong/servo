@@ -92,6 +92,8 @@ impl<'a> UnbindContext<'a> {
 /// The context of the moving from a tree of a node when one of its
 /// inclusive ancestors is moved.
 pub(crate) struct MoveContext<'a> {
+    /// Root of the subtree whose descendants run moving steps together.
+    pub(crate) moved_root: &'a Node,
     /// The old ancestor, i.e. the old parent of the root of the moved subtree.
     pub(crate) old_ancestor: &'a Node,
     /// Whether this node is the subtree root during a move.
@@ -100,9 +102,10 @@ pub(crate) struct MoveContext<'a> {
 
 impl<'a> MoveContext<'a> {
     /// Create a new `MoveContext` value.
-    pub(crate) fn new(old_ancestor: &'a Node, is_subtree_root: bool) -> Self {
+    pub(crate) fn new(old_ancestor: &'a Node, moved_root: &'a Node, is_subtree_root: bool) -> Self {
         MoveContext {
             old_ancestor,
+            moved_root,
             is_subtree_root,
         }
     }

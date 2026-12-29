@@ -101,7 +101,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlbuttonelement::{ButtonType, CommandState, HTMLButtonElement};
 use crate::dom::html::htmlcollection::HTMLCollection;
 use crate::dom::html::htmlelement::HTMLElement;
-use crate::dom::html::htmlformelement::FormControl;
+use crate::dom::html::htmlformelement::{FormControl, FormControlElementHelpers, HTMLFormElement};
 use crate::dom::html::htmllinkelement::HTMLLinkElement;
 use crate::dom::html::htmlslotelement::{HTMLSlotElement, Slottable};
 use crate::dom::html::htmlstyleelement::HTMLStyleElement;
@@ -124,7 +124,9 @@ use crate::dom::servoparser::serialize_html_fragment;
 use crate::dom::shadowroot::shadowroot::{IsUserAgentWidget, ShadowRoot};
 use crate::dom::text::Text;
 use crate::dom::traversal::LightDomNoGcTraversal;
-use crate::dom::types::{CDATASection, HTMLOptionElement, HTMLSelectElement, KeyboardEvent, ProcessingInstruction};
+use crate::dom::types::{
+    CDATASection, HTMLOptionElement, HTMLSelectElement, KeyboardEvent, ProcessingInstruction,
+};
 use crate::dom::window::Window;
 use crate::event_loop::document_loader::DocumentLoader;
 use crate::event_loop::script_thread::ScriptThread;
@@ -1642,6 +1644,7 @@ impl Node {
         node.GetRootNode(&GetRootNodeOptions::empty())
             .assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
 
+        rooted_vec!(let mut moved_forms);
         // Step 25. For each shadow-including inclusive descendant inclusiveDescendant of node, in
         // shadow-including tree order:
         for descendant in node.traverse_preorder(ShadowIncluding::Yes) {
@@ -1649,7 +1652,15 @@ impl Node {
             let is_subtree_root = descendant.deref() == node;
             // Step 25.2. Run the moving steps with inclusiveDescendant, isSubtreeRoot, and oldParent.
             vtable_for(&descendant)
-                .moving_steps(cx, &MoveContext::new(&old_parent, is_subtree_root));
+                .moving_steps(cx, &MoveContext::new(&old_parent, node, is_subtree_root));
+
+            if let Some(control) = descendant.downcast::<Element>()
+                .and_then(Element::as_maybe_form_control) &&
+                let Some(owner) = control.form_owner() &&
+                !moved_forms.iter().any(|form: &Dom<HTMLFormElement>| **form == *owner)
+            {
+                moved_forms.push(Dom::from_ref(&*owner));
+            }
 
             // Step 25.3. If inclusiveDescendant is custom and newParent is connected,
             if let Some(descendant) = descendant.downcast::<Element>() &&
@@ -1666,6 +1677,10 @@ impl Node {
                     None,
                 );
             }
+        }
+
+        for owner in moved_forms.iter() {
+            owner.reorder_moved_controls(cx);
         }
 
         // Moving bypasses the ordinary insert/remove hooks. Invalidate live

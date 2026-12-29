@@ -81,8 +81,9 @@ use crate::dom::html::htmltextareaelement::HTMLTextAreaElement;
 use crate::dom::html::links::relations::{
     LinkRelations, get_element_target, valid_navigable_target_name_or_keyword,
 };
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{Node, NodeFlags, NodeTraits, UnbindContext, VecPreOrderInsertionHelper};
+use crate::dom::node::{MoveContext, Node, NodeFlags, NodeTraits, UnbindContext, VecPreOrderInsertionHelper};
 use crate::dom::nodelist::{NodeList, RadioListMode};
 use crate::dom::radionodelist::RadioNodeList;
 use crate::dom::submitevent::SubmitEvent;
@@ -1513,6 +1514,21 @@ impl HTMLFormElement {
         self.marked_for_reset.set(false);
     }
 
+    /// Restore tree order after the entire moved subtree has been reassociated.
+    /// Reinserting individual controls during the move would binary-search a
+    /// list which may still contain out-of-order siblings.
+    pub(crate) fn reorder_moved_controls(&self, cx: &mut JSContext) {
+        let root = self.upcast::<Node>().root_node_unrooted(cx.no_gc()).as_rooted();
+        self.controls.safe_borrow_mut(cx.no_gc()).sort_by(|left, right| {
+            left.upcast::<Node>().compare_dom_tree_position(
+                right.upcast(),
+                &root,
+                ShadowIncluding::No,
+            )
+        });
+        self.invalidate_default_button(cx.no_gc());
+    }
+
     fn add_control<T: ?Sized + FormControl>(&self, cx: &mut JSContext, control: &T) {
         {
             let root = self.upcast::<Element>().root_element();
@@ -2057,14 +2073,14 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
         }
     }
 
-    fn moving_steps(&self, cx: &mut JSContext) {
-        // If movedNode is a form-associated element with a non-null form owner and movedNode and
-        // its form owner are no longer in the same tree, then reset the form owner of movedNode.
-        let same_subtree = self
-            .form_owner()
-            .is_none_or(|form| self.to_element().is_in_same_home_subtree(&*form));
-        if !same_subtree {
-            self.reset_form_owner(cx)
+    fn moving_steps(&self, cx: &mut JSContext, context: &MoveContext) {
+        let previous = self.form_owner();
+        // Preserve parser associations when a table and its non-ancestor
+        // form move together. Otherwise re-evaluate even in the same document.
+        if !previous.as_ref().is_some_and(|form| {
+            context.moved_root.is_inclusive_ancestor_of(cx.no_gc(), form.upcast())
+        }) {
+            self.reset_form_owner(cx);
         }
     }
 
@@ -2075,6 +2091,22 @@ pub(crate) trait FormControl: DomObject<ReflectorType = ()> + NodeTraits {
 impl VirtualMethods for HTMLFormElement {
     fn super_type(&self) -> Option<&dyn VirtualMethods> {
         Some(self.upcast::<HTMLElement>() as &dyn VirtualMethods)
+    }
+
+    fn moving_steps(&self, cx: &mut JSContext, context: &MoveContext) {
+        self.super_type().unwrap().moving_steps(cx, context);
+        // A form may have parser-associated controls outside the moved subtree.
+        rooted_vec!(let mut external);
+        external.extend(
+            self.controls.borrow().iter().filter(|control| {
+                !context.moved_root.is_inclusive_ancestor_of(cx.no_gc(), control.upcast())
+            }).cloned(),
+        );
+        for element in external.iter() {
+            if let Some(control) = element.as_maybe_form_control() {
+                control.reset_form_owner(cx);
+            }
+        }
     }
 
     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {

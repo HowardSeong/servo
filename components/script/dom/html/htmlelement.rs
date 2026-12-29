@@ -2494,11 +2494,8 @@ impl VirtualMethods for HTMLElement {
             super_type.moving_steps(cx, context);
         }
 
-        // Step 2. If movedNode is a form-associated element with a non-null form owner and
-        // movedNode and its form owner are no longer in the same tree, then reset the form owner of
-        // movedNode.
         if let Some(form_control) = self.element.as_maybe_form_control() {
-            form_control.moving_steps(cx);
+            form_control.moving_steps(cx, context);
         }
 
         self.element.invalidate_disabled_state(cx);
