@@ -25,6 +25,8 @@ pub(crate) struct Contribution {
     pub constrained_standalone: bool,
     pub intrinsic_column: bool,
     pub edge: bool,
+    /// Half of the effective gutter difference from the root measuring grid.
+    pub half_gap: taffy::Size<f32>,
     pub margin: Rect<taffy::LengthPercentageAuto>,
 }
 
@@ -137,16 +139,21 @@ impl TaffyContainer {
         } else {
             style.gap()
         };
-        let dx = if !columns_shared || matches!(h_gap, GenericLengthPercentageOrNormal::Normal) {
+        let dx = if !columns_shared {
             0.
+        } else if matches!(h_gap, GenericLengthPercentageOrNormal::Normal) {
+            inherited.map_or(0., |item| item.half_gap.width)
         } else {
             (intrinsic_gap(gaps.width)? - absolute(parent_gap.width)?) / 2.
         };
-        let dy = if !rows_shared || matches!(v_gap, GenericLengthPercentageOrNormal::Normal) {
+        let dy = if !rows_shared {
             0.
+        } else if matches!(v_gap, GenericLengthPercentageOrNormal::Normal) {
+            inherited.map_or(0., |item| item.half_gap.height)
         } else {
             (intrinsic_gap(gaps.height)? - absolute(parent_gap.height)?) / 2.
         };
+        let half_gap = taffy::Size { width: dx, height: dy };
         let length = taffy::LengthPercentageAuto::length;
         let mut touched = [false; 4];
         let extra = |shared: bool, outer: bool, edge: f32, half_gap: f32| {
@@ -226,6 +233,7 @@ impl TaffyContainer {
                         .all(|track| track.is_initial())
                     && physical_x.1 == physical_x.0 + 1,
                 edge: false,
+                half_gap,
                 baseline_alignment: baseline_alignment(&self.style, &item.style),
                 column: if columns_shared {
                     (cols.start + x as i16)..(cols.start + end_x as i16)
@@ -251,7 +259,15 @@ impl TaffyContainer {
         }
         // An unoccupied outer track still has to accommodate the subgrid's
         // border and padding at that edge.
-        for (index, edge) in [left, right, top, bottom].into_iter().enumerate() {
+        // When both edges occupy one empty track, they contribute together.
+        // Separate placeholders would only take the larger of the two.
+        let edges = [
+            if width == 1 { left + right } else { left },
+            if width == 1 { 0. } else { right },
+            if height == 1 { top + bottom } else { top },
+            if height == 1 { 0. } else { bottom },
+        ];
+        for (index, edge) in edges.into_iter().enumerate() {
             let horizontal = index < 2;
             let shared = if horizontal {
                 columns_shared
@@ -277,6 +293,7 @@ impl TaffyContainer {
                 constrained_standalone,
                 intrinsic_column: false,
                 edge: true,
+                half_gap,
                 baseline_alignment: AlignFlags::NORMAL,
                 column,
                 row,
