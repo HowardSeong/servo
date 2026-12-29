@@ -480,6 +480,9 @@ pub struct GStreamerPlayer {
     /// Whether to enable download buffering. This is only enabled heuristically for some media,
     /// because it causes issues in certain situations. See <https://github.com/servo/servo/issues/23241>.
     download_buffering_enabled: AtomicBool,
+    /// Initial mute state is configured during resource selection, before
+    /// the first response tells us whether there is anything to decode.
+    initial_mute: Cell<bool>,
 }
 
 /// downloadbuffer keeps the download in the user cache directory and it will
@@ -530,6 +533,7 @@ impl GStreamerPlayer {
             stream_type,
             render: Arc::new(Mutex::new(GStreamerRender::new(gl_context))),
             download_buffering_enabled: AtomicBool::new(false),
+            initial_mute: Cell::new(DEFAULT_MUTED),
         }
     }
 
@@ -682,6 +686,9 @@ impl GStreamerPlayer {
             player.set_video_track_enabled(false);
         }
 
+        if self.initial_mute.get() {
+            player.set_mute(true);
+        }
         *self.inner.borrow_mut() = Some(Arc::new(Mutex::new(PlayerInner {
             player,
             signal_adapter: signal_adapter.clone(),
@@ -693,7 +700,7 @@ impl GStreamerPlayer {
             paused: Cell::new(DEFAULT_PAUSED),
             can_resume: Cell::new(DEFAULT_CAN_RESUME),
             playback_rate: Cell::new(DEFAULT_PLAYBACK_RATE),
-            muted: Cell::new(DEFAULT_MUTED),
+            muted: Cell::new(self.initial_mute.get()),
             volume: Cell::new(DEFAULT_VOLUME),
             stream_type: self.stream_type,
             last_metadata: None,
@@ -1070,12 +1077,30 @@ impl Player for GStreamerPlayer {
     inner_player_proxy!(pause, ());
     inner_player_proxy_getter!(paused, bool, DEFAULT_PAUSED);
     inner_player_proxy_getter!(can_resume, bool, DEFAULT_CAN_RESUME);
-    inner_player_proxy!(stop, ());
+    // Cancelled loads must not create a pipeline just to tear it down.
+    fn stop(&self) -> Result<(), PlayerError> {
+        if let Some(inner) = self.inner.borrow().as_ref() {
+            inner.lock().unwrap().stop()?;
+        }
+        Ok(())
+    }
     inner_player_proxy!(end_of_stream, ());
     inner_player_proxy!(set_input_size, size, u64);
     inner_player_proxy!(set_seekable, seekable, bool);
-    inner_player_proxy!(set_mute, muted, bool);
-    inner_player_proxy_getter!(muted, bool, DEFAULT_MUTED);
+    fn set_mute(&self, muted: bool) -> Result<(), PlayerError> {
+        if let Some(inner) = self.inner.borrow().as_ref() {
+            return inner.lock().unwrap().set_mute(muted);
+        }
+        self.initial_mute.set(muted);
+        Ok(())
+    }
+
+    fn muted(&self) -> bool {
+        self.inner.borrow().as_ref().map_or_else(
+            || self.initial_mute.get(),
+            |inner| inner.lock().unwrap().muted(),
+        )
+    }
     inner_player_proxy!(set_playback_rate, playback_rate, f64);
     inner_player_proxy_getter!(playback_rate, f64, DEFAULT_PLAYBACK_RATE);
     inner_player_proxy!(push_data, data, Vec<u8>);
@@ -1095,7 +1120,6 @@ impl Player for GStreamerPlayer {
         // the URI is set.
         self.download_buffering_enabled
             .store(enable, Ordering::Relaxed);
-        self.setup()?;
         Ok(())
     }
 
