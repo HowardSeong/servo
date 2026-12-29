@@ -85,15 +85,17 @@ impl SpecifiedTimingProperties {
         (*self.start_delay + self.active_duration() + *self.end_delay).max(0.)
     }
     // https://drafts.csswg.org/web-animations-1/#calculating-the-active-time
-    fn sample(&self, time: f64, backwards: bool) -> Option<(f64, Finite<f64>)> {
+    fn sample(&self, time: f64, animation: &Animation) -> Option<(f64, Finite<f64>)> {
+        let backwards = animation.effective_rate() < 0.;
+        let inclusive = animation.at_scroll_endpoint();
         let duration = self.iteration_duration.computed_value();
         let active = self.active_duration();
         let delay = *self.start_delay;
         let end = self.end_time();
         let start = delay.clamp(0., end);
-        let before = time < start || (backwards && time == start);
+        let before = time < start || (backwards && time == start && !(inclusive && start == 0.));
         let limit = (delay + active).clamp(0., end);
-        let after = time > limit || (!backwards && time == limit);
+        let after = time > limit || (!backwards && time == limit && !(inclusive && limit == end));
         if (before && !matches!(self.fill_mode, FillMode::Both | FillMode::Backwards))
             || (after && !matches!(self.fill_mode, FillMode::Both | FillMode::Forwards))
         {
@@ -195,10 +197,16 @@ impl AnimationEffect {
     // animation a finite internal time base for interpolation.
     fn resolved_timing(&self) -> SpecifiedTimingProperties {
         let mut timing = self.specified_timing_properties.borrow().clone();
-        if matches!(timing.iteration_duration, IterationDurationOrAuto::Auto)
-            && self.animation.get().is_some_and(|a| a.uses_scroll_clock())
-        {
-            timing.iteration_duration = IterationDurationOrAuto::Duration(1000.);
+        if self.animation.get().is_some_and(|a| a.uses_scroll_clock()) {
+            // Only the relative duration matters on a finite progress timeline.
+            // Keep the specified value intact when switching back to time.
+            if timing.iteration_count.is_infinite() {
+                timing.iteration_duration = IterationDurationOrAuto::Duration(0.);
+            } else if matches!(timing.iteration_duration, IterationDurationOrAuto::Auto)
+                || timing.iteration_duration.computed_value().is_infinite()
+            {
+                timing.iteration_duration = IterationDurationOrAuto::Duration(1000.);
+            }
         }
         timing
     }
@@ -213,7 +221,7 @@ impl AnimationEffect {
         let animation = self.animation.get()?;
         let time = animation.local_time()?;
         self.resolved_timing()
-            .sample(time, animation.effective_rate() < 0.)
+            .sample(time, &animation)
             .map(|(_, progress)| *progress)
     }
 
@@ -436,12 +444,7 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
             .and_then(|animation| animation.local_time())
             .and_then(Finite::new);
         let sample = local_time.and_then(|time| {
-            specified_timing_properties.sample(
-                *time,
-                self.animation
-                    .get()
-                    .is_some_and(|animation| animation.effective_rate() < 0.),
-            )
+            specified_timing_properties.sample(*time, self.animation.get().as_deref()?)
         });
         let end = specified_timing_properties.end_time();
         let active = specified_timing_properties.active_duration();
@@ -457,7 +460,7 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
             fill: computed_fill_mode,
             iterationStart: specified_timing_properties.iteration_start,
             iterations: specified_timing_properties.iteration_count,
-            startTime: Some(Finite::wrap(0.)),
+            startTime: Some(self.computed_time(cx, 0.)),
             endTime: None,
             activeDuration: None,
             localTime: None,
@@ -476,7 +479,20 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
     fn UpdateTiming(&self, cx: &mut JSContext, timing: &OptionalEffectTiming) -> Fallible<()> {
         // > Updates the specified timing properties of this animation effect by performing the procedure
         // > to update the timing properties of an animation effect passing the timing parameter as input.
+        let scroll_animation = self
+            .animation
+            .get()
+            .filter(|animation| animation.uses_scroll_clock());
+        if timing.iterations.is_some_and(f64::is_infinite) && scroll_animation.is_some() {
+            return Err(Error::Type(
+                c"Scroll-linked animations require finite iterations".to_owned(),
+            ));
+        }
+        let previous_end = scroll_animation.as_ref().map(|_| self.end_time());
         self.update_the_timing_properties(timing)?;
+        if let (Some(animation), Some(end)) = (scroll_animation, previous_end) {
+            animation.rescale_scroll_times(end);
+        }
         self.resample(cx);
         Ok(())
     }

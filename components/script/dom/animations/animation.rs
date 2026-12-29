@@ -221,9 +221,42 @@ impl Animation {
         }
     }
 
-    pub(crate) fn percent_time(&self, time: f64) -> Option<f64> {
+    /// A finite scroll range cannot advance past its endpoint. When the
+    /// effect spans the range, that last sample still belongs to the effect.
+    pub(crate) fn at_scroll_endpoint(&self) -> bool {
         self.uses_scroll_clock()
-            .then(|| time / self.end_time() * self.scroll_span.get())
+            && self.scroll_position.get() == Some(1.)
+            && self.scroll_origin.get() + self.scroll_span.get() == 100.
+            && self.effective_rate().abs() == 1.
+    }
+
+    pub(crate) fn percent_time(&self, time: f64) -> Option<f64> {
+        self.uses_scroll_clock().then(|| {
+            let end = self.end_time();
+            if time == 0. || end == 0. {
+                0.
+            } else if time == end {
+                self.scroll_span.get()
+            } else {
+                time / end * self.scroll_span.get()
+            }
+        })
+    }
+
+    // A scroll-linked animation exposes times as percentages. Preserve
+    // those percentages when the effect changes its internal time scale.
+    pub(crate) fn rescale_scroll_times(&self, previous_end: f64) {
+        let end = self.end_time();
+        if previous_end == end || !end.is_finite() {
+            return;
+        }
+        if previous_end > 0. && previous_end.is_finite() {
+            for time in [&self.start_time, &self.hold_time] {
+                time.set(time.get().map(|value| value / previous_end * end));
+            }
+        } else if self.finish_notified.get() && self.rate() > 0. && self.hold_time.get().is_some() {
+            self.hold_time.set(Some(end));
+        }
     }
 
     fn expose_time(&self, cx: &mut JSContext, time: f64, start: bool) -> Option<TimeValue> {
@@ -396,9 +429,10 @@ impl Animation {
             if self.uses_scroll_clock() && self.has_pending_action() && !self.pending_play.get() {
                 return AnimationPlayState::Paused;
             }
-            if self.uses_scroll_clock()
-                && (self.start_time.get().is_some()
-                    || (self.has_pending_action() && self.pending_play.get()))
+            if self.start_time.get().is_some()
+                || (self.uses_scroll_clock()
+                    && self.has_pending_action()
+                    && self.pending_play.get())
             {
                 return AnimationPlayState::Running;
             }
@@ -777,17 +811,28 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
     fn SetTimeline(&self, cx: &mut JSContext, timeline: Option<&AnimationTimeline>) {
         self.ignore_css_timeline.set(true);
         self.take_css_control();
+        if self.timeline.get().as_deref() == timeline {
+            return;
+        }
         let from_scroll = self.uses_scroll_clock();
         let previous = self.local_time();
+        let state = self.play_state();
         self.set_the_timeline(timeline);
         if self.uses_scroll_clock() {
             self.sample_clock(cx);
-            if self.start_time.get().is_some() {
-                self.start_time.set(Some(0.));
+            if matches!(
+                state,
+                AnimationPlayState::Running | AnimationPlayState::Finished
+            ) {
+                // Re-anchor playback at the new range on the ready frame.
+                // A pending play task must not retain its document hold time.
+                self.start_time.set(None);
                 self.hold_time.set(None);
+                self.queue_action(true);
             }
         } else if from_scroll {
             if let (Some(now), Some(time)) = (self.timeline_time(), previous)
+                && state != AnimationPlayState::Paused
                 && self.rate() != 0.
             {
                 self.start_time.set(Some(now - time / self.rate()));
@@ -877,10 +922,18 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         self.queue_action(true);
     }
     fn Reverse(&self, cx: &mut JSContext) -> Fallible<()> {
+        // A newly constructed scroll animation may not have received a
+        // frame yet. Validate the active timeline against current layout.
+        self.sample_clock(cx);
         if self.timeline_time().is_none() {
             return Err(Error::InvalidState(None));
         }
-        let rate = -self.effective_rate();
+        let current_rate = self.effective_rate();
+        let rate = if current_rate == 0. {
+            0.
+        } else {
+            -current_rate
+        };
         if rate < 0.
             && !self.end_time().is_finite()
             && self.local_time().is_none_or(|time| time <= 0.)

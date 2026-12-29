@@ -214,7 +214,14 @@ impl Animation {
             }
             let changed = animation.last_css_paused.replace(paused) != paused;
             if animation.css_controlled.get() && changed && !animation.ignore_css_play_state.get() {
-                animation.hold_time.set(animation.local_time());
+                // Resuming a CSS animation on a script-assigned scroll
+                // timeline must align with the scroller on the ready frame.
+                let hold = if !paused && animation.uses_scroll_clock() {
+                    None
+                } else {
+                    animation.local_time()
+                };
+                animation.hold_time.set(hold);
                 animation.start_time.set(None);
                 animation.queue_action(!paused);
                 animation.resample(cx);

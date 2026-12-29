@@ -50,7 +50,7 @@ dictionary ComputedEffectTiming {
   ComputedAnimationTime duration;
   PlaybackDirection direction = "normal";
   DOMString easing = "linear";
-  double               startTime;
+  ComputedAnimationTime startTime;
   ComputedAnimationTime endTime;
   ComputedAnimationTime activeDuration;
   ComputedAnimationTime? localTime;
