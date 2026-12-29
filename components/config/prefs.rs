@@ -61,6 +61,10 @@ pub fn set(preferences: Preferences) {
         preferences.layout_css_columns_enabled
     );
     stylo_static_prefs::set_pref!(
+        "layout.css.grid-template-subgrid-value.enabled",
+        preferences.layout_css_subgrid_enabled
+    );
+    stylo_static_prefs::set_pref!(
         "layout.css.container-queries.enabled",
         preferences.layout_css_container_queries_enabled
     );
@@ -353,6 +357,7 @@ pub struct Preferences {
     // feature: CSS Multicol | #22397 | Web/CSS/Guides/Multicol_layout
     pub layout_css_columns_enabled: bool,
     pub layout_css_container_queries_enabled: bool,
+    pub layout_css_subgrid_enabled: bool,
     pub layout_css_ellipse_corners_enabled: bool,
     // feature: Variable fonts | #38800 | Web/CSS/Guides/Fonts/Variable_fonts
     pub layout_css_font_variations_enabled: bool,
@@ -617,6 +622,7 @@ impl Preferences {
             layout_css_backdrop_filter_enabled: false,
             layout_css_columns_enabled: false,
             layout_css_container_queries_enabled: false,
+            layout_css_subgrid_enabled: false,
             layout_css_ellipse_corners_enabled: false,
             layout_css_font_variations_enabled: false,
             layout_css_webkit_text_fill_color_enabled: false,
