@@ -54,14 +54,16 @@ impl TaffyContainer {
         parent_gap: taffy::Size<taffy::LengthPercentage>,
         area: &taffy::DetailedGridItemsInfo,
         local: &taffy::DetailedGridInfo<Atom>,
+        ancestor: &style::properties::ComputedValues,
+        inherited: Option<&Contribution>,
         output: &mut Vec<Contribution>,
     ) -> Option<()> {
         let position = self.style.get_position();
         use GenericGridTemplateComponent::Subgrid;
         let mode = self.style.writing_mode;
-        // The parent here is horizontal LTR. Map the child's grid axes and
-        // line ranges to that physical space before accumulating edge costs.
-        let vertical = mode.is_vertical();
+        // Project into the inline and block coordinates of the root grid.
+        let parent_mode = ancestor.writing_mode;
+        let vertical = mode.is_vertical() != parent_mode.is_vertical();
         let (horizontal, vertical_axis, h_gap, v_gap) = if vertical {
             (
                 &position.grid_template_rows,
@@ -77,12 +79,15 @@ impl TaffyContainer {
                 &position.row_gap,
             )
         };
-        let columns_shared = matches!(horizontal, Subgrid(_));
-        let rows_shared = matches!(vertical_axis, Subgrid(_));
+        let columns_shared =
+            matches!(horizontal, Subgrid(_)) && inherited.is_none_or(|i| i.columns_shared);
+        let rows_shared =
+            matches!(vertical_axis, Subgrid(_)) && inherited.is_none_or(|i| i.rows_shared);
         if !(columns_shared || rows_shared) {
             return None;
         }
-        let style = TaffyStyloStyle::new(&*self.style, self.fragment_flags);
+        let mut style = TaffyStyloStyle::new(&*self.style, self.fragment_flags);
+        style.vertical_mode = parent_mode.is_vertical().then_some(parent_mode);
         let cols = area.column_start as i16..area.column_end as i16;
         let rows = area.row_start as i16..area.row_end as i16;
         let width = cols.len();
@@ -90,7 +95,7 @@ impl TaffyContainer {
         let mut placements = local.items.iter();
         let padding = style.padding();
         let border = style.border();
-        let outer = style.margin();
+        let outer = inherited.map_or_else(|| style.margin(), |item| item.margin);
         let left = absolute(padding.left)? + absolute(border.left)? + margin(outer.left)?;
         let right = absolute(padding.right)? + absolute(border.right)? + margin(outer.right)?;
         let top = absolute(padding.top)? + absolute(border.top)? + margin(outer.top)?;
@@ -126,7 +131,8 @@ impl TaffyContainer {
             if !matches!(item.taffy_level_box, TaffyItemBoxInner::InFlowBox(_)) {
                 continue;
             }
-            let descendant = TaffyStyloStyle::new(&*item.style, self.fragment_flags);
+            let mut descendant = TaffyStyloStyle::new(&*item.style, self.fragment_flags);
+            descendant.vertical_mode = style.vertical_mode;
             let placement = placements.next()?;
             let inline = (
                 placement.column_start,
@@ -136,13 +142,16 @@ impl TaffyContainer {
             let block = (
                 placement.row_start,
                 placement.row_end,
-                !vertical || mode.is_vertical_lr(),
+                !mode.is_vertical() || mode.is_vertical_lr(),
             );
-            let (physical_x, physical_y) = if vertical {
+            let (physical_x, mut physical_y) = if vertical {
                 (block, inline)
             } else {
                 (inline, block)
             };
+            if parent_mode.is_vertical_rl() {
+                physical_y.2 = !physical_y.2;
+            }
             let project = |(first, last, forward): (u16, u16, bool), count: usize, shared: bool| {
                 if !shared {
                     return Some((0, count));

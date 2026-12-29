@@ -14,7 +14,8 @@ use style::{Atom, Zero};
 use taffy::style_helpers::{TaffyMaxContent, TaffyMinContent};
 use taffy::{AvailableSpace, MaybeMath, RequestedAxis, RunMode};
 
-use super::subgrid::Subgrid;
+use super::contributions::Contribution;
+use super::subgrid::{BaselineShift, BaselineShifts, Subgrid};
 use super::{
     SpecificTaffyGridInfo, TaffyContainer, TaffyItemBox, TaffyItemBoxInner, TaffyStyloStyle,
 };
@@ -76,8 +77,10 @@ struct TaffyContainerContext<'a> {
     measuring_inline: bool,
     subgrid: Option<&'a Subgrid>,
     placement_only: bool,
+    measuring_baselines: bool,
+    baseline_shifts: Option<BaselineShifts>,
     placed: Vec<Option<taffy::DetailedGridItemsInfo>>,
-    contributions: Vec<super::contributions::Contribution>,
+    contributions: Vec<Contribution>,
     source_child_nodes: &'a [ArcRefCell<TaffyItemBox>],
     layout_context: &'a LayoutContext<'a>,
     positioning_context: &'a mut PositioningContext,
@@ -108,6 +111,8 @@ impl TaffyContainerContext<'_> {
             style: &grid.style,
             fragment_flags: grid.fragment_flags,
             placement_only: true,
+            measuring_baselines: false,
+            baseline_shifts: None,
             placed: Vec::new(),
             contributions: Vec::new(),
             source_child_nodes: &grid.children,
@@ -140,8 +145,7 @@ impl TaffyContainerContext<'_> {
 
     fn collect_contributions(&mut self, grid: &TaffyContainer, input: taffy::LayoutInput) {
         let correct_spans = self.subgrid.is_some_and(Subgrid::has_clamped_tracks);
-        let project_children =
-            !self.style.writing_mode.is_vertical() && self.style.writing_mode.is_bidi_ltr();
+        let project_children = self.style.writing_mode.is_bidi_ltr();
         if !correct_spans
             && (!project_children
                 || !grid
@@ -197,12 +201,29 @@ impl TaffyContainerContext<'_> {
             ) else {
                 continue;
             };
-            let before = self.contributions.len();
+            let mut projected = Vec::new();
             if sub
-                .project_items(owner, node, gap, area, &local, &mut self.contributions)
+                .project_items(
+                    owner,
+                    node,
+                    gap,
+                    area,
+                    &local,
+                    self.style,
+                    None,
+                    &mut projected,
+                )
                 .is_none()
             {
-                self.contributions.truncate(before);
+                continue;
+            }
+            // Descendants that continue the same shared axes must contribute
+            // to their individual tracks, not one aggregate spanning item.
+            // Walk iteratively to avoid adding stack depth for each subgrid.
+            if sub.style.writing_mode.is_vertical() == self.style.writing_mode.is_vertical() {
+                self.expand_contributions(&parent, projected, gap, input);
+            } else {
+                self.contributions.extend(projected);
             }
         }
         if self.contributions.is_empty() && !correct_spans {
@@ -210,8 +231,211 @@ impl TaffyContainerContext<'_> {
         }
     }
 
+    fn expand_contributions(
+        &mut self,
+        parent: &taffy::DetailedGridInfo<Atom>,
+        items: Vec<Contribution>,
+        gap: taffy::Size<taffy::LengthPercentage>,
+        input: taffy::LayoutInput,
+    ) {
+        let mut pending: Vec<_> = items.into_iter().rev().collect();
+        while let Some(item) = pending.pop() {
+            if !item.edge
+                && let Some(children) = self.nested_contributions(parent, &item, gap, input)
+            {
+                if children[0].columns_shared != item.columns_shared
+                    || children[0].rows_shared != item.rows_shared
+                {
+                    self.contributions.push(item);
+                }
+                pending.extend(children.into_iter().rev());
+            } else {
+                self.contributions.push(item);
+            }
+        }
+    }
+
+    fn nested_contributions(
+        &self,
+        parent: &taffy::DetailedGridInfo<Atom>,
+        item: &Contribution,
+        gap: taffy::Size<taffy::LengthPercentage>,
+        input: taffy::LayoutInput,
+    ) -> Option<Vec<Contribution>> {
+        let node = item.node.borrow();
+        let TaffyItemBoxInner::InFlowBox(context) = &node.taffy_level_box else {
+            return None;
+        };
+        let grid = context.grid_container()?;
+        if grid.style.writing_mode.is_vertical() != self.style.writing_mode.is_vertical() {
+            return None;
+        }
+        let area = taffy::DetailedGridItemsInfo {
+            column_start: item.column.start as u16,
+            column_end: item.column.end as u16,
+            row_start: item.row.start as u16,
+            row_end: item.row.end as u16,
+        };
+        let tracks = Subgrid::resolve(
+            parent,
+            &area,
+            &taffy::Layout::default(),
+            &node.style,
+            self.style.writing_mode,
+        )?;
+        if !(item.columns_shared && tracks.columns.is_some()
+            || item.rows_shared && tracks.rows.is_some())
+        {
+            return None;
+        }
+        let local = self.placement_pass(
+            grid,
+            Some(&tracks),
+            taffy::LayoutInput {
+                known_dimensions: taffy::Size::NONE,
+                parent_size: taffy::Size::NONE,
+                available_space: taffy::Size::MAX_CONTENT,
+                ..input
+            },
+        )?;
+        let mut children = Vec::new();
+        grid.project_items(
+            item.owner,
+            &item.node,
+            gap,
+            &area,
+            &local,
+            self.style,
+            Some(item),
+            &mut children,
+        )?;
+        (!children.is_empty()).then_some(children)
+    }
+
+    /// Align items in one shared row even when they belong to different
+    /// formatting contexts. Edge contributions are already included in the
+    /// projected margins. First groups measure from start, last from end.
+    fn share_baselines(&mut self, input: taffy::LayoutInput) {
+        use taffy::{CoreStyle, LayoutGridContainer, LayoutPartialTree};
+        if let Some(shifts) = self.subgrid.and_then(|tracks| tracks.shifts.as_ref()) {
+            self.baseline_shifts = Some(shifts.clone());
+            return;
+        }
+        if self.contributions.is_empty() {
+            return;
+        }
+        let mut groups = std::collections::HashMap::new();
+        let mut entries = Vec::new();
+        let count = self.source_child_nodes.len();
+        self.measuring_baselines = true;
+        for id in 0..count + self.contributions.len() {
+            let (node, columns, rows) = if id < count {
+                let Some(area) = self.placed[id].as_ref() else {
+                    continue;
+                };
+                (
+                    &self.source_child_nodes[id],
+                    Some((area.column_start, area.column_end)),
+                    Some((area.row_start, area.row_end)),
+                )
+            } else {
+                let item = &self.contributions[id - count];
+                if item.edge {
+                    continue;
+                }
+                (
+                    &item.node,
+                    item.columns_shared
+                        .then_some((item.column.start as u16, item.column.end as u16)),
+                    item.rows_shared
+                        .then_some((item.row.start as u16, item.row.end as u16)),
+                )
+            };
+            let key = std::ptr::from_ref(&**node);
+            let style = self.get_grid_child_style(id.into());
+            let mode = style.style.writing_mode;
+            let inline = self.vertical_tracks() != mode.is_vertical();
+            let position = style.style.get_position();
+            let align = if inline {
+                position.justify_self.0.value()
+            } else {
+                position.align_self.0.value()
+            };
+            if !matches!(align, AlignFlags::BASELINE | AlignFlags::LAST_BASELINE)
+                || Subgrid::applies(&style.style)
+            {
+                continue;
+            }
+            let Some((start, end)) = (if inline { columns } else { rows }) else {
+                continue;
+            };
+            let last = align == AlignFlags::LAST_BASELINE;
+            let reverse = if inline {
+                mode.is_vertical_rl()
+            } else {
+                mode.is_vertical_rl() != self.style.writing_mode.is_vertical_rl()
+            };
+            let from_end = last != reverse;
+            let margin = style.margin();
+            let edge = match (inline, from_end) {
+                (true, true) => margin.right,
+                (true, false) => margin.left,
+                (false, true) => margin.bottom,
+                (false, false) => margin.top,
+            };
+            let taffy::ExpandedLengthPercentageAuto::Length(inset) = edge.expand() else {
+                continue;
+            };
+            drop(style);
+            let output = self.compute_child_layout(
+                id.into(),
+                taffy::LayoutInput {
+                    run_mode: RunMode::PerformLayout,
+                    known_dimensions: taffy::Size::NONE,
+                    available_space: taffy::Size::MIN_CONTENT,
+                    ..input
+                },
+            );
+            let size = output.size.height;
+            let fallback = if self.vertical_tracks() {
+                size / 2.
+            } else {
+                size
+            };
+            let distance = inset
+                + if last {
+                    size - output.baselines.last.unwrap_or(fallback)
+                } else {
+                    output.baselines.first.unwrap_or(fallback)
+                };
+            let group = (if from_end { end } else { start }, from_end, inline);
+            let max = groups.entry(group).or_insert(distance);
+            *max = distance.max(*max);
+            entries.push((key, group, distance));
+        }
+        self.measuring_baselines = false;
+        if !entries.is_empty() {
+            self.baseline_shifts = Some(std::rc::Rc::new(
+                entries
+                    .into_iter()
+                    .map(|(key, group, distance)| {
+                        (
+                            key,
+                            BaselineShift {
+                                inline: group.2,
+                                from_end: group.1,
+                                amount: groups[&group] - distance,
+                            },
+                        )
+                    })
+                    .collect(),
+            ));
+        }
+    }
+
     fn vertical_tracks(&self) -> bool {
-        self.subgrid.is_some() && self.style.writing_mode.is_vertical()
+        self.style.get_display().inside() == DisplayInside::Grid
+            && self.style.writing_mode.is_vertical()
     }
 
     /// Resolve inherited tracks once parent placement and track sizing are complete.
@@ -273,7 +497,7 @@ impl TaffyContainerContext<'_> {
             return;
         };
         let layout = &child.taffy_layout;
-        let Some(tracks) = Subgrid::resolve(
+        let Some(mut tracks) = Subgrid::resolve(
             &parent.info,
             placement,
             layout,
@@ -282,6 +506,7 @@ impl TaffyContainerContext<'_> {
         ) else {
             return;
         };
+        tracks.shifts = self.baseline_shifts.clone();
         let (inline, block) = if child.style.writing_mode.is_vertical() {
             (layout.content_box_height(), layout.content_box_width())
         } else {
@@ -364,6 +589,19 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                 result.margin.right -= correction.width;
                 result.margin.bottom -= correction.height;
             }
+            if let Some(shift) = self
+                .baseline_shifts
+                .as_ref()
+                .and_then(|shifts| shifts.get(&std::ptr::from_ref(&**node)))
+            {
+                let margin = match (shift.inline, shift.from_end) {
+                    (true, true) => &mut result.margin.right,
+                    (true, false) => &mut result.margin.left,
+                    (false, true) => &mut result.margin.bottom,
+                    (false, false) => &mut result.margin.top,
+                };
+                *margin -= shift.amount;
+            }
             node.borrow_mut().taffy_layout = result;
         }
     }
@@ -393,7 +631,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
         let node = if let Some(node) = self.source_child_nodes.get(id) {
             node
         } else {
-            if inputs.run_mode == RunMode::PerformLayout
+            if (inputs.run_mode == RunMode::PerformLayout && !self.measuring_baselines)
                 || self.contributions[id - self.source_child_nodes.len()].edge
             {
                 return taffy::LayoutOutput::from_outer_size(
@@ -442,7 +680,11 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                         inputs.parent_size.width.map(Au::from_f32_px), /* inline_size */
                         inputs.parent_size.height.map(Au::from_f32_px), /* block_size */
                     ),
-                    style: containing_block.style,
+                    style: if orthogonal {
+                        style
+                    } else {
+                        containing_block.style
+                    },
                 };
 
                 // A definite subgrid will be laid out with the actual parent lines
@@ -478,7 +720,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                         .height
                         .map(|height| height - pb_sum.block),
                 };
-                let containing_block_writing_mode = containing_block.style.writing_mode;
+                let containing_block_writing_mode = child_containing_block.style.writing_mode;
                 let preferred_aspect_ratio = independent_context.preferred_aspect_ratio(
                     &pbm.padding_border_sums,
                     containing_block_writing_mode,
@@ -586,19 +828,22 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                     style,
                 };
 
-                child.positioning_context = PositioningContext::default();
+                let mut positioning_context = PositioningContext::default();
                 let layout = independent_context.layout(
                     self.layout_context,
-                    &mut child.positioning_context,
+                    &mut positioning_context,
                     &content_box_size_override,
                     &containing_block.into(),
                     preferred_aspect_ratio,
                     &lazy_block_size,
                 );
 
-                child.child_fragments = layout.fragments;
-                self.child_specific_layout_infos[usize::from(node_id)] =
-                    layout.specific_layout_info;
+                if !self.measuring_baselines {
+                    child.positioning_context = positioning_context;
+                    child.child_fragments = layout.fragments;
+                    self.child_specific_layout_infos[usize::from(node_id)] =
+                        layout.specific_layout_info;
+                }
 
                 let block_size = lazy_block_size
                     .resolve(|| layout.content_block_size)
@@ -626,12 +871,12 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                 }
             },
         );
-        let output = if orthogonal {
+        let output = if orthogonal && !self.measuring_baselines {
             output.transpose()
         } else {
             output
         };
-        if id < self.source_child_nodes.len() {
+        if !self.measuring_baselines && id < self.source_child_nodes.len() {
             child.taffy_baselines = output.baselines;
         }
         output
@@ -681,6 +926,11 @@ impl taffy::LayoutGridContainer for TaffyContainerContext<'_> {
             wrapper.span_correction = grid.span_correction(area);
         }
         wrapper.contribution = contribution;
+        if let Some(shifts) = &self.baseline_shifts {
+            let node = contribution.map_or_else(|| &self.source_child_nodes[id], |item| &item.node);
+            wrapper.baseline_shift = shifts.get(&std::ptr::from_ref(&**node)).copied();
+            wrapper.rtl = !self.style.writing_mode.is_bidi_ltr();
+        }
         wrapper
     }
 
@@ -749,6 +999,8 @@ impl ComputeInlineContentSizes for TaffyContainer {
             style,
             fragment_flags: self.fragment_flags,
             placement_only: false,
+            measuring_baselines: false,
+            baseline_shifts: None,
             placed: Vec::new(),
             contributions: Vec::new(),
             source_child_nodes: &self.children,
@@ -813,6 +1065,8 @@ impl TaffyContainer {
             style: content_box_size_override.style,
             fragment_flags: self.fragment_flags,
             placement_only: false,
+            measuring_baselines: false,
+            baseline_shifts: None,
             placed: Vec::new(),
             contributions: Vec::new(),
             source_child_nodes: &self.children,
@@ -823,7 +1077,11 @@ impl TaffyContainer {
         let container_style = &content_box_size_override.style;
         let align_items = container_style.get_align_items();
         let justify_items = container_style.get_justify_items();
-        let writing_mode = if subgrid.is_some() {
+        let orthogonal_flow = container_style.get_display().inside() == DisplayInside::Grid
+            && subgrid.is_none()
+            && container_style.writing_mode.is_vertical()
+            && !containing_block.style.writing_mode.is_vertical();
+        let writing_mode = if subgrid.is_some() || orthogonal_flow {
             container_style.writing_mode
         } else {
             containing_block.style.writing_mode
@@ -846,11 +1104,21 @@ impl TaffyContainer {
                 .maybe_add(pbm.padding_border_sums.block.to_f32_px()),
         };
 
+        let known_dimensions = if orthogonal_flow {
+            known_dimensions.transpose()
+        } else {
+            known_dimensions
+        };
         let taffy_containing_block = taffy::Size {
             width: containing_block.inline_size().map(Au::to_f32_px),
             height: containing_block.block_size().map(Au::to_f32_px),
         };
 
+        let taffy_containing_block = if orthogonal_flow {
+            taffy_containing_block.transpose()
+        } else {
+            taffy_containing_block
+        };
         let layout_input = taffy::LayoutInput {
             run_mode: taffy::RunMode::PerformLayout,
             sizing_mode: taffy::SizingMode::InherentSize,
@@ -870,6 +1138,7 @@ impl TaffyContainer {
         };
 
         container_ctx.collect_contributions(self, layout_input);
+        container_ctx.share_baselines(layout_input);
         let output = match container_ctx.style.get_display().inside() {
             DisplayInside::Grid => {
                 taffy::compute_grid_layout(&mut container_ctx, DUMMY_NODE_ID, layout_input)
@@ -885,7 +1154,11 @@ impl TaffyContainer {
         );
         let mut out_of_flow_candidates = output.oof_candidates.iter();
         let container_content_size = LogicalVec2 {
-            inline: content_box_size_override.inline_size(),
+            inline: if orthogonal_flow {
+                Au::from_f32_px(output.size.width) - pbm.padding_border_sums.inline
+            } else {
+                content_box_size_override.inline_size()
+            },
             block: Au::from_f32_px(output.size.height) - pbm.padding_border_sums.block,
         };
 
@@ -1096,7 +1369,11 @@ impl TaffyContainer {
 
         IndependentFormattingContextLayoutResult {
             fragments: FragmentChildren(fragments_and_rects),
-            content_block_size: container_content_size.block,
+            content_block_size: if orthogonal_flow {
+                container_content_size.inline
+            } else {
+                container_content_size.block
+            },
             content_inline_size_for_table: None,
             baselines: Baselines {
                 first: output.baselines.first.map(|baseline| {

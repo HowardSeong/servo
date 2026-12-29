@@ -22,6 +22,8 @@ pub struct TaffyStyloStyle<'grid, T: Deref<Target = ComputedValues>> {
     pub style: T,
     pub vertical_mode: Option<style::logical_geometry::WritingMode>,
     pub measuring_inline: bool,
+    pub rtl: bool,
+    pub baseline_shift: Option<crate::taffy::subgrid::BaselineShift>,
     pub span_correction: taffy::Size<f32>,
     pub placed: Option<&'grid taffy::DetailedGridItemsInfo>,
     pub contribution: Option<&'grid crate::taffy::contributions::Contribution>,
@@ -102,6 +104,8 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<'_, T> {
             subgrid: None,
             vertical_mode: None,
             measuring_inline: false,
+            rtl: false,
+            baseline_shift: None,
             span_correction: taffy::Size::ZERO,
             placed: None,
             contribution: None,
@@ -228,10 +232,20 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<'_,
 
     #[inline]
     fn margin(&self) -> taffy::Rect<taffy::LengthPercentageAuto> {
-        if let Some(item) = self.contribution {
-            return item.margin;
+        let mut sides = self
+            .contribution
+            .map_or_else(|| self.item_margins(), |item| item.margin);
+        if let Some(shift) = self.baseline_shift {
+            let edge = match (shift.inline, shift.from_end) {
+                (true, true) => &mut sides.right,
+                (true, false) => &mut sides.left,
+                (false, true) => &mut sides.bottom,
+                (false, false) => &mut sides.top,
+            };
+            if let taffy::ExpandedLengthPercentageAuto::Length(value) = edge.expand() {
+                *edge = taffy::LengthPercentageAuto::length(value + shift.amount);
+            }
         }
-        let mut sides = self.item_margins();
         let correction = self.span_correction;
         for (side, delta) in [
             (&mut sides.right, correction.width),
@@ -597,6 +611,15 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle
 
     #[inline]
     fn align_self(&self) -> Option<taffy::AlignSelf> {
+        if let Some(shift) = self.baseline_shift
+            && !shift.inline
+        {
+            return Some(if shift.from_end {
+                taffy::AlignSelf::END
+            } else {
+                taffy::AlignSelf::START
+            });
+        }
         // An auto-aligned measurement item does not inherit align-items
         // from the outer grid. Keep explicit stretch for aspect ratios.
         if self.contribution.is_some()
@@ -612,6 +635,15 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle
 
     #[inline]
     fn justify_self(&self) -> Option<taffy::AlignSelf> {
+        if let Some(shift) = self.baseline_shift
+            && shift.inline
+        {
+            return Some(if shift.from_end != self.rtl {
+                taffy::AlignSelf::END
+            } else {
+                taffy::AlignSelf::START
+            });
+        }
         if self.inherits_axis(true) {
             return Some(taffy::AlignSelf::STRETCH);
         }

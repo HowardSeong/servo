@@ -142,8 +142,8 @@ pub fn inset(val: &stylo::InsetVal) -> taffy::LengthPercentageAuto {
 
 #[inline]
 pub fn is_block(input: stylo::Display) -> bool {
-    matches!(input.outside(), stylo::DisplayOutside::Block) &&
-        matches!(
+    matches!(input.outside(), stylo::DisplayOutside::Block)
+        && matches!(
             input.inside(),
             stylo::DisplayInside::Flow | stylo::DisplayInside::FlowRoot
         )
@@ -261,6 +261,7 @@ pub fn self_alignment(input: stylo::AlignFlags) -> Option<taffy::AlignSelf> {
         stylo::AlignFlags::RIGHT => taffy::AlignItemsKeyword::End,
         stylo::AlignFlags::CENTER => taffy::AlignItemsKeyword::Center,
         stylo::AlignFlags::BASELINE => taffy::AlignItemsKeyword::Baseline,
+        stylo::AlignFlags::LAST_BASELINE => taffy::AlignItemsKeyword::End,
         // Should never be hit. But no real reason to panic here.
         _ => return None,
     };

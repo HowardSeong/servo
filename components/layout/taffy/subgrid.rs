@@ -14,8 +14,25 @@ use style::values::generics::length::GenericLengthPercentageOrNormal;
 use style::{Atom, OwnedSlice};
 use style_traits::ToCss;
 
+#[derive(Clone, Copy)]
+pub(crate) struct BaselineShift {
+    pub inline: bool,
+    pub from_end: bool,
+    pub amount: f32,
+}
+
+// Box identity is stable for the duration of one grid layout. Nothing
+// survives into the formatting context cache or the fragment tree.
+pub(crate) type BaselineShifts = std::rc::Rc<
+    std::collections::HashMap<
+        *const atomic_refcell::AtomicRefCell<super::TaffyItemBox>,
+        BaselineShift,
+    >,
+>;
+
 #[derive(Default)]
 pub(crate) struct Subgrid {
+    pub shifts: Option<BaselineShifts>,
     pub columns: Option<Axis>,
     pub rows: Option<Axis>,
 }
@@ -293,6 +310,10 @@ impl Subgrid {
         if columns.is_none() && rows.is_none() {
             return None;
         }
-        Some(Self { columns, rows })
+        Some(Self {
+            columns,
+            rows,
+            shifts: None,
+        })
     }
 }
