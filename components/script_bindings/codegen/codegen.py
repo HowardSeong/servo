@@ -508,9 +508,11 @@ class CGMethodCall(CGThing):
             return requiredArgs
 
         signatures = method.signatures()
-        assert len(signatures) == 1 or nativeMethodName not in descriptor.borrowed_stringsMethods, (
-            f"Borrowed strings aren't supported for overloaded methods: {nativeMethodName}"
-        )
+        # Arity-only overloads convert all arguments in the selected signature.
+        if len(signatures) > 1 and nativeMethodName in descriptor.borrowed_stringsMethods:
+            assert all(len(method.signaturesForArgCount(n)) == 1 for n in method.allowedArgCounts), (
+                f"Borrowed strings require distinct argument counts: {nativeMethodName}"
+            )
 
         def getPerSignatureCall(
             signature: tuple[IDLType, list[IDLArgument | FakeArgument]], argConversionStartsAt: int = 0
@@ -4584,7 +4586,7 @@ class CGPerSignatureCall(CGThing):
         self.arguments = arguments
         self.argCount = len(arguments)
         cgThings: list[CGThing] = []
-        borrowedStrings = nativeMethodName in descriptor.borrowed_stringsMethods
+        borrowedStrings = nativeMethodName.rstrip("_") in descriptor.borrowed_stringsMethods
         cgThings.extend(
             [
                 CGArgumentConverter(

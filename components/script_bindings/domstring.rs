@@ -141,6 +141,8 @@ impl AsRef<str> for AtomTypes {
 enum DOMStringType {
     /// A simple rust string
     Rust(String),
+    /// JS results containing unpaired surrogates. Rust views use replacement characters.
+    Unpaired(Box<(String, Vec<u16>)>),
     /// A JS String stored in mozjs.
     #[zeroize(skip)]
     JSString(Box<Heap<*mut JSString>>),
@@ -157,6 +159,7 @@ enum DOMStringType {
 impl Clone for DOMStringType {
     fn clone(&self) -> Self {
         match self {
+            Self::Unpaired(value) => Self::Unpaired(value.clone()),
             Self::Rust(arg0) => Self::Rust(arg0.clone()),
             Self::JSString(rooted_box) => Self::JSString(Heap::boxed(rooted_box.get())),
             #[cfg(test)]
@@ -185,6 +188,7 @@ impl DOMStringType {
     /// Afterwards it can point to arbitrary memory.
     unsafe fn as_raw_bytes(&self) -> &[u8] {
         match self {
+            DOMStringType::Unpaired(value) => value.0.as_bytes(),
             DOMStringType::Rust(s) => s.as_bytes(),
             DOMStringType::JSString(heap) => unsafe {
                 get_latin1_string_bytes(Handle::from_raw(heap.handle()))
@@ -198,6 +202,7 @@ impl DOMStringType {
 
     fn ensure_rust_string(&mut self) -> &mut String {
         let new_string = match self {
+            DOMStringType::Unpaired(value) => std::mem::take(&mut value.0),
             DOMStringType::Rust(string) => return string,
             DOMStringType::JSString(rooted_traceable_box) => {
                 let cx = unsafe { JSContext::get_from_thread() };
@@ -290,6 +295,7 @@ unsafe impl Trace for DOMStringType {
     unsafe fn trace(&self, tracer: *mut js::jsapi::JSTracer) {
         unsafe {
             match self {
+                DOMStringType::Unpaired(_) => {},
                 DOMStringType::Rust(_s) => {},
                 DOMStringType::JSString(rooted_traceable_box) => rooted_traceable_box.trace(tracer),
                 #[cfg(test)]
@@ -304,6 +310,7 @@ unsafe impl Trace for DOMStringType {
 impl malloc_size_of::MallocSizeOf for DOMStringType {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
         match self {
+            DOMStringType::Unpaired(value) => value.size_of(ops),
             DOMStringType::Rust(s) => s.size_of(ops),
             DOMStringType::JSString(_rooted_traceable_box) => {
                 // Managed by JS Engine
@@ -320,6 +327,7 @@ impl malloc_size_of::MallocSizeOf for DOMStringType {
 impl std::fmt::Debug for DOMStringType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            DOMStringType::Unpaired(value) => value.1.fmt(f),
             DOMStringType::Rust(s) => f.debug_struct("DOMString").field("rust_string", s).finish(),
             DOMStringType::JSString(_rooted_traceable_box) => f.debug_struct("DOMString").finish(),
             #[cfg(test)]
@@ -426,6 +434,18 @@ impl Default for DOMString {
 }
 
 impl DOMString {
+    /// Produce a JS-facing DOMString without normalizing invalid UTF-16.
+    pub fn from_code_units(units: &[u16]) -> Self {
+        match String::from_utf16(units) {
+            Ok(string) => string.into(),
+            Err(_) => TracedDOMString(RefCell::new(DOMStringType::Unpaired(Box::new((
+                String::from_utf16_lossy(units),
+                units.to_vec(),
+            )))))
+            .root(),
+        }
+    }
+
     /// Creates a new `DOMString`.
     pub fn new() -> DOMString {
         TracedDOMString::default().root()
@@ -578,6 +598,7 @@ impl TracedDOMString {
     #[expect(unused)]
     fn debug_js(&self, cx: &JSContext) {
         match *self.0.borrow() {
+            DOMStringType::Unpaired(_) => info!("Unpaired UTF-16 string"),
             DOMStringType::Rust(ref s) => info!("Rust String ({})", s),
             DOMStringType::JSString(ref rooted_traceable_box) => {
                 let s = unsafe {
@@ -596,8 +617,12 @@ impl TracedDOMString {
     pub fn str(&self) -> StringView<'_> {
         {
             let inner = self.0.borrow();
-            if matches!(&*inner, DOMStringType::Rust(..)) {
+            if matches!(
+                &*inner,
+                DOMStringType::Rust(..) | DOMStringType::Unpaired(_)
+            ) {
                 return StringView(Ref::map(inner, |inner| match inner {
+                    DOMStringType::Unpaired(value) => value.0.as_str(),
                     DOMStringType::Rust(string) => string.as_str(),
                     _ => unreachable!("Guaranteed by condition above"),
                 }));
@@ -614,7 +639,9 @@ impl TracedDOMString {
         let inner = self.0.borrow();
         // The lifetime of the `EncodedBytes` struct is bound by the lifetime of the `NoGC` token.
         match &*inner {
-            DOMStringType::Rust(..) | DOMStringType::RustStatic(..) => EncodedBytes::Utf8((
+            DOMStringType::Unpaired(_)
+            | DOMStringType::Rust(..)
+            | DOMStringType::RustStatic(..) => EncodedBytes::Utf8((
                 no_gc,
                 Ref::map(inner, |inner| unsafe { inner.as_raw_bytes() }),
             )),
@@ -1111,6 +1138,9 @@ impl ToJSValConvertible for TracedDOMString {
     fn to_jsval(&self, cx: &mut JSContext, mut rval: MutableHandleValue) {
         let val = self.0.borrow();
         match *val {
+            DOMStringType::Unpaired(ref value) => {
+                crate::str::CodeUnits(&value.1).to_jsval(cx, rval)
+            },
             DOMStringType::Rust(ref s) => s.to_jsval(cx, rval),
             DOMStringType::JSString(ref rooted_traceable_box) => unsafe {
                 rval.set(StringValue(&*rooted_traceable_box.get()));
@@ -1345,7 +1375,7 @@ impl From<TracedDOMString> for String {
         let inner = val.0.take();
         match inner {
             DOMStringType::Rust(s) => s,
-            DOMStringType::JSString(_) => unreachable!(),
+            DOMStringType::JSString(_) | DOMStringType::Unpaired(_) => unreachable!(),
             #[cfg(test)]
             DOMStringType::Latin1Vec(items) => String::from_utf8(items).expect("Not valid latin1"),
             DOMStringType::RustStatic(s) => s.to_owned(),
@@ -1367,7 +1397,7 @@ impl From<TracedDOMString> for Vec<u8> {
         let inner = value.0.take();
         match inner {
             DOMStringType::Rust(s) => s.into_bytes(),
-            DOMStringType::JSString(_) => unreachable!(),
+            DOMStringType::JSString(_) | DOMStringType::Unpaired(_) => unreachable!(),
             #[cfg(test)]
             DOMStringType::Latin1Vec(items) => items,
             DOMStringType::RustStatic(_) => unreachable!(),
