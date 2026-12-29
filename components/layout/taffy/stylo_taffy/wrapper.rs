@@ -20,6 +20,8 @@ use crate::style_ext::ComputedValuesExt;
 /// implements Taffy's layout traits and can used with Taffy's layout algorithms.
 pub struct TaffyStyloStyle<'grid, T: Deref<Target = ComputedValues>> {
     pub style: T,
+    pub measuring_inline: bool,
+    pub contribution: Option<&'grid crate::taffy::contributions::Contribution>,
     pub subgrid: Option<&'grid crate::taffy::subgrid::Subgrid>,
     pub fragment_flags: FragmentFlags,
 }
@@ -29,6 +31,8 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<'_, T> {
         Self {
             style,
             subgrid: None,
+            measuring_inline: false,
+            contribution: None,
             fragment_flags,
         }
     }
@@ -91,8 +95,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<'_,
         let fixed = self
             .style
             .establishes_containing_block_for_all_descendants(self.fragment_flags);
-        let absolute = fixed ||
-            self.style
+        let absolute = fixed
+            || self
+                .style
                 .establishes_containing_block_for_absolute_descendants(self.fragment_flags);
         taffy::ContainingBlockClaims { absolute, fixed }
     }
@@ -110,6 +115,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<'_,
 
     #[inline]
     fn size(&self) -> taffy::Size<taffy::Dimension> {
+        if self.contribution.is_some_and(|item| item.edge) {
+            return taffy::style_helpers::zero();
+        }
         let position_styles = self.style.get_position();
         taffy::Size {
             width: convert::dimension(&position_styles.width),
@@ -119,6 +127,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<'_,
 
     #[inline]
     fn min_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
+        if self.contribution.is_some_and(|item| item.edge) {
+            return taffy::style_helpers::zero();
+        }
         let position_styles = self.style.get_position();
         taffy::Size {
             width: convert::min_size(&position_styles.min_width),
@@ -128,6 +139,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<'_,
 
     #[inline]
     fn max_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
+        if self.contribution.is_some_and(|item| item.edge) {
+            return taffy::style_helpers::zero();
+        }
         let position_styles = self.style.get_position();
         taffy::Size {
             width: convert::max_size(&position_styles.max_width),
@@ -142,6 +156,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<'_,
 
     #[inline]
     fn margin(&self) -> taffy::Rect<taffy::LengthPercentageAuto> {
+        if let Some(item) = self.contribution {
+            return item.margin;
+        }
         let margin_styles = self.style.get_margin();
         taffy::Rect {
             left: convert::margin(&margin_styles.margin_left),
@@ -153,6 +170,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<'_,
 
     #[inline]
     fn padding(&self) -> taffy::Rect<taffy::LengthPercentage> {
+        if self.contribution.is_some_and(|item| item.edge) {
+            return taffy::style_helpers::zero();
+        }
         let padding_styles = self.style.get_padding();
         taffy::Rect {
             left: convert::length_percentage(&padding_styles.padding_left.0),
@@ -164,6 +184,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<'_,
 
     #[inline]
     fn border(&self) -> taffy::Rect<taffy::LengthPercentage> {
+        if self.contribution.is_some_and(|item| item.edge) {
+            return taffy::style_helpers::zero();
+        }
         let border = self.style.get_border();
         let resolve = |width: &BorderSideWidth, style: BorderStyle| {
             taffy::LengthPercentage::length(if style.none_or_hidden() {
@@ -397,7 +420,19 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
                 .subgrid
                 .and_then(|grid| grid.columns.as_ref())
                 .map_or_else(
-                    || convert::gap(&position_styles.column_gap),
+                    || {
+                        let gap = convert::gap(&position_styles.column_gap);
+                        // A minimum width is not a definite percentage basis
+                        // for the intrinsic size of an auto-width grid.
+                        if self.measuring_inline
+                            && convert::dimension(&position_styles.width).is_auto()
+                            && matches!(gap.expand(), taffy::ExpandedLengthPercentage::Percent(_))
+                        {
+                            taffy::LengthPercentage::length(0.)
+                        } else {
+                            gap
+                        }
+                    },
                     |axis| taffy::LengthPercentage::length(axis.gap),
                 ),
             height: self
@@ -440,6 +475,12 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
 impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle<'_, T> {
     #[inline]
     fn grid_row(&self) -> taffy::Line<taffy::GridPlacement<Atom>> {
+        if let Some(item) = self.contribution {
+            return taffy::Line {
+                start: taffy::style_helpers::line(item.row.start),
+                end: taffy::style_helpers::line(item.row.end),
+            };
+        }
         let position_styles = self.style.get_position();
         taffy::Line {
             start: convert::grid_line(&position_styles.grid_row_start),
@@ -449,6 +490,12 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle
 
     #[inline]
     fn grid_column(&self) -> taffy::Line<taffy::GridPlacement<Atom>> {
+        if let Some(item) = self.contribution {
+            return taffy::Line {
+                start: taffy::style_helpers::line(item.column.start),
+                end: taffy::style_helpers::line(item.column.end),
+            };
+        }
         let position_styles = self.style.get_position();
         taffy::Line {
             start: convert::grid_line(&position_styles.grid_column_start),

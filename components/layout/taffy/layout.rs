@@ -73,7 +73,9 @@ fn with_independent_formatting_context<T>(
 /// Layout parameters and intermediate results about a taffy container,
 /// grouped to avoid passing around many parameters
 struct TaffyContainerContext<'a> {
+    measuring_inline: bool,
     subgrid: Option<&'a Subgrid>,
+    contributions: Vec<super::contributions::Contribution>,
     source_child_nodes: &'a [ArcRefCell<TaffyItemBox>],
     layout_context: &'a LayoutContext<'a>,
     positioning_context: &'a mut PositioningContext,
@@ -106,8 +108,11 @@ impl TaffyContainerContext<'_> {
                     placement.column_start,
                     parent.info.columns.negative_implicit_tracks,
                 );
-                child.taffy_layout.location.x +=
-                    if self.style.writing_mode.is_bidi_ltr() { dx } else { -dx };
+                child.taffy_layout.location.x += if self.style.writing_mode.is_bidi_ltr() {
+                    dx
+                } else {
+                    -dx
+                };
             }
             if let Some(rows) = &inherited.rows {
                 child.taffy_layout.location.y += rows.adjustment(
@@ -168,11 +173,11 @@ impl taffy::TraversePartialTree for TaffyContainerContext<'_> {
         Self: 'a;
 
     fn child_ids(&self, _node_id: taffy::NodeId) -> Self::ChildIter<'_> {
-        ChildIter(0..self.source_child_nodes.len())
+        ChildIter(0..self.source_child_nodes.len() + self.contributions.len())
     }
 
     fn child_count(&self, _node_id: taffy::NodeId) -> usize {
-        self.source_child_nodes.len()
+        self.source_child_nodes.len() + self.contributions.len()
     }
 
     fn get_child_id(&self, _node_id: taffy::NodeId, index: usize) -> taffy::NodeId {
@@ -194,7 +199,9 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
 
     fn set_unrounded_layout(&mut self, node_id: taffy::NodeId, layout: &taffy::Layout) {
         let id = usize::from(node_id);
-        (*self.source_child_nodes[id]).borrow_mut().taffy_layout = *layout;
+        if let Some(node) = self.source_child_nodes.get(id) {
+            node.borrow_mut().taffy_layout = *layout;
+        }
     }
 
     #[expect(unsafe_code)]
@@ -215,7 +222,37 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
         node_id: taffy::NodeId,
         inputs: taffy::LayoutInput,
     ) -> taffy::LayoutOutput {
-        let mut child = (*self.source_child_nodes[usize::from(node_id)]).borrow_mut();
+        let id = usize::from(node_id);
+        let node = if let Some(node) = self.source_child_nodes.get(id) {
+            node
+        } else {
+            if inputs.run_mode == RunMode::PerformLayout
+                || self.contributions[id - self.source_child_nodes.len()].edge
+            {
+                return taffy::LayoutOutput::from_outer_size(
+                    inputs.known_dimensions.unwrap_or(taffy::Size::ZERO),
+                );
+            }
+            &self.contributions[id - self.source_child_nodes.len()].node
+        };
+        // The descendants already contributed to the shared axes. Measuring
+        // the wrapper as a standalone grid here would create implicit tracks
+        // and count their intrinsic sizes and gaps a second time.
+        if inputs.run_mode == RunMode::ComputeSize
+            && let Ok(index) = self
+                .contributions
+                .binary_search_by_key(&id, |item| item.owner)
+            && match inputs.axis {
+                RequestedAxis::Horizontal => self.contributions[index].columns_shared,
+                RequestedAxis::Vertical => self.contributions[index].rows_shared,
+                _ => false,
+            }
+        {
+            return taffy::LayoutOutput::from_outer_size(
+                inputs.known_dimensions.unwrap_or(taffy::Size::ZERO),
+            );
+        }
+        let mut child = node.borrow_mut();
         let child = &mut *child;
 
         let output = with_independent_formatting_context(
@@ -310,8 +347,8 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                 });
 
                 // Return early if only inline content sizes are requested
-                if inputs.run_mode == RunMode::ComputeSize &&
-                    inputs.axis == RequestedAxis::Horizontal
+                if inputs.run_mode == RunMode::ComputeSize
+                    && inputs.axis == RequestedAxis::Horizontal
                 {
                     return taffy::LayoutOutput::from_outer_size(taffy::Size {
                         width: inline_size + pb_sum.inline,
@@ -414,7 +451,9 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                 }
             },
         );
-        child.taffy_baselines = output.baselines;
+        if id < self.source_child_nodes.len() {
+            child.taffy_baselines = output.baselines;
+        }
         output
     }
 }
@@ -436,6 +475,7 @@ impl taffy::LayoutGridContainer for TaffyContainerContext<'_> {
     ) -> Self::GridContainerStyle<'_> {
         let mut wrapper = TaffyStyloStyle::new(self.style, self.fragment_flags);
         wrapper.subgrid = self.subgrid;
+        wrapper.measuring_inline = self.measuring_inline;
         wrapper
     }
 
@@ -444,17 +484,31 @@ impl taffy::LayoutGridContainer for TaffyContainerContext<'_> {
         child_node_id: taffy::prelude::NodeId,
     ) -> Self::GridItemStyle<'_> {
         let id = usize::from(child_node_id);
-        let child = (*self.source_child_nodes[id]).borrow();
+        let contribution = id
+            .checked_sub(self.source_child_nodes.len())
+            .map(|index| &self.contributions[index]);
+        let child = contribution.map_or_else(
+            || self.source_child_nodes[id].borrow(),
+            |item| item.node.borrow(),
+        );
         let fragment_flags = child.with_base(|base| base.base_fragment_info.flags);
         let stylo_style = AtomicRef::map(child, |c| &*c.style);
-        TaffyStyloStyle::new(stylo_style, fragment_flags)
+        let mut wrapper = TaffyStyloStyle::new(stylo_style, fragment_flags);
+        wrapper.contribution = contribution;
+        wrapper
     }
 
     fn set_detailed_grid_info(
         &mut self,
         _node_id: taffy::NodeId,
-        specific_layout_info: taffy::DetailedGridInfo<Atom>,
+        mut specific_layout_info: taffy::DetailedGridInfo<Atom>,
     ) {
+        specific_layout_info.items.truncate(
+            specific_layout_info
+                .items
+                .len()
+                .saturating_sub(self.contributions.len()),
+        );
         let mut info = SpecificTaffyGridInfo::from_detailed_grid_layout(specific_layout_info);
         if let Some(grid) = self.subgrid {
             info.inherited_columns = grid.columns.as_ref().map(|axis| axis.list.values.len());
@@ -501,12 +555,14 @@ impl ComputeInlineContentSizes for TaffyContainer {
         };
 
         let mut grid_context = TaffyContainerContext {
+            measuring_inline: true,
             subgrid: None,
             layout_context,
             positioning_context: &mut PositioningContext::default(),
             content_box_size_override: containing_block,
             style,
             fragment_flags: self.fragment_flags,
+            contributions: self.contributions(),
             source_child_nodes: &self.children,
             specific_layout_info: None,
             child_specific_layout_infos: vec![None; self.children.len()],
@@ -560,12 +616,14 @@ impl TaffyContainer {
         subgrid: Option<&Subgrid>,
     ) -> IndependentFormattingContextLayoutResult {
         let mut container_ctx = TaffyContainerContext {
+            measuring_inline: false,
             subgrid,
             layout_context,
             positioning_context,
             content_box_size_override,
             style: content_box_size_override.style,
             fragment_flags: self.fragment_flags,
+            contributions: self.contributions(),
             source_child_nodes: &self.children,
             specific_layout_info: None,
             child_specific_layout_infos: vec![None; self.children.len()],
@@ -683,16 +741,16 @@ impl TaffyContainer {
                         ) - content_box_offset.y,
                     },
                     taffy::Size {
-                        width: layout.size.width -
-                            layout.padding.left -
-                            layout.padding.right -
-                            layout.border.left -
-                            layout.border.right,
-                        height: layout.size.height -
-                            layout.padding.top -
-                            layout.padding.bottom -
-                            layout.border.top -
-                            layout.border.bottom,
+                        width: layout.size.width
+                            - layout.padding.left
+                            - layout.padding.right
+                            - layout.border.left
+                            - layout.border.right,
+                        height: layout.size.height
+                            - layout.padding.top
+                            - layout.padding.bottom
+                            - layout.border.top
+                            - layout.border.bottom,
                     }
                     .map(Au::from_f32_px),
                 );
