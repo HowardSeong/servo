@@ -67,6 +67,9 @@ pub(crate) struct NodeRareData {
 #[derive(Default, JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct ElementRareData {
+    /// Computed script animation rules in composite order, separate from inline style.
+    #[no_trace]
+    pub(crate) animation_samples: Vec<(u64, Option<PseudoElement>, style::properties::PropertyDeclarationBlock)>,
     /// <https://dom.spec.whatwg.org/#dom-element-shadowroot>
     /// The ShadowRoot this element is host of.
     pub(crate) shadow_root: Option<Dom<ShadowRoot>>,

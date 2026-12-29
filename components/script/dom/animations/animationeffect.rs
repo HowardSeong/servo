@@ -2,8 +2,11 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use crate::dom::animation::Animation;
+use crate::dom::bindings::root::MutNullableDom;
 use cssparser::Parser;
 use dom_struct::dom_struct;
+use js::context::JSContext;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::AnimationEffectBinding::{
     AnimationEffectMethods, ComputedEffectTiming, EffectTiming, FillMode, OptionalEffectTiming,
@@ -17,6 +20,7 @@ use script_bindings::root::Dom;
 use script_bindings::str::DOMString;
 use style::parser::Parse;
 use style::stylesheets::CssRuleType;
+use style::values::generics::easing::BeforeFlag;
 use style::values::generics::easing::TimingKeyword;
 use style::values::specified::TimingFunction;
 use style_traits::{ParsingMode, ToCss};
@@ -33,6 +37,7 @@ pub(crate) struct AnimationEffect {
     /// The window that this `AnimationEffect` was constructed in.
     window: Dom<Window>,
 
+    animation: MutNullableDom<Animation>,
     specified_timing_properties: DomRefCell<SpecifiedTimingProperties>,
 }
 
@@ -64,20 +69,110 @@ struct SpecifiedTimingProperties {
     easing_function: TimingFunction,
 }
 
+impl SpecifiedTimingProperties {
+    fn active_duration(&self) -> f64 {
+        let duration = self.iteration_duration.computed_value();
+        if duration == 0. || self.iteration_count == 0. {
+            0.
+        } else {
+            duration * self.iteration_count
+        }
+    }
+    fn end_time(&self) -> f64 {
+        (*self.start_delay + self.active_duration() + *self.end_delay).max(0.)
+    }
+    // https://drafts.csswg.org/web-animations-1/#calculating-the-active-time
+    fn sample(&self, time: f64, backwards: bool) -> Option<(f64, Finite<f64>)> {
+        let duration = self.iteration_duration.computed_value();
+        let active = self.active_duration();
+        let delay = *self.start_delay;
+        let end = self.end_time();
+        let start = delay.clamp(0., end);
+        let before = time < start || (backwards && time == start);
+        let limit = (delay + active).clamp(0., end);
+        let after = time > limit || (!backwards && time == limit);
+        if (before && !matches!(self.fill_mode, FillMode::Both | FillMode::Backwards))
+            || (after && !matches!(self.fill_mode, FillMode::Both | FillMode::Forwards))
+        {
+            return None;
+        }
+        let active_time = (time - delay).clamp(0., active);
+        let start = *self.iteration_start;
+        let overall = start
+            + if duration == 0. {
+                if before { 0. } else { self.iteration_count }
+            } else {
+                active_time / duration
+            };
+        let mut fraction = if overall.is_infinite() {
+            start.fract()
+        } else {
+            overall.fract()
+        };
+        if fraction == 0. && !before && active_time == active && self.iteration_count != 0. {
+            fraction = 1.;
+        }
+        let iteration = if after && self.iteration_count.is_infinite() {
+            f64::INFINITY
+        } else if fraction == 1. {
+            overall.floor() - 1.
+        } else {
+            overall.floor()
+        };
+        let odd = iteration.is_finite() && iteration % 2. == 1.;
+        let reverse = match self.playback_direction {
+            PlaybackDirection::Normal => false,
+            PlaybackDirection::Reverse => true,
+            PlaybackDirection::Alternate => odd,
+            PlaybackDirection::Alternate_reverse => !odd,
+        };
+        let directed = if reverse { 1. - fraction } else { fraction };
+        let flag = if (before && !reverse) || (after && reverse) {
+            BeforeFlag::Set
+        } else {
+            BeforeFlag::Unset
+        };
+        let progress = self
+            .easing_function
+            .to_computed_value_without_context()
+            .calculate_output(directed, flag, 1e-7);
+        Some((iteration, Finite::new(progress)?))
+    }
+}
+
 impl AnimationEffect {
+    pub(crate) fn owner_order(&self) -> Option<u64> {
+        self.animation.get().map(|animation| animation.order())
+    }
+    pub(crate) fn resample(&self, cx: &mut JSContext) {
+        if let Some(animation) = self.animation.get() {
+            animation.resample(cx);
+        }
+    }
+    pub(crate) fn associate(&self, cx: &mut JSContext, animation: Option<&Animation>) {
+        if let Some(previous) = self.animation.get() {
+            self.animation.set(None);
+            if animation.is_some() {
+                previous.set_the_associated_effect(cx, None);
+            }
+        }
+        self.animation.set(animation);
+    }
+    pub(crate) fn end_time(&self) -> f64 {
+        self.specified_timing_properties.borrow().end_time()
+    }
+
     pub(crate) fn new_inherited(window: &Window) -> Self {
         Self {
             reflector: Reflector::new(),
             window: Dom::from_ref(window),
 
-            // The default values of the timing properties specified here don't matter.
-            // There is no way to construct a AnimationEffect without subsequently initializing them,
-            // even if they're not passed to the constructor.
+            animation: Default::default(),
             specified_timing_properties: DomRefCell::new(SpecifiedTimingProperties {
                 start_delay: Default::default(),
                 end_delay: Default::default(),
-                fill_mode: FillMode::None,
-                iteration_count: Default::default(),
+                fill_mode: FillMode::Auto,
+                iteration_count: 1.,
                 iteration_start: Default::default(),
                 iteration_duration: IterationDurationOrAuto::Auto,
                 playback_direction: PlaybackDirection::Normal,
@@ -163,7 +258,10 @@ impl AnimationEffect {
                     ParsingMode::DEFAULT,
                     &urlextradata,
                 );
-                TimingFunction::parse(&parser_context, &mut parser).map_err(|_| ())
+                let function =
+                    TimingFunction::parse(&parser_context, &mut parser).map_err(|_| ())?;
+                parser.expect_exhausted().map_err(|_| ())?;
+                Ok::<_, ()>(function)
             })
             .transpose()
         else {
@@ -260,6 +358,19 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
             specified_timing_properties.fill_mode
         };
 
+        let local_time = self
+            .animation
+            .get()
+            .and_then(|animation| animation.local_time())
+            .and_then(Finite::new);
+        let sample = local_time.and_then(|time| {
+            specified_timing_properties.sample(
+                *time,
+                self.animation
+                    .get()
+                    .is_some_and(|animation| animation.rate() < 0.),
+            )
+        });
         ComputedEffectTiming {
             parent: EffectTiming {
                 delay: specified_timing_properties.start_delay,
@@ -274,20 +385,22 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
                 iterationStart: specified_timing_properties.iteration_start,
                 iterations: specified_timing_properties.iteration_count,
             },
-            // FIXME: These are just placeholder values
-            endTime: None,
-            activeDuration: None,
-            localTime: None,
-            progress: None,
-            currentIteration: None,
+            startTime: Some(Finite::wrap(0.)),
+            endTime: Some(specified_timing_properties.end_time()),
+            activeDuration: Some(specified_timing_properties.active_duration()),
+            localTime: Some(local_time),
+            progress: Some(sample.map(|(_, progress)| progress)),
+            currentIteration: Some(sample.map(|(iteration, _)| iteration)),
         }
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animationeffect-updatetiming>
-    fn UpdateTiming(&self, timing: &OptionalEffectTiming) -> Fallible<()> {
+    fn UpdateTiming(&self, cx: &mut JSContext, timing: &OptionalEffectTiming) -> Fallible<()> {
         // > Updates the specified timing properties of this animation effect by performing the procedure
         // > to update the timing properties of an animation effect passing the timing parameter as input.
-        self.update_the_timing_properties(timing)
+        self.update_the_timing_properties(timing)?;
+        self.resample(cx);
+        Ok(())
     }
 }
 

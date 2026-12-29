@@ -7840,6 +7840,8 @@ fn update_with_current_instant(marker: &Cell<Option<CrossProcessInstant>>) {
 
 #[derive(JSTraceable, MallocSizeOf)]
 pub(crate) enum AnimationFrameCallback {
+    AnimationTick { animation: Dom<crate::dom::animation::Animation> },
+    AnimationReady { animation: Dom<crate::dom::animation::Animation> },
     #[cfg(feature = "devtools")]
     DevtoolsFramerateTick { actor_name: String },
     FrameRequestCallback {
@@ -7857,6 +7859,12 @@ impl AnimationFrameCallback {
                 let msg = ScriptToDevtoolsControlMsg::FramerateTick(actor_name.clone(), now);
                 let devtools_sender = document.window().as_global_scope().devtools_chan().unwrap();
                 devtools_sender.send(msg).unwrap();
+            },
+            AnimationFrameCallback::AnimationTick { ref animation } => {
+                animation.tick(cx);
+            },
+            AnimationFrameCallback::AnimationReady { ref animation } => {
+                animation.complete_pending_action(cx);
             },
             AnimationFrameCallback::FrameRequestCallback { ref callback } => {
                 // TODO(jdm): The spec says that any exceptions should be suppressed:

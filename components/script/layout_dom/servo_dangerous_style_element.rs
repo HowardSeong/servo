@@ -180,11 +180,48 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
     ) -> Option<Arc<StyleLocked<PropertyDeclarationBlock>>> {
         let node = self.as_node();
         let document = node.owner_doc();
-        context.animations.get_animation_declarations(
+        let css = context.animations.get_animation_declarations(
             &AnimationSetKey::new_for_non_pseudo(node.opaque()),
             context.current_time_for_animations,
             &document.shared_style_locks().author,
-        )
+        );
+        let samples = self.element.animation_samples_for_layout();
+        if !samples.iter().any(|(_, pseudo, _)| pseudo.is_none()) {
+            return css;
+        }
+        let mut block = css
+            .as_ref()
+            .map(|rule| rule.read_with(context.guards.author).clone())
+            .unwrap_or_default();
+        for (_, pseudo, sample) in samples {
+            if pseudo.is_some() {
+                continue;
+            }
+            for (declaration, importance) in sample.declaration_importance_iter() {
+                block.push(declaration.clone(), importance);
+            }
+        }
+        Some(Arc::new(document.shared_style_locks().author.wrap(block)))
+    }
+
+    fn pseudo_animation_rule(
+        &self,
+        pseudo: &PseudoElement,
+    ) -> Option<Arc<StyleLocked<PropertyDeclarationBlock>>> {
+        let mut block = PropertyDeclarationBlock::new();
+        for (_, target, sample) in self.element.animation_samples_for_layout() {
+            if target.as_ref() != Some(pseudo) {
+                continue;
+            }
+            for (declaration, importance) in sample.declaration_importance_iter() {
+                block.push(declaration.clone(), importance);
+            }
+        }
+        if block.is_empty() {
+            return None;
+        }
+        let document = self.as_node().owner_doc();
+        Some(Arc::new(document.shared_style_locks().author.wrap(block)))
     }
 
     fn transition_rule(
@@ -366,10 +403,11 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
     fn has_animations(&self, context: &SharedStyleContext) -> bool {
         // This is not used for pseudo elements currently so we can use the non-pseudo key.
         let key = AnimationSetKey::new_for_non_pseudo(self.as_node().opaque());
-        self.may_have_animations() &&
-            context
-                .animations
-                .has_active_animations_or_transitions(&key)
+        self.may_have_animations()
+            && (!self.element.animation_samples_for_layout().is_empty()
+                || context
+                    .animations
+                    .has_active_animations_or_transitions(&key))
     }
 
     fn has_css_animations(

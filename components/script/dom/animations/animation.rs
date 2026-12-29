@@ -2,13 +2,27 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use crate::dom::bindings::reflector::DomGlobal;
+use crate::dom::bindings::root::Dom;
+use crate::dom::document::AnimationFrameCallback;
+use crate::dom::keyframeeffect::KeyframeEffect;
+use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::rust::HandleObject;
+use script_bindings::cell::DomRefCell;
+use script_bindings::codegen::GenericBindings::AnimationBinding::AnimationPlayState;
+use script_bindings::codegen::GenericBindings::AnimationEffectBinding::AnimationEffectMethods;
 use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
+use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
+use script_bindings::error::{Error, Fallible};
 use script_bindings::inheritance::Castable;
+use script_bindings::num::Finite;
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use script_bindings::root::DomRoot;
+use script_bindings::str::DOMString;
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::dom::animationeffect::AnimationEffect;
 use crate::dom::bindings::codegen::Bindings::AnimationBinding::AnimationMethods;
@@ -28,14 +42,37 @@ pub(crate) struct Animation {
 
     /// <https://drafts.csswg.org/web-animations-1/#animation-associated-effect>
     associated_effect: MutNullableDom<AnimationEffect>,
+    start_time: Cell<Option<f64>>,
+    hold_time: Cell<Option<f64>>,
+    pending_frame: Cell<Option<u32>>,
+    pending_play: Cell<bool>,
+    ready: DomRefCell<Option<TracedPromise>>,
+    finished: DomRefCell<Option<TracedPromise>>,
+    tick_frame: Cell<Option<u32>>,
+    playback_rate: Cell<f64>,
+    order: u64,
+    id: DomRefCell<DOMString>,
+    pending_rate: Cell<Option<f64>>,
 }
 
 impl Animation {
     pub(crate) fn new_inherited() -> Self {
+        static NEXT_ORDER: AtomicU64 = AtomicU64::new(1);
         Self {
+            id: Default::default(),
+            pending_rate: Cell::new(None),
+            order: NEXT_ORDER.fetch_add(1, Ordering::Relaxed),
+            playback_rate: Cell::new(1.),
+            finished: Default::default(),
+            tick_frame: Cell::new(None),
             event_target: EventTarget::new_inherited(),
             timeline: Default::default(),
             associated_effect: Default::default(),
+            start_time: Cell::new(None),
+            hold_time: Cell::new(None),
+            pending_frame: Cell::new(None),
+            pending_play: Cell::new(false),
+            ready: Default::default(),
         }
     }
 
@@ -58,9 +95,183 @@ impl Animation {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#animation-set-the-associated-effect-of-an-animation>
-    fn set_the_associated_effect(&self, effect: Option<&AnimationEffect>) {
-        // FIXME: Implement this fully
+    pub(crate) fn set_the_associated_effect(
+        &self,
+        cx: &mut JSContext,
+        effect: Option<&AnimationEffect>,
+    ) {
+        if let Some(old) = self.associated_effect.get() {
+            if let Some(keyframes) = old.downcast::<KeyframeEffect>() {
+                keyframes.apply_sample(cx, self.order, None);
+            }
+            old.associate(cx, None);
+        }
         self.associated_effect.set(effect);
+        if let Some(effect) = effect {
+            effect.associate(cx, Some(self));
+        }
+    }
+
+    fn timeline_time(&self) -> Option<f64> {
+        self.timeline
+            .get()
+            .map(|timeline| timeline.current_time_in_seconds() * 1000.)
+    }
+
+    pub(crate) fn local_time(&self) -> Option<f64> {
+        self.hold_time
+            .get()
+            .or_else(|| Some((self.timeline_time()? - self.start_time.get()?) * self.rate()))
+    }
+
+    fn end_time(&self) -> f64 {
+        self.associated_effect
+            .get()
+            .map_or(0., |effect| effect.end_time())
+    }
+
+    fn queue_action(&self, play: bool) {
+        self.pending_play.set(play);
+        if self.pending_frame.get().is_some() {
+            return;
+        }
+        self.ready.borrow_mut().take();
+        let id = self
+            .global()
+            .as_window()
+            .Document()
+            .request_animation_frame(AnimationFrameCallback::AnimationReady {
+                animation: Dom::from_ref(self),
+            });
+        self.pending_frame.set(Some(id));
+    }
+
+    fn clear_pending(&self, cx: &mut JSContext, cancel: bool) {
+        if let Some(id) = self.pending_frame.take() {
+            self.global()
+                .as_window()
+                .Document()
+                .cancel_animation_frame(id);
+            self.settle_ready(cx, cancel);
+        }
+    }
+
+    fn settle_ready(&self, cx: &mut JSContext, cancel: bool) {
+        let promise = self.ready.borrow().as_ref().map(|p| p.root(cx));
+        if let Some(promise) = promise {
+            if cancel {
+                self.ready.borrow_mut().take();
+                promise.reject_error(cx, Error::Abort(None));
+            } else {
+                promise.resolve_native(cx, self);
+            }
+        }
+    }
+
+    pub(crate) fn complete_pending_action(&self, cx: &mut JSContext) {
+        if self.pending_frame.take().is_none() {
+            return;
+        }
+        self.commit_rate();
+        if self.pending_play.get() && self.rate() != 0. {
+            if let (Some(now), Some(time)) = (self.timeline_time(), self.hold_time.get()) {
+                self.start_time.set(Some(now - time / self.rate()));
+                self.hold_time.set(None);
+            }
+        }
+        self.settle_ready(cx, false);
+        self.resample(cx);
+    }
+
+    pub(crate) fn order(&self) -> u64 {
+        self.order
+    }
+    fn effective_rate(&self) -> f64 {
+        self.pending_rate.get().unwrap_or_else(|| self.rate())
+    }
+    fn commit_rate(&self) {
+        if let Some(rate) = self.pending_rate.take() {
+            self.playback_rate.set(rate);
+        }
+    }
+    pub(crate) fn rate(&self) -> f64 {
+        self.playback_rate.get()
+    }
+    pub(crate) fn tick(&self, cx: &mut JSContext) {
+        self.tick_frame.set(None);
+        self.resample(cx);
+    }
+    pub(crate) fn resample(&self, cx: &mut JSContext) {
+        let time = self.local_time();
+        let end = self.end_time();
+        let done = time.is_some_and(|time| {
+            (self.rate() > 0. && time >= end) || (self.rate() < 0. && time <= 0.)
+        });
+        if done && !self.Pending() {
+            if self.start_time.get().is_some() && self.hold_time.get().is_none() {
+                self.hold_time
+                    .set(Some(if self.rate() > 0. { end } else { 0. }));
+            }
+            let promise = self
+                .finished
+                .borrow()
+                .as_ref()
+                .filter(|p| p.is_pending())
+                .map(|p| p.root(cx));
+            if let Some(promise) = promise {
+                promise.resolve_native(cx, self);
+            }
+        } else if self
+            .finished
+            .borrow()
+            .as_ref()
+            .is_some_and(|p| p.is_fulfilled())
+        {
+            self.finished.borrow_mut().take();
+        }
+        if let Some(effect) = self.associated_effect.get() {
+            if let Some(keyframes) = effect.downcast::<KeyframeEffect>() {
+                let progress = effect
+                    .GetComputedTiming()
+                    .progress
+                    .flatten()
+                    .map(|value| *value);
+                keyframes.apply_sample(cx, self.order, progress);
+            }
+        }
+        let running = !done
+            && self.start_time.get().is_some()
+            && self.timeline.get().is_some()
+            && self.rate() != 0.;
+        if running && self.tick_frame.get().is_none() {
+            let id = self
+                .global()
+                .as_window()
+                .Document()
+                .request_animation_frame(AnimationFrameCallback::AnimationTick {
+                    animation: Dom::from_ref(self),
+                });
+            self.tick_frame.set(Some(id));
+        } else if !running && let Some(id) = self.tick_frame.take() {
+            self.global()
+                .as_window()
+                .Document()
+                .cancel_animation_frame(id);
+        }
+    }
+    fn seek(&self, time: f64) {
+        if self.start_time.get().is_some()
+            && self.rate() != 0.
+            && let Some(now) = self.timeline_time()
+        {
+            self.start_time.set(Some(now - time / self.rate()));
+            self.hold_time.set(None);
+        } else {
+            if self.rate() != 0. {
+                self.start_time.set(None);
+            }
+            self.hold_time.set(Some(time));
+        }
     }
 }
 
@@ -79,8 +290,8 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         // Step 2. Run the procedure to set the timeline of an animation on animation passing timeline
         // as the new timeline; or, if the timeline argument is missing, passing the default document
         // timeline of the Document associated with the Window that is the current global object.
-        if let Some(timeline) = timeline.flatten() {
-            animation.set_the_timeline(Some(timeline));
+        if let Some(timeline) = timeline {
+            animation.set_the_timeline(timeline);
         } else {
             let document = window.document_unrooted(cx.no_gc());
             let timeline = document.Timeline();
@@ -89,7 +300,7 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
 
         // Step 3. Run the procedure to set the associated effect of an animation on animation passing
         // source as the new effect.
-        animation.set_the_associated_effect(effect);
+        animation.set_the_associated_effect(cx, effect);
 
         animation
     }
@@ -100,10 +311,11 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-effect>
-    fn SetEffect(&self, effect: Option<&AnimationEffect>) {
+    fn SetEffect(&self, cx: &mut JSContext, effect: Option<&AnimationEffect>) {
         // > Setting this attribute updates the object’s associated effect using
         // > the procedure to set the associated effect of an animation.
-        self.set_the_associated_effect(effect);
+        self.set_the_associated_effect(cx, effect);
+        self.resample(cx);
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-animation-effect-timeline-timeline>
@@ -116,5 +328,187 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         // > Setting this attribute updates the object’s timeline using the procedure
         // > to set the timeline of an animation.
         self.set_the_timeline(timeline);
+    }
+
+    fn GetCurrentTime(&self) -> Option<Finite<f64>> {
+        self.local_time().and_then(Finite::new)
+    }
+    fn SetCurrentTime(&self, cx: &mut JSContext, time: Option<Finite<f64>>) -> Fallible<()> {
+        if let Some(time) = time {
+            self.seek(*time);
+            self.resample(cx);
+        } else if self.local_time().is_some() {
+            return Err(Error::Type(
+                c"Cannot unset a resolved current time".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+    fn Id(&self) -> DOMString {
+        self.id.borrow().clone()
+    }
+    fn SetId(&self, value: DOMString) {
+        *self.id.borrow_mut() = value;
+    }
+    fn PlayState(&self) -> AnimationPlayState {
+        let Some(time) = self.local_time() else {
+            return AnimationPlayState::Idle;
+        };
+        if self.Pending() && !self.pending_play.get()
+            || !self.Pending() && self.start_time.get().is_none()
+        {
+            return AnimationPlayState::Paused;
+        }
+        let rate = self.effective_rate();
+        if (rate > 0. && time >= self.end_time()) || (rate < 0. && time <= 0.) {
+            AnimationPlayState::Finished
+        } else {
+            AnimationPlayState::Running
+        }
+    }
+    fn UpdatePlaybackRate(&self, cx: &mut JSContext, value: Finite<f64>) {
+        if self.Pending() {
+            self.pending_rate.set(Some(*value));
+            return;
+        }
+        if self.PlayState() != AnimationPlayState::Running {
+            self.SetPlaybackRate(cx, value);
+            return;
+        }
+        self.pending_rate.set(Some(*value));
+        self.hold_time.set(self.local_time());
+        self.queue_action(true);
+    }
+    fn Reverse(&self, cx: &mut JSContext) -> Fallible<()> {
+        if self.timeline_time().is_none() {
+            return Err(Error::InvalidState(None));
+        }
+        let rate = -self.effective_rate();
+        if rate < 0.
+            && !self.end_time().is_finite()
+            && self.local_time().is_none_or(|time| time <= 0.)
+        {
+            return Err(Error::InvalidState(None));
+        }
+        self.pending_rate.set(Some(rate));
+        self.Play(cx);
+        Ok(())
+    }
+    fn PlaybackRate(&self) -> Finite<f64> {
+        Finite::wrap(self.rate())
+    }
+    fn SetPlaybackRate(&self, cx: &mut JSContext, value: Finite<f64>) {
+        let time = self.local_time();
+        self.pending_rate.set(None);
+        self.playback_rate.set(*value);
+        if let Some(time) = time {
+            self.seek(time);
+        }
+        self.resample(cx);
+    }
+    fn Finished(&self, cx: &mut JSContext) -> RootedPromise {
+        if let Some(promise) = self.finished.borrow().as_ref() {
+            return promise.root(cx);
+        }
+        let promise = Promise::new(cx, &self.global());
+        *self.finished.borrow_mut() = Some(promise.to_traced());
+        self.resample(cx);
+        promise
+    }
+    fn Pending(&self) -> bool {
+        self.pending_frame.get().is_some()
+    }
+    fn Ready(&self, cx: &mut JSContext) -> RootedPromise {
+        if let Some(promise) = self.ready.borrow().as_ref() {
+            return promise.root(cx);
+        }
+        let promise = Promise::new(cx, &self.global());
+        *self.ready.borrow_mut() = Some(promise.to_traced());
+        if !self.Pending() {
+            promise.resolve_native(cx, self);
+        }
+        promise
+    }
+    fn GetStartTime(&self) -> Option<Finite<f64>> {
+        self.start_time.get().and_then(Finite::new)
+    }
+    fn SetStartTime(&self, cx: &mut JSContext, time: Option<Finite<f64>>) {
+        let previous = self.local_time();
+        self.start_time.set(time.map(|value| *value));
+        self.hold_time
+            .set(if time.is_none() { previous } else { None });
+        self.clear_pending(cx, false);
+        self.resample(cx);
+    }
+    fn Play(&self, cx: &mut JSContext) {
+        let rate = self.effective_rate();
+        let end = self.end_time();
+        let time = self.local_time().filter(|time| {
+            if rate < 0. {
+                *time > 0. && *time <= end
+            } else if rate > 0. {
+                *time >= 0. && *time < end
+            } else {
+                true
+            }
+        });
+        if time.is_some()
+            && self.start_time.get().is_some()
+            && !self.Pending()
+            && self.pending_rate.get().is_none()
+        {
+            return;
+        }
+        self.hold_time
+            .set(Some(time.unwrap_or(if rate < 0. && end.is_finite() {
+                end
+            } else {
+                0.
+            })));
+        self.start_time.set(None);
+        self.queue_action(true);
+        self.resample(cx);
+    }
+    fn Pause(&self, cx: &mut JSContext) {
+        if self.hold_time.get().is_some() && !self.Pending() {
+            return;
+        }
+        self.queue_action(false);
+        self.hold_time.set(Some(self.local_time().unwrap_or(0.)));
+        self.start_time.set(None);
+        self.resample(cx);
+    }
+    fn Cancel(&self, cx: &mut JSContext) {
+        self.commit_rate();
+        self.clear_pending(cx, true);
+        self.hold_time.set(None);
+        self.start_time.set(None);
+        let promise = self
+            .finished
+            .borrow_mut()
+            .take()
+            .map(|promise| promise.root(cx));
+        if let Some(promise) = promise
+            && promise.is_pending()
+        {
+            promise.reject_error(cx, Error::Abort(None));
+        }
+        self.resample(cx);
+    }
+    fn Finish(&self, cx: &mut JSContext) -> Fallible<()> {
+        let end = self.end_time();
+        if self.rate() == 0. || (self.rate() > 0. && !end.is_finite()) {
+            return Err(Error::InvalidState(None));
+        }
+        self.commit_rate();
+        self.clear_pending(cx, false);
+        self.hold_time
+            .set(Some(if self.rate() > 0. { end } else { 0. }));
+        self.start_time.set(
+            self.timeline_time()
+                .map(|now| now - self.hold_time.get().unwrap_or(0.) / self.rate()),
+        );
+        self.resample(cx);
+        Ok(())
     }
 }

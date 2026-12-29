@@ -62,7 +62,7 @@ use style::properties::{
     parse_style_attribute,
 };
 use style::rule_tree::{CascadeLevel, CascadeOrigin, StyleSourceBorrow};
-use style::selector_parser::{RestyleDamage, SelectorImpl, SelectorParser, Snapshot};
+use style::selector_parser::{PseudoElement, RestyleDamage, SelectorImpl, SelectorParser, Snapshot};
 use style::servo::selector_parser::SnapshotFlags;
 use style::shared_lock::Locked;
 use style::str::string_as_ascii_lowercase;
@@ -461,6 +461,32 @@ impl Element {
                 .ensure_pending_restyle(self)
                 .hint.insert(RestyleHint::restyle_subtree());
         }
+    }
+
+    pub(crate) fn set_animation_sample(
+        &self,
+        no_gc: &NoGC,
+        order: u64,
+        pseudo: Option<PseudoElement>,
+        block: Option<PropertyDeclarationBlock>,
+    ) {
+        if block.is_none() && self.rare_data().is_none() {
+            return;
+        }
+        {
+            let mut data = self.ensure_rare_data(no_gc);
+            let samples = &mut data.animation_samples;
+            match (samples.binary_search_by_key(&order, |entry| entry.0), block) {
+                (Ok(index), Some(block)) => samples[index] = (order, pseudo, block),
+                (Err(index), Some(block)) => samples.insert(index, (order, pseudo, block)),
+                (Ok(index), None) => {
+                    samples.remove(index);
+                },
+                (Err(_), None) => return,
+            }
+        }
+        self.node.set_flag(NodeFlags::HAS_EVER_ANIMATED, true);
+        self.node.dirty(no_gc, NodeDamage::Style);
     }
 
     pub(crate) fn restyle(&self, no_gc: &NoGC, damage: NodeDamage) {
@@ -1877,6 +1903,16 @@ impl<'dom> LayoutDom<'dom, Element> {
             .iter()
             .filter(move |e: &&AttributeEntry| name == e.local_name_for_layout())
             .map(|e: &AttributeEntry| e.value_for_layout())
+    }
+
+    #[expect(unsafe_code)]
+    pub(crate) fn animation_samples_for_layout(
+        self,
+    ) -> &'dom [(u64, Option<PseudoElement>, PropertyDeclarationBlock)] {
+        // Script cannot modify the per-element rules during layout.
+        let data = unsafe { self.unsafe_get().rare_data.borrow_for_layout() };
+        data.as_ref()
+            .map_or(&[], |data| data.animation_samples.as_slice())
     }
 
     #[expect(unsafe_code)]
@@ -5330,7 +5366,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         cx: &mut JSContext,
         keyframes: *mut JSObject,
         options: UnrestrictedDoubleOrKeyframeAnimationOptions,
-    ) -> DomRoot<Animation> {
+    ) -> Fallible<DomRoot<Animation>> {
         let window = self.owner_window();
 
         // Step 1. Let target be the object on which this method was called.
@@ -5343,13 +5379,9 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             UnrestrictedDoubleOrKeyframeAnimationOptions::KeyframeAnimationOptions(opts) => opts
                 .timeline
                 .as_ref()
-                .and_then(|inner| inner.as_ref().map(Dom::as_rooted)),
+                .map(|timeline| timeline.as_ref().map(Dom::as_rooted)),
             _ => None,
         };
-        let timeline = timeline.unwrap_or_else(|| {
-            let document = self.owner_document();
-            DomRoot::upcast(document.Timeline())
-        });
 
         // Step 2. Construct a new KeyframeEffect object effect in the relevant Realm
         // of target by using the same procedure as the KeyframeEffect(target, keyframes, options)
@@ -5358,6 +5390,12 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         //
         // If the above procedure causes an exception to be thrown, propagate the exception and
         // abort this procedure.
+        let animation_id = match &options {
+            UnrestrictedDoubleOrKeyframeAnimationOptions::KeyframeAnimationOptions(opts) => {
+                Some(opts.id.clone())
+            },
+            _ => None,
+        };
         let parent_options = match options {
             UnrestrictedDoubleOrKeyframeAnimationOptions::UnrestrictedDouble(value) => {
                 UnrestrictedDoubleOrKeyframeEffectOptions::UnrestrictedDouble(value)
@@ -5368,8 +5406,14 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
                 )
             },
         };
-        let effect =
-            KeyframeEffect::Constructor(cx, &window, None, Some(target), keyframes, parent_options);
+        let effect = KeyframeEffect::Constructor(
+            cx,
+            &window,
+            None,
+            Some(target),
+            keyframes,
+            parent_options,
+        )?;
 
         // Step 4. Construct a new Animation object, animation, in the relevant Realm of target by using
         // the same procedure as the Animation() constructor, passing effect and timeline as arguments of
@@ -5379,16 +5423,14 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             &window,
             None,
             Some(effect.upcast()),
-            Some(Some(&timeline)),
+            timeline.as_ref().map(|value| value.as_deref()),
         );
 
-        // TODO: Step 5. If options is a KeyframeAnimationOptions object, assign the value of the id member of options
-        // to animation’s id attribute.
-
-        // TODO: Step 6. Run the procedure to play an animation for animation with the auto-rewind flag set to true.
-
-        // Step 7. Return animation.
-        animation
+        if let Some(id) = animation_id {
+            animation.SetId(id);
+        }
+        animation.Play(cx);
+        Ok(animation)
     }
 }
 

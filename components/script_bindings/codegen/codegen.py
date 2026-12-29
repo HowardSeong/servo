@@ -6139,8 +6139,12 @@ def getUnionTypeTemplateVars(type: IDLType, descriptorProvider: DescriptorProvid
             typeName += "<D>"
     elif type.isSequence() or type.isRecord():
         name = type.name
-        inner = getUnionTypeTemplateVars(innerContainerType(type), descriptorProvider)
-        typeName = wrapInNativeContainerType(type, CGGeneric(inner["typeName"])).define()
+        element = innerContainerType(type)
+        inner = getUnionTypeTemplateVars(element, descriptorProvider)
+        element_type = CGGeneric(inner["typeName"])
+        if element.nullable():
+            element_type = CGWrapper(element_type, pre="Option<", post=">")
+        typeName = wrapInNativeContainerType(type, element_type).define()
     elif type.isUnion():
         name = type.name
         typeName = union_native_type(type)
