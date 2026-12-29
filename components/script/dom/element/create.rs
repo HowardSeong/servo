@@ -104,6 +104,7 @@ use crate::dom::svg::svgpolygonelement::SVGPolygonElement;
 use crate::dom::svg::svgpolylineelement::SVGPolylineElement;
 use crate::dom::svg::svgradialgradientelement::SVGRadialGradientElement;
 use crate::dom::svg::svgrectelement::SVGRectElement;
+use crate::dom::svg::svgmarkerelement::SVGMarkerElement;
 use crate::dom::svg::svgstopelement::SVGStopElement;
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
 use crate::dom::svg::svgsymbolelement::SVGSymbolElement;
@@ -143,6 +144,7 @@ fn create_svg_element(
         local_name!("polygon") => make!(SVGPolygonElement),
         local_name!("polyline") => make!(SVGPolylineElement),
         local_name!("radialGradient") => make!(SVGRadialGradientElement),
+        local_name!("marker") => make!(SVGMarkerElement),
         local_name!("stop") => make!(SVGStopElement),
         local_name!("rect") => make!(SVGRectElement),
         local_name!("svg") => make!(SVGSVGElement),

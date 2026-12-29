@@ -23,7 +23,7 @@ interface SVGSVGElement : SVGGraphicsElement {
 
   [NewObject] SVGNumber createSVGNumber();
   SVGLength createSVGLength();
-  //SVGAngle createSVGAngle();
+  [NewObject] SVGAngle createSVGAngle();
   [NewObject] SVGPoint createSVGPoint();
   [NewObject] SVGMatrix createSVGMatrix();
   [NewObject] SVGRect createSVGRect();

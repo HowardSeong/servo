@@ -47,6 +47,7 @@ use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
 use crate::dom::svg::svglength::SVGLength;
 use crate::dom::svg::svgmatrix::SVGMatrix;
 use crate::dom::svg::svgnumber::SVGNumber;
+use crate::dom::svg::svgangle::SVGAngle;
 use crate::dom::svg::svgpoint::SVGPoint;
 use crate::dom::svg::svgrect::SVGRect;
 
@@ -361,6 +362,10 @@ impl SVGSVGElementMethods<crate::DomTypeHolder> for SVGSVGElement {
 
     fn CreateSVGRect(&self, cx: &mut JSContext) -> DomRoot<SVGRect> {
         SVGRect::new(cx, &self.global())
+    }
+
+    fn CreateSVGAngle(&self, cx: &mut JSContext) -> DomRoot<SVGAngle> {
+        SVGAngle::new(cx, &self.global(), None, false)
     }
 
     fn CreateSVGNumber(&self, cx: &mut JSContext) -> DomRoot<SVGNumber> {
