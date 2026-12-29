@@ -57,7 +57,10 @@ impl StyleSheetListOwner {
                 doc.add_owned_stylesheet(no_gc, owner_node, sheet)
             },
             StyleSheetListOwner::ShadowRoot(ref shadow_root) => {
-                shadow_root.add_owned_stylesheet(no_gc, owner_node, sheet)
+                shadow_root.add_owned_stylesheet(no_gc, owner_node, sheet);
+                // A shadow root may already have been flushed before a
+                // parser or innerHTML adds this style or link element.
+                shadow_root.invalidate_stylesheets(no_gc);
             },
         }
     }
