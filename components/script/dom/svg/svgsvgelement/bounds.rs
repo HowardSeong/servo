@@ -24,6 +24,7 @@ use crate::dom::element::Element;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::svg::svgelement::SVGElement;
+use crate::dom::svg::svgtextcontentelement::{GlyphCell, TextUnit};
 use crate::dom::svg::svguseelement::SVGUseElement;
 use html5ever::{LocalName, local_name};
 use js::context::JSContext;
@@ -40,10 +41,10 @@ struct GraphicsTransform {
 /// repositioning the outer box do not require reparsing the graphics tree.
 #[derive(MallocSizeOf)]
 pub(super) struct GraphicsBounds {
-    size: Size2D<Au, CSSPixel>,
+    size: Option<Size2D<Au, CSSPixel>>,
     transforms: FxHashMap<usize, GraphicsTransform>,
     rects: FxHashMap<usize, GraphicsRect>,
-    text_advances: Vec<f32>,
+    text_units: Vec<TextUnit>,
     text_ranges: FxHashMap<usize, (usize, usize)>,
 }
 
@@ -87,23 +88,24 @@ impl SVGSVGElement {
     fn collect_graphics_bounds(
         &self,
         cx: &mut JSContext,
-        size: Size2D<Au, CSSPixel>,
+        size: Option<Size2D<Au, CSSPixel>>,
     ) -> Option<GraphicsBounds> {
         let copy = self.image_copy(cx)?;
         let root = copy.downcast::<Element>()?;
-        for (name, value) in [
-            (local_name!("width"), size.width),
-            (local_name!("height"), size.height),
-        ] {
-            root.set_attribute(
-                cx,
-                &name,
-                // usvg requires a nonempty raster viewport even when the
-                // caller only needs a shape's unscaled user-space bounds.
-                AttrValue::String(value.to_f32_px().max(f32::EPSILON).to_string().into()),
-            );
+        if let Some(size) = size {
+            for (name, value) in [
+                (local_name!("width"), size.width),
+                (local_name!("height"), size.height),
+            ] {
+                root.set_attribute(
+                    cx,
+                    &name,
+                    // usvg requires a nonempty raster viewport even when the
+                    // caller only needs a shape's unscaled user-space bounds.
+                    AttrValue::String(value.to_f32_px().max(f32::EPSILON).to_string().into()),
+                );
+            }
         }
-
         // Keep fragment references intact. Only the private measurement copy
         // needs identifiers for anonymous shapes and groups.
         let mut keys = FxHashMap::default();
@@ -215,7 +217,7 @@ impl SVGSVGElement {
         };
         let mut transforms = FxHashMap::default();
         let mut rects = FxHashMap::default();
-        let mut text_advances = Vec::new();
+        let mut text_units = Vec::new();
         let mut text_ranges = FxHashMap::<usize, (usize, usize)>::default();
         let mut pending = vec![tree.root()];
         while let Some(group) = pending.pop() {
@@ -230,16 +232,26 @@ impl SVGSVGElement {
                     let mut spans = FxHashMap::<usize, usvg::Rect>::default();
                     // Each ancestor covers a contiguous range in logical order.
                     // Store the advances once, even for deeply nested tspans.
-                    let text_start = text_advances.len();
+                    let text_start = text_units.len();
                     for span in text.layouted() {
-                        let start = text_advances.len();
-                        text_advances.extend_from_slice(&span.advances);
+                        let start = text_units.len();
+                        text_units.extend(span.advances.iter().map(|&advance| TextUnit {
+                            advance,
+                            cell: None,
+                        }));
+                        for cell in &span.cells {
+                            let offset = start + cell.offset;
+                            let geometry = GlyphCell::from_layout(cell);
+                            for unit in &mut text_units[offset..offset + cell.units] {
+                                unit.cell = Some(geometry);
+                            }
+                        }
                         for id in &span.tspan_ids {
                             if let Some(key) = keys.get(id) {
                                 text_ranges
                                     .entry(*key)
-                                    .and_modify(|range| range.1 = text_advances.len())
-                                    .or_insert((start, text_advances.len()));
+                                    .and_modify(|range| range.1 = text_units.len())
+                                    .or_insert((start, text_units.len()));
                                 let cells = span.cell_bounds.to_rect();
                                 spans
                                     .entry(*key)
@@ -251,7 +263,7 @@ impl SVGSVGElement {
                         }
                     }
                     if let Some(key) = keys.get(node.id()) {
-                        text_ranges.insert(*key, (text_start, text_advances.len()));
+                        text_ranges.insert(*key, (text_start, text_units.len()));
                     }
                     for (key, local) in spans {
                         if let Some(bounds) = local.transform(text.abs_transform()) {
@@ -314,20 +326,29 @@ impl SVGSVGElement {
         Some(GraphicsBounds {
             size,
             rects,
-            text_advances,
+            text_units,
             text_ranges,
             transforms,
         })
     }
 
     fn ensure_geometry(&self, cx: &mut JSContext, require_visible_viewport: bool) -> Option<()> {
+        // An SVG resource document loaded by <object> has no layout box.
+        // Preserve its own width, height and viewBox for user-space queries.
+        if !self.owner_document().has_browsing_context() {
+            return if require_visible_viewport {
+                None
+            } else {
+                self.ensure_geometry_for_size(cx, None)
+            };
+        }
         let viewport =
             self.owner_window()
                 .box_area_query(cx, self.upcast(), BoxAreaType::Content, true)?;
         if require_visible_viewport && viewport.is_empty() {
             return None;
         }
-        self.ensure_geometry_for_size(cx, viewport.size)
+        self.ensure_geometry_for_size(cx, Some(viewport.size))
     }
 
     // ResizeObserver reads the completed layout, without flushing styles or
@@ -342,7 +363,7 @@ impl SVGSVGElement {
             BoxAreaType::Content,
             true,
         )?;
-        self.ensure_geometry_for_size(cx, viewport.size)?;
+        self.ensure_geometry_for_size(cx, Some(viewport.size))?;
         let cache = self.graphics_bounds.borrow();
         let rects = &cache.as_ref()?.rects;
         // A direct SVG child of foreignObject starts a CSS viewport. The
@@ -373,7 +394,7 @@ impl SVGSVGElement {
     fn ensure_geometry_for_size(
         &self,
         cx: &mut JSContext,
-        size: Size2D<Au, CSSPixel>,
+        size: Option<Size2D<Au, CSSPixel>>,
     ) -> Option<()> {
         if self
             .graphics_bounds
@@ -387,17 +408,17 @@ impl SVGSVGElement {
         Some(())
     }
 
-    pub(crate) fn with_text_advances<T>(
+    pub(crate) fn with_text_units<T>(
         &self,
         cx: &mut JSContext,
         node: &Node,
-        measure: impl FnOnce(&[f32]) -> T,
+        measure: impl FnOnce(&[TextUnit]) -> T,
     ) -> Option<T> {
         self.ensure_geometry(cx, false)?;
         let cache = self.graphics_bounds.borrow();
         let geometry = cache.as_ref()?;
         let &(start, end) = geometry.text_ranges.get(&node.to_opaque().0)?;
-        Some(measure(&geometry.text_advances[start..end]))
+        Some(measure(&geometry.text_units[start..end]))
     }
 
     fn graphics_rect(

@@ -15,10 +15,10 @@ interface SVGTextContentElement : SVGGraphicsElement {
   long getNumberOfChars();
   float getComputedTextLength();
   [Throws] float getSubStringLength(unsigned long charnum, unsigned long nchars);
-  // DOMPoint getStartPositionOfChar(unsigned long charnum);
-  // DOMPoint getEndPositionOfChar(unsigned long charnum);
-  // DOMRect getExtentOfChar(unsigned long charnum);
-  // float getRotationOfChar(unsigned long charnum);
-  // long getCharNumAtPosition(optional DOMPointInit point = {});
+  [NewObject, Throws] DOMPoint getStartPositionOfChar(unsigned long charnum);
+  [NewObject, Throws] DOMPoint getEndPositionOfChar(unsigned long charnum);
+  [NewObject, Throws] DOMRect getExtentOfChar(unsigned long charnum);
+  [Throws] float getRotationOfChar(unsigned long charnum);
+  long getCharNumAtPosition(optional DOMPointInit point = {});
   // undefined selectSubString(unsigned long charnum, unsigned long nchars);
 };

@@ -231,6 +231,7 @@ impl SVGSVGElement {
                         LonghandId::LetterSpacing,
                         LonghandId::WordSpacing,
                         LonghandId::WritingMode,
+                        LonghandId::TextOrientation,
                     ] {
                         let value = style
                             .computed_value_to_string(PropertyDeclarationId::Longhand(property));
