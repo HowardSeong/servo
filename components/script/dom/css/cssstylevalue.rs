@@ -64,8 +64,8 @@ impl CSSStyleValueMethods<crate::DomTypeHolder> for CSSStyleValue {
 
     /// <https://drafts.css-houdini.org/css-typed-om-1/#CSSStyleValue-stringification-behavior>
     fn Stringifier(&self) -> DOMString {
-        if let Some(unit) = self.downcast::<super::cssunitvalue::CSSUnitValue>() {
-            return unit.serialize();
+        if let Some(numeric) = self.downcast::<super::cssnumericvalue::CSSNumericValue>() {
+            return numeric.serialize_numeric().into();
         }
         DOMString::from(&*self.value)
     }

@@ -24,15 +24,10 @@ fn invalid() -> Error {
     Error::Type(c"Invalid animation range boundary".to_owned())
 }
 
-fn unit_text(value: &CSSNumericValue) -> Fallible<String> {
-    let unit = value.downcast::<CSSUnitValue>().ok_or_else(invalid)?;
-    Ok(unit.serialize().to_string())
-}
-
-fn boundary_text(boundary: &Boundary) -> Fallible<String> {
+fn boundary_text(boundary: &Boundary) -> String {
     match boundary {
-        Boundary::String(text) => Ok(text.to_string()),
-        Boundary::CSSNumericValue(value) => unit_text(value),
+        Boundary::String(text) => text.to_string(),
+        Boundary::CSSNumericValue(value) => value.serialize_numeric(),
         Boundary::TimelineRangeOffset(dict) => {
             let mut text = dict
                 .rangeName
@@ -44,9 +39,9 @@ fn boundary_text(boundary: &Boundary) -> Fallible<String> {
                 if !text.is_empty() {
                     text.push(' ');
                 }
-                text.push_str(&unit_text(value)?);
+                text.push_str(&value.serialize_numeric());
             }
-            Ok(text)
+            text
         },
     }
 }
@@ -55,7 +50,7 @@ impl Animation {
     // Use Stylo's grammar for both setters and animate(). Unlike CSS style
     // resolution the script API rejects lengths that require a style context.
     pub(crate) fn set_attachment(&self, value: &Boundary, start: bool) -> Fallible<()> {
-        let text = boundary_text(value)?;
+        let text = boundary_text(value);
         let mut input = Parser::new(&text);
         let doc = self.global().as_window().Document();
         let url = doc.url().into_url().into();
@@ -124,31 +119,76 @@ impl Animation {
             DOMString::from_static("normal").to_jsval(cx, out);
             return;
         };
-        let (number, unit) = if let Some(length) = value.lp.to_length() {
-            (f64::from(length.px()), "px")
-        } else if let Some(percent) = value.lp.to_percentage() {
-            // Move the decimal point on the shortest round-trip spelling of
-            // the f32 ratio before exposing a double to Typed OM.
-            let number = format!("{}e2", percent.0)
-                .parse::<f64>()
-                .unwrap_or_else(|_| f64::from(percent.0) * 100.);
-            (number, "percent")
-        } else {
-            // Mixed calc() offsets need a CSSMathValue to retain both terms.
+        let Some(offset) = typed_offset(cx, self.global().as_window(), &value.lp) else {
+            // Preserve expressions such as min() until their Typed OM classes exist.
             DOMString::from(value.lp.to_css_string()).to_jsval(cx, out);
             return;
         };
-        let offset = CSSUnitValue::new(
-            cx,
-            self.global().as_window(),
-            None,
-            Finite::wrap(number),
-            unit,
-        );
         let result = TimelineRangeOffset::<crate::DomTypeHolder> {
             rangeName: Some((!value.name.is_none()).then(|| value.name.to_css_string().into())),
-            offset: Some(Dom::from_ref(offset.upcast::<CSSNumericValue>())),
+            offset: Some(Dom::from_ref(&*offset)),
         };
         result.to_jsval(cx, out);
     }
+}
+
+fn typed_offset(
+    cx: &mut JSContext,
+    window: &Window,
+    value: &computed::LengthPercentage,
+) -> Option<DomRoot<CSSNumericValue>> {
+    use crate::dom::bindings::codegen::Bindings::CSSMathNegateBinding::CSSMathNegateMethods;
+    use crate::dom::types::{CSSMathNegate, CSSMathSum};
+    use computed::length_percentage::{CalcNode, ComputedLeaf};
+
+    // Move the decimal point on the shortest round-trip spelling of the
+    // f32 ratio before exposing a double to Typed OM.
+    let percent = |ratio: f32| {
+        format!("{ratio}e2")
+            .parse::<f64>()
+            .unwrap_or_else(|_| f64::from(ratio) * 100.)
+    };
+    let unit = |cx: &mut JSContext, number, suffix| {
+        Some(DomRoot::upcast(CSSUnitValue::new(
+            cx,
+            window,
+            None,
+            Finite::new(number)?,
+            suffix,
+        )))
+    };
+    if let Some(length) = value.to_length() {
+        return unit(cx, f64::from(length.px()), "px");
+    }
+    if let Some(ratio) = value.to_percentage() {
+        return unit(cx, percent(ratio.0), "percent");
+    }
+    // Inspect the simplified tree directly. Sampling at two widths would
+    // incorrectly linearize a min(), max() or clamp() expression.
+    let mut pixels = 0.;
+    let mut ratio = 0.;
+    value
+        .try_map_calc_nodes(|node| {
+            match node {
+                CalcNode::Sum(_) => {},
+                CalcNode::Leaf(ComputedLeaf::Length(length)) => pixels += f64::from(length.px()),
+                CalcNode::Leaf(ComputedLeaf::Percentage(p)) => ratio += p.get(),
+                _ => return Err(()),
+            }
+            Ok(None)
+        })
+        .ok()?;
+    let percentage = unit(cx, percent(ratio), "percent")?;
+    let mut length = unit(cx, pixels.abs(), "px")?;
+    if pixels < 0. {
+        length = DomRoot::upcast(CSSMathNegate::Constructor(
+            cx,
+            window,
+            None,
+            TimeValue::CSSNumericValue(length),
+        ));
+    }
+    CSSMathSum::new(cx, window, None, &[percentage, length])
+        .ok()
+        .map(DomRoot::upcast)
 }

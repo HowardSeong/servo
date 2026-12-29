@@ -13,7 +13,10 @@ use script_bindings::str::USVString;
 
 use super::cssstylevalue::CSSStyleValue;
 use super::cssunitvalue::CSSUnitValue;
-use crate::dom::bindings::codegen::Bindings::CSSNumericValueBinding::CSSNumericValueMethods;
+use crate::dom::bindings::codegen::Bindings::CSSNumericValueBinding::{
+    CSSNumericBaseType as Base, CSSNumericType, CSSNumericValueMethods,
+};
+use crate::dom::types::{CSSMathNegate, CSSMathSum, CSSMathValue};
 
 #[dom_struct]
 pub(crate) struct CSSNumericValue {
@@ -21,6 +24,64 @@ pub(crate) struct CSSNumericValue {
 }
 
 impl CSSNumericValue {
+    pub(super) fn dimension(&self) -> (Option<Base>, Option<Base>) {
+        if let Some(math) = self.downcast::<CSSMathValue>() {
+            return math.dimensions();
+        }
+        let unit = self.downcast::<CSSUnitValue>().expect("numeric unit");
+        let dimension = match canonical_unit(unit.unit()).0 {
+            "number" => None,
+            "percent" => Some(Base::Percent),
+            "deg" => Some(Base::Angle),
+            "s" => Some(Base::Time),
+            "hz" => Some(Base::Frequency),
+            "dppx" => Some(Base::Resolution),
+            "fr" => Some(Base::Flex),
+            _ => Some(Base::Length),
+        };
+        (dimension, None)
+    }
+
+    pub(crate) fn serialize_numeric(&self) -> String {
+        if let Some(unit) = self.downcast::<CSSUnitValue>() {
+            return unit.serialize().to_string();
+        }
+        format!("calc({})", self.expression())
+    }
+
+    fn expression(&self) -> String {
+        if let Some(unit) = self.downcast::<CSSUnitValue>() {
+            return unit.serialize().to_string();
+        }
+        if let Some(negate) = self.downcast::<CSSMathNegate>() {
+            let inner = negate.operand().expression();
+            return if negate.operand().is::<CSSUnitValue>() && !inner.starts_with('-') {
+                format!("-{inner}")
+            } else {
+                format!("-1 * ({inner})")
+            };
+        }
+        let sum = self.downcast::<CSSMathSum>().expect("CSS sum");
+        let mut result = String::new();
+        for term in sum.terms().entries() {
+            let mut operand = &**term;
+            if !result.is_empty() {
+                if let Some(negative) = term.downcast::<CSSMathNegate>() {
+                    result.push_str(" - ");
+                    operand = negative.operand();
+                } else {
+                    result.push_str(" + ");
+                }
+            }
+            if operand.is::<CSSMathSum>() {
+                result.push_str(&format!("({})", operand.expression()));
+            } else {
+                result.push_str(&operand.expression());
+            }
+        }
+        result
+    }
+
     pub(super) fn new_inherited() -> Self {
         Self {
             style: CSSStyleValue::new_inherited(String::new()),
@@ -50,6 +111,23 @@ fn canonical_unit(unit: &str) -> (&str, f64) {
 }
 
 impl CSSNumericValueMethods<crate::DomTypeHolder> for CSSNumericValue {
+    fn Type(&self) -> CSSNumericType {
+        let (dimension, hint) = self.dimension();
+        let mut result = CSSNumericType::empty();
+        result.percentHint = hint;
+        match dimension {
+            None => {},
+            Some(Base::Percent) => result.percent = Some(1),
+            Some(Base::Angle) => result.angle = Some(1),
+            Some(Base::Time) => result.time = Some(1),
+            Some(Base::Frequency) => result.frequency = Some(1),
+            Some(Base::Resolution) => result.resolution = Some(1),
+            Some(Base::Flex) => result.flex = Some(1),
+            Some(Base::Length) => result.length = Some(1),
+        }
+        result
+    }
+
     fn Parse(
         cx: &mut JSContext,
         window: &crate::dom::window::Window,

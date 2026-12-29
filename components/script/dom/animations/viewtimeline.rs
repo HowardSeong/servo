@@ -109,11 +109,7 @@ fn parse_insets(window: &Window, input: &Input) -> Fallible<Insets> {
                     Item::String(text) if text.str().eq_ignore_ascii_case("auto") => {
                         "auto".to_owned()
                     },
-                    Item::CSSNumericValue(value) => value
-                        .downcast::<CSSUnitValue>()
-                        .ok_or_else(invalid)?
-                        .serialize()
-                        .to_string(),
+                    Item::CSSNumericValue(value) => value.serialize_numeric(),
                     _ => return Err(invalid()),
                 });
             }
