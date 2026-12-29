@@ -410,7 +410,17 @@ impl IndependentFormattingContext {
             containing_block,
             auto_minimum,
             auto_block_size_stretches_to_containing_block,
-            self.is_replaced(),
+            match &self.contents {
+                IndependentFormattingContextContents::Replaced(..) => {
+                    sizing::CyclicPercentageSizing::Replaced
+                },
+                IndependentFormattingContextContents::Flow(flow)
+                    if flow.uses_fixed_field_size(self.style()) =>
+                {
+                    sizing::CyclicPercentageSizing::FormField
+                },
+                _ => sizing::CyclicPercentageSizing::Normal,
+            },
             true, /* establishes_containing_block */
             skippable_for_block_percentage_quirk,
             |padding_border_sums| {

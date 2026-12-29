@@ -137,6 +137,14 @@ pub(crate) fn compute_ratio_dependent_block_size(
         .map(|ratio| ratio.compute_dependent_size(LogicalAxis::Block, inline_size))
 }
 
+/// Which unresolved percentages reduce the min-content contribution.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum CyclicPercentageSizing {
+    Normal,
+    FormField,
+    Replaced,
+}
+
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn outer_inline(
     base: &LayoutBoxBase,
@@ -144,7 +152,7 @@ pub(crate) fn outer_inline(
     containing_block: &IndefiniteContainingBlock,
     auto_minimum: &LogicalVec2<Au>,
     auto_block_size_stretches_to_containing_block: bool,
-    is_replaced: bool,
+    cyclic_sizing: CyclicPercentageSizing,
     establishes_containing_block: bool,
     skippable_for_block_percentage_quirk: bool,
     get_preferred_aspect_ratio: impl FnOnce(&LogicalVec2<Au>) -> Option<AspectRatio>,
@@ -301,7 +309,9 @@ pub(crate) fn outer_inline(
     //
     // This means that e.g. the min-content contribution of `width: calc(100% + 100px)`
     // should be 100px, but it's just zero on other browsers, so we do the same.
-    if is_replaced {
+    // Fixed-size text fields can shrink to a percentage of their
+    // container. A percentage maximum alone retains the intrinsic width.
+    if cyclic_sizing != CyclicPercentageSizing::Normal {
         let has_percentage = |size: Size<LengthPercentage>| {
             // We need a comment here to avoid breaking `./mach test-tidy`.
             matches!(size, Size::Numeric(numeric) if numeric.has_percentage())
@@ -311,7 +321,8 @@ pub(crate) fn outer_inline(
         {
             preferred_min_content = Au::zero();
         }
-        if content_box_sizes.inline.max.is_initial() &&
+        if cyclic_sizing == CyclicPercentageSizing::Replaced &&
+            content_box_sizes.inline.max.is_initial() &&
             has_percentage(style.max_box_size(containing_block_writing_mode).inline)
         {
             max_min_content = Some(Au::zero());

@@ -786,6 +786,15 @@ impl BlockFormattingContext {
     }
 
     #[inline]
+    pub(crate) fn uses_fixed_field_size(&self, style: &ComputedValues) -> bool {
+        *style.get_field_sizing() == FieldSizing::Fixed && matches!(
+            self.kind.0,
+            BlockFormattingContextKindInner::SizableInput(_) |
+                BlockFormattingContextKindInner::TextArea(_)
+        )
+    }
+
+    #[inline]
     pub(crate) fn is_table_cell(&self) -> bool {
         matches!(self.kind.0, BlockFormattingContextKindInner::TableCell)
     }
@@ -879,7 +888,7 @@ fn compute_inline_content_sizes_for_block_level_boxes(
                     containing_block,
                     &LogicalVec2::zero(),
                     false,               /* auto_block_size_stretches_to_containing_block */
-                    false,               /* is_replaced */
+                    sizing::CyclicPercentageSizing::Normal,
                     !is_anonymous_block, /* establishes_containing_block */
                     skippable_for_block_percentage_quirk(layout_context, base, None),
                     |_| None, /* TODO: support preferred aspect ratios on non-replaced boxes */
