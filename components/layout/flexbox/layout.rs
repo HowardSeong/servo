@@ -524,6 +524,12 @@ impl FlexContainer {
                 // > If the chosen flex fraction is negative, and the sum of the line’s flex
                 // > shrink factors is less than 1, > multiply the chosen flex fraction by that
                 // > sum.
+                // If no item can shrink, the desired fraction can be -infinity.
+                // Multiplying it by zero would yield NaN and incorrectly take
+                // the growing branch for the container's minimum size.
+                if sum_of_flex_shrink_factors == 0.0 {
+                    return 0.0;
+                }
                 chosen_flex_fraction * sum_of_flex_shrink_factors
             } else {
                 chosen_flex_fraction
