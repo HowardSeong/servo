@@ -30,6 +30,7 @@ use script_bindings::callback::{ExceptionHandling, RootedCallback, TracedCallbac
 use script_bindings::cell::DomRefCell;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::inheritance::Castable;
+use script_bindings::js::JS_IsExceptionPending;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -181,6 +182,15 @@ impl LockManager {
             },
             Err(error) => {
                 if let Some(promise) = self.finish(cx, id) {
+                    // Terminating a worker interrupts JS without throwing. The
+                    // request must release its lock, but there is no exception
+                    // to convert into a rejection in the closing realm.
+                    if matches!(error, Error::JSFailed) &&
+                        !global.can_continue_running() &&
+                        !JS_IsExceptionPending(cx)
+                    {
+                        return;
+                    }
                     promise.reject_error(cx, error);
                 }
             },
