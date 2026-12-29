@@ -397,7 +397,7 @@ impl Cache {
     }
 
     /// <https://w3c.github.io/ServiceWorker/#cache-interface>
-    fn response_callback(
+    pub(super) fn response_callback(
         promise: &RootedPromise,
         match_realm: Option<&GlobalScope>,
     ) -> Fallible<GenericCallback<CacheOperationResponse>> {
@@ -491,6 +491,17 @@ impl Cache {
         }
     }
 
+    pub(super) fn query_request(
+        cx: &mut CurrentRealm,
+        settings: &GlobalScope,
+        input: RequestOrUSVString,
+    ) -> Fallible<DomRoot<Request>> {
+        match input {
+            RequestOrUSVString::Request(request) => Ok(request),
+            input => Request::constructor(cx, settings, None, input, &RequestInit::empty(), None),
+        }
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#cache-match>
     /// <https://w3c.github.io/ServiceWorker/#cache-matchall>
     fn match_all_for_request(
@@ -508,40 +519,27 @@ impl Cache {
 
         // Step 1: Let r be null.
         // Step 2: If the optional argument request is not omitted, then:
-        let request = match request {
-            None => None,
-            // Step 2.1: If request is a Request object, then:
-            Some(RequestOrUSVString::Request(request)) => {
-                // Step 2.1.1: Set r to request’s request.
-                // Step 2.1.2: If r’s method is not `GET` and options.ignoreMethod is false, return
-                // a promise resolved with an empty array.
-                if request.request().method != Method::GET && !options.ignoreMethod {
-                    match mode {
-                        // Step 2.4.1.1: Resolve promise with undefined.
-                        CacheMatchMode::First => promise.resolve_native(cx, &()),
-                        CacheMatchMode::All => {
-                            promise.resolve_native(cx, &Vec::<DomRoot<Response>>::new());
-                        },
-                    }
-                    return promise;
-                }
-                Some(request)
-            },
-            // Step 2.2: Else if request is a string, then:
-            Some(input) => {
-                // Step 2.2.1: Set r to the associated request of the result of invoking the initial
-                // value of Request as constructor with request as its argument. If this throws an
-                // exception, return a promise rejected with that exception.
-                match Request::constructor(cx, &settings, None, input, &RequestInit::empty(), None)
-                {
-                    Ok(request) => Some(request),
-                    Err(error) => {
-                        promise.reject_error(cx, error);
-                        return promise;
-                    },
-                }
+        let request = match request
+            .map(|input| Self::query_request(cx, &settings, input))
+            .transpose()
+        {
+            Ok(request) => request,
+            Err(error) => {
+                promise.reject_error(cx, error);
+                return promise;
             },
         };
+        if !options.ignoreMethod
+            && request
+                .as_ref()
+                .is_some_and(|r| r.request().method != Method::GET)
+        {
+            match mode {
+                CacheMatchMode::First => promise.resolve_native(cx, &()),
+                CacheMatchMode::All => promise.resolve_native(cx, &Vec::<DomRoot<Response>>::new()),
+            }
+            return promise;
+        }
 
         // Step 5: Run these substeps in parallel:
         let callback = match Self::response_callback(&promise, Some(&global)) {

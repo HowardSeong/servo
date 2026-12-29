@@ -6,15 +6,21 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 
 use dom_struct::dom_struct;
+use http::Method;
 use js::context::JSContext;
+use js::realm::CurrentRealm;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::root::DomRoot;
 use servo_base::generic_channel::{GenericCallback, GenericSend};
 use servo_url::ImmutableOrigin;
-use storage_traits::cache_storage::{CacheStorageThreadMessage, CacheStorageThreadResponse};
+use storage_traits::cache_storage::{
+    CacheQueryOptions, CacheStorageThreadMessage, CacheStorageThreadResponse,
+};
 use storage_traits::client_storage::{StorageIdentifier, StorageProxyMap, StorageType};
 
 use crate::dom::bindings::codegen::Bindings::CacheStorageBinding::CacheStorageMethods;
+use crate::dom::bindings::codegen::GenericBindings::CacheStorageBinding::MultiCacheQueryOptions;
+use crate::dom::bindings::codegen::UnionTypes::RequestOrUSVString;
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
@@ -238,6 +244,51 @@ fn relevant_name_to_cache_map(
 }
 
 impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
+    /// <https://w3c.github.io/ServiceWorker/#cache-storage-match>
+    fn Match(
+        &self,
+        cx: &mut CurrentRealm,
+        input: RequestOrUSVString,
+        options: &MultiCacheQueryOptions,
+    ) -> RootedPromise {
+        let promise = Promise::new_in_realm(cx);
+        let settings = GlobalScope::from_current_realm(cx);
+        let global = self.global();
+        let query = &options.parent;
+        let operation = || -> Result<(), Error> {
+            let request = Cache::query_request(cx, &settings, input)?;
+            if !query.ignoreMethod && request.request().method != Method::GET {
+                promise.resolve_native(cx, &());
+                return Ok(());
+            }
+            let (origin, _) = relevant_name_to_cache_map(&global)?;
+            let callback = Cache::response_callback(&promise, Some(&global))?;
+            global
+                .storage_threads()
+                .send(CacheStorageThreadMessage::Match {
+                    origin,
+                    cache_name: options
+                        .cacheName
+                        .as_ref()
+                        .map(|name| name.str().encode_utf16().collect()),
+                    request: Box::new(request.for_cache(cx)),
+                    options: CacheQueryOptions {
+                        ignore_search: query.ignoreSearch,
+                        ignore_method: query.ignoreMethod,
+                        ignore_vary: query.ignoreVary,
+                    },
+                    client_origin: settings.origin().immutable().clone(),
+                    client: Box::new(settings.request_client(None)),
+                    callback,
+                })
+                .map_err(|_| Error::Operation(Some("Could not query cache storage.".to_owned())))
+        };
+        if let Err(error) = operation() {
+            promise.reject_error(cx, error);
+        }
+        promise
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-has>
     fn Has(&self, cx: &mut JSContext, cache_name: BorrowedDOMString<'_>) -> RootedPromise {
         let global = self.global();

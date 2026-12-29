@@ -28,6 +28,17 @@ use storage_traits::client_storage::StorageProxyMap;
 use url::Position;
 
 trait CacheStorageEngine {
+    /// <https://w3c.github.io/ServiceWorker/#cache-storage-match>
+    fn match_cache(
+        &self,
+        origin: &ImmutableOrigin,
+        cache_name: Option<&CacheName>,
+        request: &RequestBuilder,
+        options: &CacheQueryOptions,
+        client_origin: ImmutableOrigin,
+        client: &RequestClient,
+    ) -> Result<Vec<CachedResponse>, CacheMatchError>;
+
     type Error: Debug;
 
     /// Runs a queued operation or releases a cache after its last reference is dropped.
@@ -431,6 +442,39 @@ pub struct MemCacheStorageEngine {
 impl CacheStorageEngine for MemCacheStorageEngine {
     type Error = ();
 
+    /// <https://w3c.github.io/ServiceWorker/#cache-storage-match>
+    fn match_cache(
+        &self,
+        origin: &ImmutableOrigin,
+        cache_name: Option<&CacheName>,
+        request: &RequestBuilder,
+        options: &CacheQueryOptions,
+        client_origin: ImmutableOrigin,
+        client: &RequestClient,
+    ) -> Result<Vec<CachedResponse>, CacheMatchError> {
+        let Some(names) = self.caches_by_origin.get(origin) else {
+            return Ok(Vec::new());
+        };
+        // Only live names participate, in insertion order. Reading a missing
+        // name must never create it or return a detached handle's entries.
+        for (name, reference) in names {
+            if cache_name.is_some_and(|requested| requested != name) {
+                continue;
+            }
+            let responses = self.caches[&reference.id].match_all(
+                CacheMatchMode::First,
+                Some(request),
+                options,
+                client_origin.clone(),
+                client,
+            )?;
+            if !responses.is_empty() {
+                return Ok(responses);
+            }
+        }
+        Ok(Vec::new())
+    }
+
     /// Uses the cache ID so old handles still work after a name is deleted and reused.
     fn handle_event(&mut self, mut event: CacheEvent) {
         match event {
@@ -671,6 +715,31 @@ where
                         .is_err()
                     {
                         error!("Failed to send response to script for HasCache message.");
+                    }
+                },
+                CacheStorageThreadMessage::Match {
+                    origin,
+                    cache_name,
+                    request,
+                    options,
+                    client_origin,
+                    client,
+                    callback,
+                } => {
+                    let result = self.engine.match_cache(
+                        &origin,
+                        cache_name.as_ref(),
+                        &request,
+                        &options,
+                        client_origin,
+                        &client,
+                    );
+                    let reply = CacheOperationResponse::MatchResult {
+                        mode: CacheMatchMode::First,
+                        result,
+                    };
+                    if callback.send(reply).is_err() {
+                        error!("Failed to send CacheStorage match result to script.");
                     }
                 },
                 CacheStorageThreadMessage::OpenCache {
