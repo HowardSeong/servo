@@ -3014,7 +3014,7 @@ impl Window {
                 .handle_new_iframe_sizes_after_layout(cx, self, iframe_sizes);
         }
 
-        document.update_animations_post_reflow();
+        document.update_animations_post_reflow(cx);
 
         (
             reflow_result.reflow_phases_run,

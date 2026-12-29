@@ -487,21 +487,31 @@ impl Element {
     }
 
     pub(crate) fn collect_animations(
+        cx: &mut JSContext,
         root: &Node,
         subtree: bool,
         pseudo: Option<&AnimationPseudo>,
     ) -> Vec<DomRoot<Animation>> {
         use script_bindings::codegen::GenericBindings::AnimationBinding::AnimationMethods;
+        root.owner_window().layout_reflow(cx, QueryMsg::StyleQuery);
         let mut result = Vec::new();
-        for node in root
+        let mut owners = rustc_hash::FxHashMap::default();
+        for (tree_index, node) in root
             .traverse_preorder(ShadowIncluding::No)
             .take(if subtree { usize::MAX } else { 1 })
+            .enumerate()
         {
             let Some(element) = node.downcast::<Element>() else {
                 continue;
             };
+            if node.get_flag(NodeFlags::HAS_EVER_ANIMATED) {
+                Animation::sync_css(cx, element);
+            }
             let data = element.rare_data();
             let Some(data) = data.as_ref() else { continue };
+            if !data.css_animations.is_empty() {
+                owners.insert(node.to_opaque(), tree_index);
+            }
             for animation in &data.relevant_animations {
                 if (subtree && pseudo.is_none())
                     || animation.GetEffect().is_some_and(|effect| {
@@ -510,14 +520,12 @@ impl Element {
                             .is_some_and(|effect| effect.matches_pseudo(pseudo))
                     })
                 {
-                    result.push(animation.as_rooted());
+                    result.push((tree_index, animation.as_rooted()));
                 }
             }
         }
-        if subtree {
-            result.sort_unstable_by_key(|animation| animation.order());
-        }
-        result
+        result.sort_by_cached_key(|(index, animation)| animation.composite_order(*index, &owners));
+        result.into_iter().map(|(_, animation)| animation).collect()
     }
 
     pub(crate) fn set_animation_sample(
@@ -525,6 +533,7 @@ impl Element {
         no_gc: &NoGC,
         order: u64,
         pseudo: Option<PseudoElement>,
+        transition: bool,
         block: Option<PropertyDeclarationBlock>,
     ) {
         if block.is_none() && self.rare_data().is_none() {
@@ -534,8 +543,10 @@ impl Element {
             let mut data = self.ensure_rare_data(no_gc);
             let samples = &mut data.animation_samples;
             match (samples.binary_search_by_key(&order, |entry| entry.0), block) {
-                (Ok(index), Some(block)) => samples[index] = (order, pseudo, block),
-                (Err(index), Some(block)) => samples.insert(index, (order, pseudo, block)),
+                (Ok(index), Some(block)) => samples[index] = (order, pseudo, transition, block),
+                (Err(index), Some(block)) => {
+                    samples.insert(index, (order, pseudo, transition, block))
+                },
                 (Ok(index), None) => {
                     samples.remove(index);
                 },
@@ -1965,7 +1976,7 @@ impl<'dom> LayoutDom<'dom, Element> {
     #[expect(unsafe_code)]
     pub(crate) fn animation_samples_for_layout(
         self,
-    ) -> &'dom [(u64, Option<PseudoElement>, PropertyDeclarationBlock)] {
+    ) -> &'dom [(u64, Option<PseudoElement>, bool, PropertyDeclarationBlock)] {
         // Script cannot modify the per-element rules during layout.
         let data = unsafe { self.unsafe_get().rare_data.borrow_for_layout() };
         data.as_ref()
@@ -5425,6 +5436,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     fn GetAnimations(
         &self,
+        cx: &mut JSContext,
         options: &script_bindings::codegen::GenericBindings::AnimatableBinding::GetAnimationsOptions,
     ) -> Fallible<Vec<DomRoot<Animation>>> {
         let pseudo = KeyframeEffect::parse_pseudo_element(
@@ -5432,6 +5444,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             options.pseudoElement.clone(),
         )?;
         Ok(Self::collect_animations(
+            cx,
             &self.node,
             options.subtree,
             pseudo.as_ref(),

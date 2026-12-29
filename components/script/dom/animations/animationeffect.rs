@@ -141,11 +141,41 @@ impl SpecifiedTimingProperties {
 }
 
 impl AnimationEffect {
+    pub(crate) fn set_transition_easing(&self, easing: &style::values::computed::TimingFunction) {
+        use style::values::computed::ToComputedValue;
+        self.specified_timing_properties
+            .borrow_mut()
+            .easing_function = TimingFunction::from_computed_value(easing);
+    }
+
+    pub(crate) fn set_css_timing(
+        &self,
+        delay: f64,
+        duration: f64,
+        iterations: f64,
+        fill: FillMode,
+        direction: PlaybackDirection,
+    ) {
+        let mut timing = self.specified_timing_properties.borrow_mut();
+        timing.start_delay = Finite::wrap(delay * 1000.);
+        timing.iteration_duration = IterationDurationOrAuto::Duration(duration * 1000.);
+        timing.iteration_count = iterations;
+        timing.fill_mode = fill;
+        timing.playback_direction = direction;
+    }
+
+    pub(crate) fn is_css_transition(&self) -> bool {
+        self.animation
+            .get()
+            .is_some_and(|owner| owner.is_css_transition())
+    }
+
     pub(crate) fn owner_order(&self) -> Option<u64> {
         self.animation.get().map(|animation| animation.order())
     }
     pub(crate) fn resample(&self, cx: &mut JSContext) {
         if let Some(animation) = self.animation.get() {
+            animation.take_css_control();
             animation.resample(cx);
         }
     }

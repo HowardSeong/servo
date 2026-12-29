@@ -1,0 +1,316 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+use super::*;
+use crate::dom::cssanimation::CSSAnimation;
+use crate::dom::csstransition::CSSTransition;
+use crate::dom::element::Element;
+use crate::dom::node::Node;
+use script_bindings::codegen::GenericBindings::AnimationEffectBinding::{
+    FillMode, PlaybackDirection,
+};
+use style::animation::{AnimationSetKey, AnimationState, KeyframesIterationState, ScriptKeyframe};
+use style::properties::longhands::animation_direction::computed_value::single_value::T as Direction;
+use style::properties::longhands::animation_fill_mode::computed_value::single_value::T as Fill;
+use style::selector_parser::PseudoElement;
+use style_traits::ToCss;
+
+/// Copy computed values under the Stylo read lock. Reflection and sampling can
+/// trigger GC or layout, so neither may run until this snapshot is released.
+struct CssEffect {
+    id: u64,
+    name: DOMString,
+    transition: bool,
+    pseudo: Option<PseudoElement>,
+    start: f64,
+    paused: Option<f64>,
+    delay: f64,
+    duration: f64,
+    iterations: f64,
+    fill: FillMode,
+    direction: PlaybackDirection,
+    frames: Vec<ScriptKeyframe>,
+}
+
+fn snapshot(owner: &Element) -> Vec<CssEffect> {
+    let node = owner.upcast::<Node>();
+    let sets = node.owner_doc().animation_manager().sets();
+    let sets = sets.sets.read();
+    let mut effects = Vec::new();
+    for pseudo in [
+        None,
+        Some(PseudoElement::Marker),
+        Some(PseudoElement::Before),
+        Some(PseudoElement::After),
+    ] {
+        let key = AnimationSetKey::new(node.to_opaque(), pseudo);
+        let Some(set) = sets.get(&key) else { continue };
+        let first_transition = effects.len();
+        for transition in &set.transitions {
+            if transition.state == AnimationState::Canceled {
+                continue;
+            }
+            let property = &transition.property_animation;
+            effects.push(CssEffect {
+                id: transition.script_id,
+                name: property.property_id().to_css_string().into(),
+                transition: true,
+                pseudo,
+                start: transition.start_time - transition.delay,
+                paused: None,
+                delay: transition.delay,
+                duration: property.duration,
+                iterations: 1.,
+                fill: FillMode::Backwards,
+                direction: PlaybackDirection::Normal,
+                frames: property.script_keyframes(),
+            });
+        }
+        effects[first_transition..].sort_by(|a, b| a.name.str().cmp(&b.name.str()));
+        for animation in &set.animations {
+            if animation.state == AnimationState::Canceled {
+                continue;
+            }
+            let (iteration, iterations) = match animation.iteration_state {
+                KeyframesIterationState::Finite(current, max) => (current, max),
+                KeyframesIterationState::Infinite(current) => (current, f64::INFINITY),
+            };
+            effects.push(CssEffect {
+                id: animation.script_id,
+                name: animation.name.to_string().into(),
+                transition: false,
+                pseudo,
+                start: animation.started_at - animation.delay - iteration * animation.duration,
+                paused: match animation.state {
+                    AnimationState::Paused(progress) => {
+                        Some((iteration + progress) * animation.duration + animation.delay)
+                    },
+                    _ => None,
+                },
+                delay: animation.delay,
+                duration: animation.duration,
+                iterations,
+                fill: match animation.fill_mode {
+                    Fill::Forwards => FillMode::Forwards,
+                    Fill::Backwards => FillMode::Backwards,
+                    Fill::Both => FillMode::Both,
+                    Fill::None => FillMode::None,
+                },
+                direction: match animation.direction {
+                    Direction::Normal => PlaybackDirection::Normal,
+                    Direction::Reverse => PlaybackDirection::Reverse,
+                    Direction::Alternate => PlaybackDirection::Alternate,
+                    Direction::AlternateReverse => PlaybackDirection::Alternate_reverse,
+                },
+                frames: animation.script_keyframes(),
+            });
+        }
+    }
+    effects
+}
+
+impl Animation {
+    pub(crate) fn sync_css(cx: &mut JSContext, owner: &Element) {
+        let effects = snapshot(owner);
+        let mut old: Vec<_> = owner
+            .rare_data()
+            .as_ref()
+            .map(|data| {
+                data.css_animations
+                    .iter()
+                    .map(|entry| entry.as_rooted())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if effects.is_empty() && old.is_empty() {
+            return;
+        }
+        let document = owner.upcast::<Node>().owner_doc();
+        let window = document.window();
+        let mut active = Vec::new();
+        for (index, css) in effects.into_iter().enumerate() {
+            let is_new = !old.iter().any(|a| a.css_id.get() == Some(css.id));
+            let animation =
+                if let Some(index) = old.iter().position(|a| a.css_id.get() == Some(css.id)) {
+                    old.remove(index)
+                } else {
+                    let animation = if css.transition {
+                        CSSTransition::new(cx, window, css.name)
+                    } else {
+                        CSSAnimation::new(cx, window, css.name)
+                    };
+                    animation.css_id.set(Some(css.id));
+                    animation.css_owner.set(Some(owner));
+                    animation.set_the_timeline(Some(document.Timeline().upcast()));
+                    let effect = KeyframeEffect::new(cx, window);
+                    animation.set_the_associated_effect(cx, Some(effect.upcast()));
+                    animation
+                };
+            animation.css_index.set(index);
+            if !animation.css_controlled.get()
+                && let Some(effect) = animation.GetEffect()
+            {
+                if let Some(frames) = effect.downcast::<KeyframeEffect>() {
+                    if css.transition
+                        && let Some(first) = css.frames.first()
+                    {
+                        effect.set_transition_easing(&first.easing);
+                    }
+                    frames.set_css_frames(owner, css.pseudo, css.frames, css.transition);
+                }
+                effect.set_css_timing(
+                    css.delay,
+                    css.duration,
+                    css.iterations,
+                    css.fill,
+                    css.direction,
+                );
+                if let Some(time) = css.paused {
+                    if animation.start_time.get().is_some()
+                        || (animation.Pending() && animation.pending_play.get())
+                    {
+                        animation.queue_action(false);
+                    }
+                    animation.start_time.set(None);
+                    animation.hold_time.set(Some(time * 1000.));
+                } else if is_new
+                    && (document.current_animation_timeline_value() - css.start).abs() < 0.000001
+                {
+                    animation.hold_time.set(Some(0.));
+                    animation.queue_action(true);
+                } else if is_new {
+                    animation.start_time.set(Some(css.start * 1000.));
+                    animation.hold_time.set(None);
+                } else if animation.start_time.get().is_none()
+                    && animation.hold_time.get().is_some()
+                {
+                    animation.queue_action(true);
+                }
+                animation.resample(cx);
+            }
+            active.push(animation);
+        }
+        owner.ensure_rare_data(cx.no_gc()).css_animations =
+            active.iter().map(|a| Dom::from_ref(&**a)).collect();
+        for animation in old {
+            animation.css_owner.set(None);
+            animation.css_id.set(None);
+            animation.needs_free_order.set(true);
+            animation.cancel_playback(cx);
+        }
+    }
+
+    pub(crate) fn remove_css_owner(cx: &mut JSContext, owner: &Element, id: u64) {
+        let animation = {
+            if owner.rare_data().is_none() {
+                return;
+            }
+            let mut data = owner.ensure_rare_data(cx.no_gc());
+            let Some(index) = data
+                .css_animations
+                .iter()
+                .position(|a| a.css_id.get() == Some(id))
+            else {
+                return;
+            };
+            data.css_animations.remove(index).as_rooted()
+        };
+        animation.css_id.set(None);
+        animation.needs_free_order.set(true);
+        animation.css_owner.set(None);
+        animation.cancel_playback(cx);
+    }
+
+    pub(super) fn refresh_css_owner(&self, cx: &mut JSContext) {
+        if let Some(owner) = self.css_owner.get() {
+            owner.style(cx);
+            Self::sync_css(cx, &owner);
+        }
+    }
+
+    pub(crate) fn is_css_transition(&self) -> bool {
+        self.css_id.get().is_some() && self.is::<CSSTransition>()
+    }
+
+    pub(crate) fn take_css_control(&self) {
+        let Some(id) = self.css_id.get() else { return };
+        if self.css_controlled.replace(true) {
+            return;
+        }
+        let Some(owner) = self.css_owner.get() else {
+            return;
+        };
+        let node = owner.upcast::<Node>();
+        let sets = node.owner_doc().animation_manager().sets();
+        let mut sets = sets.sets.write();
+        for (key, set) in sets.iter_mut() {
+            if key.node != node.to_opaque() {
+                continue;
+            }
+            for animation in &mut set.animations {
+                if animation.script_id == id {
+                    animation.script_controlled = true;
+                    set.dirty = true;
+                }
+            }
+            for transition in &mut set.transitions {
+                if transition.script_id == id {
+                    transition.script_controlled = true;
+                    set.dirty = true;
+                }
+            }
+        }
+    }
+
+    /// Keep transition reversal and native transition events on the same clock as script seeks.
+    pub(super) fn seek_css(&self, time: f64) {
+        let Some(id) = self.css_id.get() else { return };
+        let Some(owner) = self.css_owner.get() else {
+            return;
+        };
+        let node = owner.upcast::<Node>();
+        let document = node.owner_doc();
+        let now = document.current_animation_timeline_value();
+        let sets = document.animation_manager().sets();
+        let mut sets = sets.sets.write();
+        for (key, set) in sets.iter_mut() {
+            if key.node != node.to_opaque() {
+                continue;
+            }
+            if let Some(animation) = set.animations.iter_mut().find(|a| a.script_id == id) {
+                animation.started_at = now + animation.delay - time / 1000.;
+                if animation.started_at > now {
+                    animation.state = AnimationState::Pending;
+                }
+                return;
+            }
+            if let Some(transition) = set.transitions.iter_mut().find(|t| t.script_id == id) {
+                transition.start_time = now + transition.delay - time / 1000.;
+                if transition.start_time > now {
+                    transition.state = AnimationState::Pending;
+                }
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn composite_order(
+        &self,
+        tree_index: usize,
+        owners: &rustc_hash::FxHashMap<style::dom::OpaqueNode, usize>,
+    ) -> (u8, usize, u64) {
+        let tree_index = self
+            .css_owner
+            .get()
+            .and_then(|owner| owners.get(&owner.upcast::<Node>().to_opaque()).copied())
+            .unwrap_or(tree_index);
+        if self.css_id.get().is_none() {
+            return (2, 0, self.order());
+        }
+        if self.is::<CSSTransition>() {
+            return (0, tree_index, self.order());
+        }
+        (1, tree_index, self.css_index.get() as u64)
+    }
+}

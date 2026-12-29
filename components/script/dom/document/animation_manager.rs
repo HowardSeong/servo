@@ -203,7 +203,13 @@ impl AnimationManager {
     ///  - Collect pending events for any animations that changed state.
     ///  - Root any nodes with newly animating images
     ///  - Schedule an image update for newly animating images
-    pub(crate) fn do_post_reflow_update(&self, window: &Window, now: f64) {
+    pub(crate) fn do_post_reflow_update(
+        &self,
+        cx: &mut js::context::JSContext,
+        window: &Window,
+        now: f64,
+    ) {
+        let mut canceled = Vec::new();
         let mut sets = self.sets.sets.write();
         {
             let rooted_nodes = self.rooted_animation_nodes.borrow();
@@ -220,6 +226,22 @@ impl AnimationManager {
         self.root_newly_animating_dom_nodes(&sets);
 
         for (key, set) in sets.iter_mut() {
+            if let Some(owner) = self.rooted_animation_nodes.borrow().get(&NoTrace(key.node)) {
+                for id in set
+                    .animations
+                    .iter()
+                    .filter(|entry| entry.state == AnimationState::Canceled)
+                    .map(|entry| entry.script_id)
+                    .chain(
+                        set.transitions
+                            .iter()
+                            .filter(|entry| entry.state == AnimationState::Canceled)
+                            .map(|entry| entry.script_id),
+                    )
+                {
+                    canceled.push((owner.as_rooted(), id));
+                }
+            }
             self.handle_canceled_animations(key, set, now, pipeline_id);
             self.handle_new_animations(key, set, now, pipeline_id);
         }
@@ -229,6 +251,15 @@ impl AnimationManager {
         // a node.
         sets.retain(|_, state| !state.is_empty());
         let have_running_animations = sets.values().any(|state| state.needs_animation_ticks());
+        drop(sets);
+
+        // Cancel reflected effects after dropping the Stylo lock. This also
+        // settles promises when script never queries getAnimations() again.
+        for (owner, id) in canceled {
+            if let Some(element) = owner.downcast::<crate::dom::element::Element>() {
+                crate::dom::animation::Animation::remove_css_owner(cx, element, id);
+            }
+        }
 
         self.update_running_animations_presence(window, have_running_animations);
 

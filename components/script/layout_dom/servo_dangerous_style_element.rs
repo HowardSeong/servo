@@ -67,6 +67,38 @@ unsafe impl Send for ServoDangerousStyleElement<'_> {}
 unsafe impl Sync for ServoDangerousStyleElement<'_> {}
 
 impl<'dom> ServoDangerousStyleElement<'dom> {
+    /// Script-controlled transitions must remain at the transition cascade level.
+    /// Feeding a seek back as a new animation would itself start another transition.
+    fn merge_script_samples(
+        &self,
+        context: &SharedStyleContext,
+        css: Option<Arc<StyleLocked<PropertyDeclarationBlock>>>,
+        transition_level: bool,
+    ) -> Option<Arc<StyleLocked<PropertyDeclarationBlock>>> {
+        let mut samples = self
+            .element
+            .animation_samples_for_layout()
+            .iter()
+            .filter(|(_, pseudo, transition, _)| {
+                pseudo.is_none() && *transition == transition_level
+            })
+            .peekable();
+        if samples.peek().is_none() {
+            return css;
+        }
+        let mut block = css
+            .as_ref()
+            .map(|rule| rule.read_with(context.guards.author).clone())
+            .unwrap_or_default();
+        for (_, _, _, sample) in samples {
+            for (declaration, importance) in sample.declaration_importance_iter() {
+                block.push(declaration.clone(), importance);
+            }
+        }
+        let document = self.as_node().owner_doc();
+        Some(Arc::new(document.shared_style_locks().author.wrap(block)))
+    }
+
     pub(crate) fn rooted(self) -> DomRoot<Element> {
         DomRoot::from_ref(unsafe { self.element.as_ref() })
     }
@@ -185,23 +217,7 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
             context.current_time_for_animations,
             &document.shared_style_locks().author,
         );
-        let samples = self.element.animation_samples_for_layout();
-        if !samples.iter().any(|(_, pseudo, _)| pseudo.is_none()) {
-            return css;
-        }
-        let mut block = css
-            .as_ref()
-            .map(|rule| rule.read_with(context.guards.author).clone())
-            .unwrap_or_default();
-        for (_, pseudo, sample) in samples {
-            if pseudo.is_some() {
-                continue;
-            }
-            for (declaration, importance) in sample.declaration_importance_iter() {
-                block.push(declaration.clone(), importance);
-            }
-        }
-        Some(Arc::new(document.shared_style_locks().author.wrap(block)))
+        self.merge_script_samples(context, css, false)
     }
 
     fn pseudo_animation_rule(
@@ -209,7 +225,7 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         pseudo: &PseudoElement,
     ) -> Option<Arc<StyleLocked<PropertyDeclarationBlock>>> {
         let mut block = PropertyDeclarationBlock::new();
-        for (_, target, sample) in self.element.animation_samples_for_layout() {
+        for (_, target, _, sample) in self.element.animation_samples_for_layout() {
             if target.as_ref() != Some(pseudo) {
                 continue;
             }
@@ -230,11 +246,12 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
     ) -> Option<Arc<StyleLocked<PropertyDeclarationBlock>>> {
         let node = self.as_node();
         let document = node.owner_doc();
-        context.animations.get_transition_declarations(
+        let css = context.animations.get_transition_declarations(
             &AnimationSetKey::new_for_non_pseudo(node.opaque()),
             context.current_time_for_animations,
             &document.shared_style_locks().author,
-        )
+        );
+        self.merge_script_samples(context, css, true)
     }
 
     fn state(&self) -> ElementState {

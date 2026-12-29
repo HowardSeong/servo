@@ -5450,10 +5450,10 @@ impl Document {
         &self.animation_manager
     }
 
-    pub(crate) fn update_animations_post_reflow(&self) {
+    pub(crate) fn update_animations_post_reflow(&self, cx: &mut JSContext) {
         let current_timeline_value = self.current_animation_timeline_value();
         self.animation_manager
-            .do_post_reflow_update(&self.window, current_timeline_value);
+            .do_post_reflow_update(cx, &self.window, current_timeline_value);
     }
 
     pub(crate) fn cancel_animations_for_node(&self, node: &Node) {
@@ -5997,8 +5997,8 @@ impl Document {
 }
 
 impl DocumentMethods<crate::DomTypeHolder> for Document {
-    fn GetAnimations(&self) -> Vec<DomRoot<crate::dom::animation::Animation>> {
-        Element::collect_animations(self.upcast::<Node>(), true, None)
+    fn GetAnimations(&self, cx: &mut JSContext) -> Vec<DomRoot<crate::dom::animation::Animation>> {
+        Element::collect_animations(cx, self.upcast::<Node>(), true, None)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-document-document>

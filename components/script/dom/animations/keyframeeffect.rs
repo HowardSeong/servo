@@ -199,6 +199,48 @@ impl KeyframeEffect {
             .transpose()
     }
 
+    pub(crate) fn set_css_frames(
+        &self,
+        target: &Element,
+        pseudo: Option<PseudoElement>,
+        frames: Vec<style::animation::ScriptKeyframe>,
+        transition: bool,
+    ) {
+        use style::properties::PropertyDeclarationId;
+        self.target_element.set(Some(target));
+        *self.pseudo.borrow_mut() = pseudo.map(AnimationPseudo::Styled);
+        *self.keyframes.borrow_mut() = frames
+            .into_iter()
+            .map(|frame| {
+                let offset = Finite::wrap(frame.offset);
+                let declarations = frame
+                    .values
+                    .into_iter()
+                    .map(|value| {
+                        let property_id = match value.id() {
+                            PropertyDeclarationId::Longhand(id) => PropertyId::NonCustom(id.into()),
+                            PropertyDeclarationId::Custom(name) => PropertyId::Custom(name.clone()),
+                        };
+                        let mut block = PropertyDeclarationBlock::new();
+                        block.push(value.uncompute(), Importance::Normal);
+                        KeyframePropertyDeclaration { property_id, block }
+                    })
+                    .collect();
+                Keyframe {
+                    offset: Some(offset),
+                    computed_offset: offset,
+                    easing_function: if transition {
+                        "linear".into()
+                    } else {
+                        frame.easing.to_css_string().into()
+                    },
+                    composite: CompositeOperationOrAuto::Auto,
+                    declarations,
+                }
+            })
+            .collect();
+    }
+
     pub(crate) fn animated_properties(
         &self,
         writing_mode: style::logical_geometry::WritingMode,
@@ -920,7 +962,7 @@ impl KeyframeEffect {
         let pseudo = match self.pseudo.borrow().as_ref() {
             Some(AnimationPseudo::Styled(value)) => Some(value.clone()),
             Some(AnimationPseudo::Functional(_)) => {
-                target.set_animation_sample(cx.no_gc(), order, None, None);
+                target.set_animation_sample(cx.no_gc(), order, None, false, None);
                 return;
             },
             None => None,
@@ -928,7 +970,13 @@ impl KeyframeEffect {
         let block = progress
             .filter(|_| !self.keyframes.borrow().is_empty())
             .and_then(|progress| self.sample_properties(cx, &target, progress));
-        target.set_animation_sample(cx.no_gc(), order, pseudo, block);
+        target.set_animation_sample(
+            cx.no_gc(),
+            order,
+            pseudo,
+            self.animationeffect.is_css_transition(),
+            block,
+        );
     }
 
     fn sample_properties(
