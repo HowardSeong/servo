@@ -14,7 +14,7 @@ for (const [type, sandbox, expected] of [
 ]) {
   promise_test(async t => {
     const frame = document.createElement("iframe");
-    const url = URL.createObjectURL(new Blob(['<svg xmlns="http://www.w3.org/2000/svg"/>'], {type}));
+    const url = URL.createObjectURL(new Blob(['<svg xmlns="http://www.w3.org/2000/svg"><text>hello</text></svg>'], {type}));
     t.add_cleanup(() => {
       frame.remove();
       URL.revokeObjectURL(url);
@@ -28,6 +28,12 @@ for (const [type, sandbox, expected] of [
       assert_equals(frame.contentDocument, null);
     } else {
       assert_equals(frame.contentDocument.contentType, type);
+    }
+    if (expected) {
+      const svg = frame.contentDocument.documentElement;
+      assert_equals(svg.localName, "svg");
+      assert_equals(svg.namespaceURI, "http://www.w3.org/2000/svg");
+      assert_equals(svg.querySelector("text").textContent, "hello");
     }
     assert_equals(frame.getSVGDocument(), expected ? frame.contentDocument : null);
   }, type + (sandbox ? " with sandboxed origin" : " with same origin"));

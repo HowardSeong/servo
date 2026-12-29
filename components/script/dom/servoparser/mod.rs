@@ -1146,7 +1146,14 @@ impl ParserContext {
         // Step 2. If the user agent has been configured to process resources of the given type using
         // some mechanism other than rendering the content in a navigable, then skip this step.
         // Otherwise, if the type is one of the following types:
-        let Some(media_type) = MimeClassifier::get_media_type(&mime_type) else {
+        // An SVG navigation creates a real XML document. The image loader
+        // still treats SVG as an image when used as a subresource.
+        let media_type = if mime_type.essence_str() == "image/svg+xml" {
+            Some(MediaType::Xml)
+        } else {
+            MimeClassifier::get_media_type(&mime_type)
+        };
+        let Some(media_type) = media_type else {
             let page = format!(
                 "<html><body><p>Unknown content type ({}).</p></body></html>",
                 mime_type,
