@@ -1128,6 +1128,18 @@ impl InlineFormattingContextLayout<'_> {
     /// Start laying out a particular [`InlineBox`] into line items. This will push
     /// a new [`InlineBoxContainerState`] onto [`Self::inline_box_state_stack`].
     fn start_inline_box(&mut self, inline_box: &InlineBox) {
+        // An unwrappable inline still permits a break at its boundary when
+        // the common parent allows emergency wrapping.
+        let parent = self
+            .current_inline_container_state()
+            .style
+            .get_inherited_text();
+        if parent.text_wrap_mode == TextWrapMode::Wrap
+            && parent.overflow_wrap != style::values::computed::text::OverflowWrap::Normal
+            && *inline_box.base.style.get_text_wrap_mode() == TextWrapMode::Nowrap
+        {
+            self.process_soft_wrap_opportunity();
+        }
         let containing_block = self.containing_block();
         let inline_box_state = InlineBoxContainerState::new(
             inline_box,
@@ -1203,6 +1215,9 @@ impl InlineFormattingContextLayout<'_> {
         // when a soft wrap opportunity is defined by the boundary between two elements, the
         // `white-space` used is that of their nearest common ancestor.
         if inline_box_state.base.has_content.get() {
+            // Nested content also belongs to the enclosing inline. Restore
+            // the common ancestor's wrap mode when that box closes too.
+            self.current_inline_container_state().has_content.set(true);
             self.propagate_current_nesting_level_white_space_style();
         }
 
@@ -3289,7 +3304,7 @@ struct ContentSizesComputation<'layout_data> {
     /// when an inline box finishes.
     ending_inline_pbm_stack: Vec<Au>,
     /// Stack of [`TextWrapMode`] of ongoing inline boxes.
-    text_wrap_mode_stack: Vec<TextWrapMode>,
+    text_wrap_mode_stack: Vec<(TextWrapMode, bool)>,
     /// Whether the inline content size depends on block constraints.
     depends_on_block_constraints: bool,
 }
@@ -3328,6 +3343,15 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
                 let zero = Au::zero();
                 let writing_mode = self.constraint_space.style.writing_mode;
                 let layout_style = inline_box.layout_style();
+                if *self.text_wrap_mode() == TextWrapMode::Wrap
+                    && self.text_wrap_mode_stack.last().map_or_else(
+                        || Self::wraps_anywhere(self.constraint_space.style),
+                        |(_, anywhere)| *anywhere,
+                    )
+                    && *layout_style.style().get_text_wrap_mode() == TextWrapMode::Nowrap
+                {
+                    self.line_break_opportunity();
+                }
                 let padding = layout_style
                     .padding(writing_mode)
                     .percentages_relative_to(zero);
@@ -3344,8 +3368,10 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
                 self.current_line.max_content += pbm.inline_start;
                 self.ending_inline_pbm_stack.push(pbm.inline_end);
 
-                self.text_wrap_mode_stack
-                    .push(layout_style.style().slow_clone_text_wrap_mode());
+                self.text_wrap_mode_stack.push((
+                    layout_style.style().slow_clone_text_wrap_mode(),
+                    Self::wraps_anywhere(layout_style.style()),
+                ));
             },
             InlineItem::EndInlineBox(..) => {
                 let length = self.ending_inline_pbm_stack.pop().unwrap_or_else(Au::zero);
@@ -3368,9 +3394,11 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
                             inline_formatting_context,
                             *break_at_start,
                         ),
-                        TextRunItem::TextSegment(segment) => {
-                            self.process_text_segment(&parent_style, segment)
-                        },
+                        TextRunItem::TextSegment(segment) => self.process_text_segment(
+                            &parent_style,
+                            segment,
+                            inline_formatting_context.text_content(),
+                        ),
                     }
                 }
             },
@@ -3433,6 +3461,7 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
         &mut self,
         parent_style: &AtomicRef<'_, ServoArc<ComputedValues>>,
         segment: &TextRunSegment,
+        text: &str,
     ) {
         let style_text = parent_style.get_inherited_text();
         let can_wrap = style_text.text_wrap_mode == TextWrapMode::Wrap;
@@ -3458,6 +3487,13 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
         let hangable_characters_count_for_max_content =
             parent_style.white_space_may_hang_conditionally();
 
+        let anywhere = can_wrap && Self::wraps_anywhere(parent_style);
+        let mut offset = 0;
+        let starts = if anywhere {
+            segment.grapheme_starts(text)
+        } else {
+            Vec::new()
+        };
         for (run_index, run) in segment.runs.iter().enumerate() {
             // Break before each unbreakable run in this TextRun, except the first unless the
             // linebreaker was set to break before the first run.
@@ -3471,8 +3507,22 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
             if run.has_non_hangable_non_removable_content() {
                 self.commit_pending_opening_pbm_for_inline_boxes();
                 self.commit_pending_whitespace();
-                self.add_inline_size(advance - removable_advance - hangable_advance);
+                if anywhere && run.glyph_count() > 1 {
+                    run.for_each_wrap_cluster(
+                        starts.get(offset..).unwrap_or_default(),
+                        |index, width| {
+                            if index > 0 {
+                                self.line_break_opportunity();
+                                self.had_content_yet_for_min_content = true;
+                            }
+                            self.add_inline_size(width);
+                        },
+                    );
+                } else {
+                    self.add_inline_size(advance - removable_advance - hangable_advance);
+                }
             }
+            offset += run.character_count().0 as usize;
 
             self.pending_whitespace.min_content += hangable_advance;
             if hangable_characters_count_for_max_content {
@@ -3609,9 +3659,15 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
         self.paragraph.union_assign(&end_floats);
     }
 
+    fn wraps_anywhere(style: &ComputedValues) -> bool {
+        *style.get_overflow_wrap() == style::values::computed::text::OverflowWrap::Anywhere
+            || *style.get_word_break() == WordBreak::BreakWord
+    }
+
     fn text_wrap_mode(&self) -> &TextWrapMode {
         self.text_wrap_mode_stack
             .last()
+            .map(|(mode, _)| mode)
             .unwrap_or_else(|| self.constraint_space.style.get_text_wrap_mode())
     }
 

@@ -702,15 +702,9 @@ impl ShapedTextSlice {
         })
     }
 
-    /// Split an overlong word at shaped cluster boundaries in logical order.
-    /// Keep trailing whitespace on the last piece so normal trimming still applies.
-    /// The first line may already contain part of this word from earlier
-    /// inline boxes. Return whether the next cluster must start a new line.
-    pub fn emergency_wrap(&self, width: Au, preceding: Au) -> (bool, Vec<Arc<Self>>) {
-        let mut breaks = Vec::new();
-        let mut break_before = false;
-        let mut advance = preceding;
-        let mut characters = Utf32CodeUnits(0);
+    /// Report each indivisible cluster in logical order. Min-content sizing
+    /// uses these advances without allocating new shaped slices per glyph.
+    pub fn for_each_wrap_cluster(&self, boundaries: &[bool], mut visit: impl FnMut(usize, Au)) {
         let content = self.glyph_count()
             - self.trailing_white_space.removable.count
             - self.trailing_white_space.hangable.count;
@@ -719,22 +713,50 @@ impl ShapedTextSlice {
         } else {
             Either::Right(self.glyphs())
         };
+        let mut logical = 0;
+        let mut start = 0;
+        let mut width = Au::zero();
         for (index, glyph) in glyphs.take(content).enumerate() {
-            if (characters.0 > 0 || (index == 0 && preceding > Au::zero()))
+            if logical > 0
                 && glyph.character_count().0 > 0
-                && advance + glyph.advance() > width
+                && boundaries.get(logical).copied().unwrap_or(true)
             {
+                visit(start, width);
+                start = index;
+                width = Au::zero();
+            }
+            width += glyph.advance();
+            logical += glyph.character_count().0 as usize;
+        }
+        if content > 0 {
+            visit(start, width);
+        }
+    }
+
+    /// Split an overlong word at shaped cluster boundaries in logical order.
+    /// Keep trailing whitespace on the last piece so normal trimming still applies.
+    /// The first line may already contain part of this word from earlier
+    /// inline boxes. Return whether the next cluster must start a new line.
+    pub fn emergency_wrap(
+        &self,
+        width: Au,
+        preceding: Au,
+        boundaries: &[bool],
+    ) -> (bool, Vec<Arc<Self>>) {
+        let mut breaks = Vec::new();
+        let mut break_before = false;
+        let mut advance = preceding;
+        self.for_each_wrap_cluster(boundaries, |index, cluster_width| {
+            if (index > 0 || preceding > Au::zero()) && advance + cluster_width > width {
                 if index == 0 {
                     break_before = true;
                 } else {
                     breaks.push(index);
                 }
                 advance = Au::zero();
-                characters = Utf32CodeUnits(0);
             }
-            advance += glyph.advance();
-            characters += glyph.character_count();
-        }
+            advance += cluster_width;
+        });
         let mut remaining = self.clone();
         let mut pieces = Vec::with_capacity(breaks.len() + 1);
         for index in breaks.into_iter().rev() {

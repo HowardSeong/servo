@@ -248,6 +248,21 @@ impl TextRunSegment {
         self.byte_range.end = next_byte_index;
     }
 
+    /// A font can return multiple glyph clusters for a single grapheme.
+    /// Segment once per text run, and only when an emergency break is needed.
+    pub(super) fn grapheme_starts(&self, text: &str) -> Vec<bool> {
+        let source = &text[Utf8CodeUnits::to_usize_range(&self.byte_range)];
+        if source.is_ascii() {
+            return Vec::new();
+        }
+        let segmenter = icu_segmenter::GraphemeClusterSegmenter::new();
+        let mut boundaries = segmenter.segment_str(source).peekable();
+        source
+            .char_indices()
+            .map(|(index, _)| boundaries.next_if_eq(&index).is_some())
+            .collect()
+    }
+
     fn layout_into_line_items(
         &self,
         text_run: &TextRun,
@@ -259,6 +274,7 @@ impl TextRunSegment {
             soft_wrap_policy = SegmentStartSoftWrapPolicy::Force;
         }
 
+        let mut graphemes = None;
         let mut character_range_start = self.character_range.start;
         for (run_index, run) in self.runs.iter().enumerate() {
             let new_character_range_end = character_range_start + run.character_count();
@@ -278,6 +294,8 @@ impl TextRunSegment {
             let can_break = text_style.overflow_wrap
                 != style::values::computed::text::OverflowWrap::Normal
                 || text_style.word_break == style::values::computed::text::WordBreak::BreakWord;
+            let run_offset = (character_range_start - self.character_range.start).0 as usize;
+            let wrap = text_style.text_wrap_mode == super::TextWrapMode::Wrap;
             let mut push = |ifc: &mut InlineFormattingContextLayout,
                             part: &Arc<ShapedTextSlice>| {
                 let end = character_range_start + part.character_count();
@@ -293,11 +311,15 @@ impl TextRunSegment {
             };
             let preceding = ifc.current_line_segment.inline_size;
             let content = run.total_advance() - run.removable_advance() - run.hangable_advance();
-            if can_break
-                && ifc.text_wrap_mode != super::TextWrapMode::Nowrap
-                && preceding + content > width
-            {
-                let (break_before, pieces) = run.emergency_wrap(width, preceding);
+            if can_break && wrap && preceding + content > width {
+                let starts = graphemes.get_or_insert_with(|| {
+                    self.grapheme_starts(text_run.run_data.text_content.get().unwrap())
+                });
+                let (break_before, pieces) = run.emergency_wrap(
+                    width,
+                    preceding,
+                    starts.get(run_offset..).unwrap_or_default(),
+                );
                 for (index, piece) in pieces.iter().enumerate() {
                     if index > 0 || break_before {
                         ifc.process_soft_wrap_opportunity();
