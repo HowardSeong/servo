@@ -1,0 +1,54 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SVG documents loaded by HTMLObjectElement</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+async function loadSVG(t) {
+  const object = document.createElement("object");
+  t.add_cleanup(() => object.remove());
+  const loaded = new Promise((resolve, reject) => {
+    object.onload = resolve;
+    object.onerror = () => reject(new Error("SVG load failed"));
+  });
+  object.data = "object-svg-resource.svg";
+  document.body.append(object);
+  await loaded;
+  return object;
+}
+
+promise_test(async t => {
+  const object = await loadSVG(t);
+  const doc = object.contentDocument;
+  assert_not_equals(doc, null);
+  assert_equals(doc, object.getSVGDocument());
+  assert_equals(doc.URL, object.data);
+  assert_equals(doc.contentType, "image/svg+xml");
+  assert_equals(doc.querySelector("rect").getAttribute("height"), "12");
+}, "Access the same SVG document through both APIs");
+
+promise_test(async t => {
+  const object = await loadSVG(t);
+  const rect = object.contentDocument.querySelector("rect");
+  const width = rect.width;
+  assert_equals(width, rect.width);
+  assert_equals(width.baseVal, width.baseVal);
+  assert_equals(width.baseVal.value, 32);
+  rect.setAttribute("width", "2in");
+  assert_equals(width.baseVal.value, 192);
+  assert_equals(width.animVal.valueInSpecifiedUnits, 2);
+  width.baseVal.valueAsString = "60px";
+  assert_equals(rect.getAttribute("width"), "60px");
+  assert_throws_dom("NoModificationAllowedError", () => { width.animVal.value = 4; });
+}, "Rectangle lengths reflect attribute changes and protect the animated value");
+
+promise_test(async t => {
+  const object = await loadSVG(t);
+  const text = object.contentDocument.querySelector("text");
+  assert_equals(text.getNumberOfChars(), 4);
+  text.textContent = "ab  c";
+  assert_equals(text.getNumberOfChars(), 4);
+}, "Default white space collapses across SVG text spans");
+</script>

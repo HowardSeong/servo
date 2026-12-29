@@ -1,0 +1,44 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Malformed XML stops parsing without affecting HTML recovery</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/xhtml.html#parsing-xhtml-documents">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+async function loadDocument(t, type, parts) {
+  const frame = document.createElement("iframe");
+  const url = URL.createObjectURL(new Blob(parts, {type}));
+  t.add_cleanup(() => {
+    frame.remove();
+    URL.revokeObjectURL(url);
+  });
+  const loaded = new Promise(resolve => { frame.onload = resolve; });
+  frame.src = url;
+  document.body.append(frame);
+  await loaded;
+  return frame.contentDocument;
+}
+
+promise_test(async t => {
+  const doc = await loadDocument(t, "application/xml;charset=utf-8",
+    ["<root>", new Uint8Array([0xff]), "<after/></root>"]);
+  assert_equals(doc.getElementsByTagName("after").length, 0);
+}, "Invalid UTF-8 in XML stops subsequent element insertion");
+
+promise_test(async t => {
+  const doc = await loadDocument(t, "application/xml;charset=utf-8",
+    ["<root>\uFFFD<after/></root>"]);
+  assert_equals(doc.getElementsByTagName("after").length, 1);
+}, "A correctly encoded replacement character is legal XML");
+
+for (const type of ["application/xhtml+xml", "text/html"]) {
+  promise_test(async t => {
+    const doc = await loadDocument(t, type, [
+      '<html xmlns="http://www.w3.org/1999/xhtml"><body><p></div>',
+      '<script>document.documentElement.setAttribute("ran","yes")<\/script></body></html>'
+    ]);
+    assert_equals(doc.documentElement.hasAttribute("ran"), type === "text/html");
+  }, "Script after a mismatched end tag in " + type);
+}
+</script>
