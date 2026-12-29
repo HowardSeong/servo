@@ -25,6 +25,7 @@ use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::svg::svguseelement::SVGUseElement;
 use html5ever::{LocalName, local_name};
 use js::context::JSContext;
+use layout_api::BoxAreaType;
 use style::attr::AttrValue;
 use xml5ever::serialize::TraversalScope;
 
@@ -208,8 +209,10 @@ impl SVGSVGElement {
         cx: &mut JSContext,
         node: &Node,
         require_visible_viewport: bool,
-    ) -> Option<(Point2D<Au, CSSPixel>, GraphicsRect)> {
-        let viewport = self.upcast::<Node>().content_box(cx)?;
+    ) -> Option<GraphicsRect> {
+        let viewport =
+            self.owner_window()
+                .box_area_query(cx, self.upcast(), BoxAreaType::Content, true)?;
         if require_visible_viewport && viewport.is_empty() {
             return None;
         }
@@ -224,7 +227,7 @@ impl SVGSVGElement {
         }
         let cache = self.graphics_bounds.borrow();
         let rect = cache.as_ref()?.rects.get(&node.to_opaque().0)?;
-        Some((viewport.origin, *rect))
+        Some(*rect)
     }
 
     pub(crate) fn graphics_client_rect(
@@ -232,8 +235,14 @@ impl SVGSVGElement {
         cx: &mut JSContext,
         node: &Node,
     ) -> Option<Rect<Au, CSSPixel>> {
-        let (origin, rect) = self.graphics_rect(cx, node, true)?;
-        Some(rect.viewport.translate(origin.to_vector()))
+        let rect = self.graphics_rect(cx, node, true)?;
+        // Transform the shape itself. Translating by the outer SVG's
+        // transformed bounding rectangle loses rotations and reflections.
+        self.owner_window().box_area_query_without_reflow(
+            self.upcast(),
+            BoxAreaType::ContentRelative(rect.viewport),
+            false,
+        )
     }
 
     pub(crate) fn graphics_user_bounds(
@@ -242,7 +251,7 @@ impl SVGSVGElement {
         node: &Node,
         stroke: bool,
     ) -> Option<[f32; 4]> {
-        if let Some((_, rect)) = self.graphics_rect(cx, node, false) {
+        if let Some(rect) = self.graphics_rect(cx, node, false) {
             let mut result = if stroke { rect.stroke } else { rect.local };
             // usvg represents <use> positioning as a group transform. Its
             // x/y are geometry in the referencing element's user space.
@@ -295,7 +304,9 @@ impl SVGSVGElement {
         ) {
             return None;
         }
-        let viewport = self.upcast::<Node>().content_box(cx)?;
+        let viewport =
+            self.owner_window()
+                .box_area_query(cx, self.upcast(), BoxAreaType::Content, true)?;
         let shape = Node::clone(
             cx,
             node,

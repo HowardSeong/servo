@@ -525,6 +525,9 @@ pub trait ScriptThreadFactory {
 #[derive(Copy, Clone)]
 pub enum BoxAreaType {
     Content,
+    /// A rectangle in the content box's coordinate system, before the
+    /// fragment and its ancestors are transformed into viewport space.
+    ContentRelative(Rect<Au, CSSPixel>),
     Padding,
     Border,
 }

@@ -326,6 +326,11 @@ impl Fragment {
                 BoxAreaType::Content => {
                     fragment.cumulative_content_box_rect(cumulative_content_rect_calculation)
                 },
+                BoxAreaType::ContentRelative(rect) => {
+                    let content =
+                        fragment.cumulative_content_box_rect(cumulative_content_rect_calculation);
+                    rect.cast_unit().translate(content.origin.to_vector())
+                },
                 BoxAreaType::Padding => {
                     fragment.cumulative_padding_box_rect(cumulative_content_rect_calculation)
                 },
