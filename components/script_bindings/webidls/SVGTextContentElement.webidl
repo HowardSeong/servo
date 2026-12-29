@@ -12,7 +12,7 @@ interface SVGTextContentElement : SVGGraphicsElement {
   // [SameObject] readonly attribute SVGAnimatedLength textLength;
   // [SameObject] readonly attribute SVGAnimatedEnumeration lengthAdjust;
 
-  // long getNumberOfChars();
+  long getNumberOfChars();
   // float getComputedTextLength();
   // float getSubStringLength(unsigned long charnum, unsigned long nchars);
   // DOMPoint getStartPositionOfChar(unsigned long charnum);

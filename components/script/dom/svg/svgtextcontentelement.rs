@@ -6,8 +6,10 @@ use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix};
 use stylo_dom::ElementState;
 
+use crate::dom::bindings::codegen::Bindings::SVGTextContentElementBinding::SVGTextContentElementMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::document::Document;
+use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
 
@@ -47,5 +49,29 @@ impl SVGTextContentElement {
 impl VirtualMethods for SVGTextContentElement {
     fn super_type(&self) -> Option<&dyn VirtualMethods> {
         Some(self.upcast::<SVGGraphicsElement>() as &dyn VirtualMethods)
+    }
+}
+
+impl SVGTextContentElementMethods<crate::DomTypeHolder> for SVGTextContentElement {
+    /// <https://svgwg.org/svg2-draft/text.html#__svg__SVGTextContentElement__getNumberOfChars>
+    fn GetNumberOfChars(&self) -> i32 {
+        let node = self.upcast::<Node>();
+        if !node.is_connected() {
+            return 0;
+        }
+        // Default SVG white-space processing collapses spaces across tspan boundaries.
+        let text = node.descendant_text_content();
+        let mut count = 0i32;
+        let mut pending_space = false;
+        for character in text.str().chars() {
+            if matches!(character, ' ' | '\r' | '\n' | '\t') {
+                pending_space = count > 0;
+            } else {
+                count =
+                    count.saturating_add(character.len_utf16() as i32 + i32::from(pending_space));
+                pending_space = false;
+            }
+        }
+        count
     }
 }
