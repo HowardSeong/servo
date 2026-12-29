@@ -702,6 +702,42 @@ impl ShapedTextSlice {
         })
     }
 
+    /// Split an overlong word at shaped cluster boundaries in logical order.
+    /// Keep trailing whitespace on the last piece so normal trimming still applies.
+    pub fn emergency_wrap(&self, width: Au) -> Vec<Arc<Self>> {
+        let mut breaks = Vec::new();
+        let mut advance = Au::zero();
+        let mut characters = Utf32CodeUnits(0);
+        let content = self.glyph_count()
+            - self.trailing_white_space.removable.count
+            - self.trailing_white_space.hangable.count;
+        let glyphs = if self.is_rtl() {
+            Either::Left(self.glyphs().rev())
+        } else {
+            Either::Right(self.glyphs())
+        };
+        for (index, glyph) in glyphs.take(content).enumerate() {
+            if characters.0 > 0
+                && glyph.character_count().0 > 0
+                && advance + glyph.advance() > width
+            {
+                breaks.push(index);
+                advance = Au::zero();
+                characters = Utf32CodeUnits(0);
+            }
+            advance += glyph.advance();
+            characters += glyph.character_count();
+        }
+        let mut remaining = self.clone();
+        let mut pieces = Vec::with_capacity(breaks.len() + 1);
+        for index in breaks.into_iter().rev() {
+            pieces.push(remaining.split_off_count(remaining.glyph_count() - index));
+        }
+        pieces.push(Arc::new(remaining));
+        pieces.reverse();
+        pieces
+    }
+
     fn split_off_count(&mut self, trimmed_glyph_count: usize) -> Arc<Self> {
         let glyph_range = if self.shaped_text.is_rtl {
             self.glyph_range.start + trimmed_glyph_count..self.glyph_range.end
@@ -739,7 +775,8 @@ impl ShapedTextSlice {
 
         let removable_glyphs_to_trim = trimmed_glyph_count.min(removable_glyphs);
         let removable_advance_to_trim = trimmed_advance.min(removable_advance);
-        let hangable_glyphs_to_trim = trimmed_glyph_count - removable_glyphs_to_trim;
+        let hangable_glyphs_to_trim = (trimmed_glyph_count - removable_glyphs_to_trim)
+            .min(self.trailing_white_space.hangable.count);
         let hangable_advance_to_trim =
             (trimmed_advance - removable_advance_to_trim).min(self.hangable_advance());
 
@@ -764,10 +801,8 @@ impl ShapedTextSlice {
                     removable_advance_to_trim,
                 ),
             },
-            // TODO: This is only correct because this function only splits off removable
-            // white space. Once that changes this should be calculated based on what is
-            // split off.
-            all_white_space: true,
+            all_white_space: self.all_white_space
+                || trimmed_glyph_count == removable_glyphs_to_trim + hangable_glyphs_to_trim,
         })
     }
 

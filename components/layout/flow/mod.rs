@@ -834,7 +834,20 @@ impl ComputeInlineContentSizes for BlockFormattingContext {
             BlockFormattingContextKindInner::TextArea(ref textarea_size)
                 if *constraint_space.style.get_field_sizing() == FieldSizing::Fixed =>
             {
-                from_input_size(textarea_size.columns)
+                let columns = textarea_size.columns;
+                let advance = get_font_for_first_font_for_style(
+                    constraint_space.style,
+                    &layout_context.font_context,
+                )
+                .and_then(|font| font.horizontal_metrics().zero_advance);
+                if let Some(advance) = advance {
+                    InlineContentSizesResult {
+                        sizes: advance.scale_by(columns as f32).into(),
+                        depends_on_block_constraints: false,
+                    }
+                } else {
+                    from_input_size(columns)
+                }
             },
             _ => self
                 .contents

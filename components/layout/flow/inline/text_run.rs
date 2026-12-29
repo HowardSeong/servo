@@ -270,16 +270,41 @@ impl TextRunSegment {
             }
 
             let run_start = text_run.run_data.character_range_in_ifc_text.start;
-            ifc.push_shaped_text_slice_to_unbreakable_segment(
-                run.clone(),
-                text_run,
-                self.info.font_info.font.clone(),
-                self.info.font_info.bidi_level,
-                self.info.orientation,
-                character_range_start - run_start..new_character_range_end - run_start,
-            );
-
-            character_range_start = new_character_range_end;
+            let width = ifc.containing_block().inline_size();
+            let text_style = ifc
+                .current_inline_container_state()
+                .style
+                .get_inherited_text();
+            let can_break = text_style.overflow_wrap
+                != style::values::computed::text::OverflowWrap::Normal
+                || text_style.word_break == style::values::computed::text::WordBreak::BreakWord;
+            let mut push = |ifc: &mut InlineFormattingContextLayout,
+                            part: &Arc<ShapedTextSlice>| {
+                let end = character_range_start + part.character_count();
+                ifc.push_shaped_text_slice_to_unbreakable_segment(
+                    part.clone(),
+                    text_run,
+                    self.info.font_info.font.clone(),
+                    self.info.font_info.bidi_level,
+                    self.info.orientation,
+                    character_range_start - run_start..end - run_start,
+                );
+                character_range_start = end;
+            };
+            if can_break
+                && ifc.text_wrap_mode != super::TextWrapMode::Nowrap
+                && run.total_advance() - run.removable_advance() - run.hangable_advance() > width
+            {
+                for (index, piece) in run.emergency_wrap(width).iter().enumerate() {
+                    if index > 0 {
+                        ifc.process_soft_wrap_opportunity();
+                    }
+                    push(ifc, piece);
+                }
+            } else {
+                push(ifc, run);
+            }
+            debug_assert_eq!(character_range_start, new_character_range_end);
         }
     }
 

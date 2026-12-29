@@ -46,6 +46,8 @@ pub fn set(preferences: Preferences) {
         return;
     }
 
+    // The legacy alias uses the same emergency wrapping as overflow-wrap.
+    stylo_static_prefs::set_pref!("layout.css.word-break.break-word.enabled", true);
     // Map between Stylo preference names and Servo preference names.
     stylo_static_prefs::set_pref!(
         "layout.css.at-scope.enabled",

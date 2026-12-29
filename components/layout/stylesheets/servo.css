@@ -68,10 +68,17 @@ input::placeholder {
 }
 
 input::-servo-text-control-inner-editor,
-input::placeholder,
+input::placeholder {
+  overflow-wrap: normal;
+}
+
 textarea::-servo-text-control-inner-editor,
 textarea::placeholder {
-  overflow-wrap: normal;
+  overflow-wrap: break-word;
+}
+
+textarea[wrap="off" i]::-servo-text-control-inner-editor {
+  white-space: pre;
 }
 
 input:not(:placeholder-shown)::placeholder,
