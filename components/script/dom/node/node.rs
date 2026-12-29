@@ -772,7 +772,7 @@ impl Node {
         for ancestor in parent.inclusive_ancestors_unrooted(no_gc, ShadowIncluding::No) {
             let data = ancestor.get_rare_data().borrow();
             if let Some(iterators) = data.as_ref().and_then(|rare| rare.iterators.as_ref()) {
-                iterators.for_each(|iterator| iterator.before_removal(self));
+                iterators.for_each(|iterator| iterator.before_removal(no_gc, self));
             }
         }
     }

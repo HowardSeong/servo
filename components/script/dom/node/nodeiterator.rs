@@ -133,9 +133,9 @@ impl NodeIteratorMethods<crate::DomTypeHolder> for NodeIterator {
 
 impl NodeIterator {
     /// <https://dom.spec.whatwg.org/#nodeiterator-pre-removing-steps>
-    pub(crate) fn before_removal(&self, removed: &Node) {
+    pub(crate) fn before_removal(&self, no_gc: &js::context::NoGC, removed: &Node) {
         let adjust = |node: &MutDom<Node>, before: &Cell<bool>| {
-            if !removed.is_inclusive_ancestor_of(&node.get()) {
+            if !removed.is_inclusive_ancestor_of(no_gc, &node.get()) {
                 return;
             }
             if before.get() {
