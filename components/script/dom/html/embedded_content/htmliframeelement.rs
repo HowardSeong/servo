@@ -31,7 +31,6 @@ use stylo_atoms::Atom;
 use crate::browsing_context::{
     InitialBrowsingContextDetails, create_a_new_browsing_context_and_document,
 };
-use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLIFrameElementBinding::HTMLIFrameElementMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::TrustedHTMLOrString;
@@ -1128,6 +1127,8 @@ impl HTMLIFrameElementMethods<crate::DomTypeHolder> for HTMLIFrameElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-getsvgdocument>
     fn GetSVGDocument(&self) -> Option<DomRoot<Document>> {
+        use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
+
         // Reuse the content document origin check. An XML document with an
         // SVG root but a different MIME type must not be exposed here.
         self.GetContentDocument()
