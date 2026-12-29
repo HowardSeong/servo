@@ -330,6 +330,9 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
         keyframes: *mut JSObject,
         options: UnrestrictedDoubleOrKeyframeEffectOptions,
     ) -> Fallible<DomRoot<KeyframeEffect>> {
+        // Creating the reflector can move the JS object before SetKeyframes
+        // roots its input. Keep the original argument traced across allocation.
+        rooted!(&in(cx) let keyframes = keyframes);
         // Step 1. Create a new KeyframeEffect object, effect.
         let effect = KeyframeEffect::new(cx, window);
 
@@ -367,7 +370,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
 
         // Step 7. Initialize the set of keyframes by performing the procedure defined for setKeyframes()
         // passing keyframes as the input.
-        effect.SetKeyframes(cx, keyframes)?;
+        effect.SetKeyframes(cx, keyframes.get())?;
 
         Ok(effect)
     }

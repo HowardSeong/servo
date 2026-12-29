@@ -4587,10 +4587,12 @@ class CGPerSignatureCall(CGThing):
         self.argCount = len(arguments)
         cgThings: list[CGThing] = []
         borrowedStrings = nativeMethodName.rstrip("_") in descriptor.borrowed_stringsMethods
-        cgThings.extend(
-            [
+        rooted_objects = []
+        for i in range(argConversionStartsAt, self.argCount):
+            argument = arguments[i]
+            cgThings.append(
                 CGArgumentConverter(
-                    arguments[i],
+                    argument,
                     i,
                     self.getArgs(),
                     self.getArgc(),
@@ -4598,9 +4600,15 @@ class CGPerSignatureCall(CGThing):
                     invalidEnumValueFatal=methodType != MethodType.Setter,
                     borrowedStrings=borrowedStrings,
                 )
-                for i in range(argConversionStartsAt, self.argCount)
-            ]
-        )
+            )
+            # Later argument conversions can run script and move objects.
+            # Refresh the raw pointer only after converting all arguments.
+            if i + 1 < self.argCount and argument.type.isObject() and not argument.optional:
+                cgThings.append(CGGeneric(f"rooted!(&in(cx) let rooted_arg{i} = arg{i});"))
+                rooted_objects.append(i)
+
+        for i in rooted_objects:
+            cgThings.append(CGGeneric(f"let arg{i} = rooted_arg{i}.get();"))
 
         errorResult = None
         if self.isFallible():
