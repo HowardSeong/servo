@@ -388,6 +388,11 @@ impl MallocSizeOf for AttributeStorage {
 pub(crate) struct AttributesBorrow<'a>(Ref<'a, AttributeStorageInner>);
 
 impl<'a> AttributesBorrow<'a> {
+    /// Presentational hints already parsed during the preceding style pass.
+    pub(crate) fn presentational_hints(&self) -> Option<&Arc<Locked<PropertyDeclarationBlock>>> {
+        self.0.as_ref()?.header.presentational_hints.as_ref()
+    }
+
     /// Iterate over attributes as `AttrRef`.
     #[inline]
     #[expect(unsafe_code)]

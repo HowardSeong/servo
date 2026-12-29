@@ -73,6 +73,21 @@ where
             &mut element_data,
             note_child,
         );
+        // CSS changes inside an inline SVG can change the serialized
+        // presentation values without changing the outer SVG box.
+        if had_style_data && dangerous_style_element.is_svg_element() &&
+            !element_data.damage.is_empty()
+        {
+            let mut ancestor = dangerous_style_element.traversal_parent();
+            while let Some(parent) = ancestor.filter(|p| p.is_svg_element()) {
+                let node = parent.layout_element().as_node();
+                if node.svg_data().is_some_and(|svg| svg.source.is_some()) {
+                    self.context.image_resolver.queue_svg_element_for_serialization(node.opaque());
+                    break;
+                }
+                ancestor = parent.traversal_parent();
+            }
+        }
         if let Some(style) = element_data.styles.get_primary() {
             let data = layout_element.as_node().layout_data().unwrap();
             self.containers.track(

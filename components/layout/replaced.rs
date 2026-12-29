@@ -292,7 +292,7 @@ impl ReplacedContents {
                 // and hand it over to script to peform the serialization.
                 context
                     .image_resolver
-                    .queue_svg_element_for_serialization(node);
+                    .queue_svg_element_for_serialization(node.opaque());
                 None
             },
             // If `svg_source_result` is `Err()`, it means that the previous attempt

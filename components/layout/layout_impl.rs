@@ -1196,7 +1196,7 @@ impl LayoutThread {
             let pending_rasterization_images =
                 std::mem::take(&mut *image_resolver.pending_rasterization_images.lock());
             let pending_svg_elements_for_serialization =
-                std::mem::take(&mut *image_resolver.pending_svg_elements_for_serialization.lock());
+                image_resolver.pending_svg_elements_for_serialization.lock().drain().collect();
 
             let lcp_candidate = self
                 .paint_timing_handler

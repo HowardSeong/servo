@@ -2,14 +2,14 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use embedder_traits::UntrustedNodeAddress;
 use euclid::Size2D;
 use fonts::FontContext;
 use layout_api::{
-    AnimatingImages, IFrameSizes, LayoutImageDestination, LayoutNode, PendingImage,
+    AnimatingImages, IFrameSizes, LayoutImageDestination, PendingImage,
     PendingImageState, PendingRasterizationImage,
 };
 use net_traits::image_cache::{
@@ -19,7 +19,6 @@ use net_traits::image_cache::{
 use net_traits::request::InternalRequest;
 use parking_lot::{Mutex, RwLock};
 use pixels::RasterImage;
-use script::layout_dom::ServoLayoutNode;
 use servo_base::id::PainterId;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use style::context::SharedStyleContext;
@@ -125,12 +124,9 @@ pub(crate) struct ImageResolver {
     /// size determined by layout. This will be shared with the script thread.
     pub pending_rasterization_images: Mutex<Vec<PendingRasterizationImage>>,
 
-    /// A list of `SVGSVGElement`s encountered during layout that are not
-    /// serialized yet. This is needed to support inline SVGs as they are treated
-    /// as replaced elements and the layout is responsible for triggering the
-    /// network load for the corresponding serialized data: urls (similar to
-    /// background images).
-    pub pending_svg_elements_for_serialization: Mutex<Vec<UntrustedNodeAddress>>,
+    /// Inline SVG roots needing serialization after initial layout or
+    /// a change to their descendants' computed presentation properties.
+    pub pending_svg_elements_for_serialization: Mutex<HashSet<UntrustedNodeAddress>>,
 
     /// A shared reference to script's map of DOM nodes with animated images. This is used
     /// to manage image animations in script and inform the script about newly animating
@@ -298,10 +294,10 @@ impl ImageResolver {
         }
     }
 
-    pub(crate) fn queue_svg_element_for_serialization(&self, element: ServoLayoutNode<'_>) {
+    pub(crate) fn queue_svg_element_for_serialization(&self, element: OpaqueNode) {
         self.pending_svg_elements_for_serialization
             .lock()
-            .push(element.opaque().into())
+            .insert(element.into());
     }
 
     pub(crate) fn resolve_image<'a>(

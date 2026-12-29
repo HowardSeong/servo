@@ -16,6 +16,7 @@ use layout_api::SVGElementData;
 use servo_url::ServoUrl;
 use style::attr::{AttrValue, parse_double};
 use style::parser::ParserContext;
+use style::properties::{PropertyDeclaration, PropertyDeclarationId};
 use style::str::char_is_whitespace;
 use style::stylesheets::Origin;
 use style::values::specified::LengthPercentage;
@@ -38,6 +39,7 @@ use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{
     ChildrenMutation, CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext,
 };
+use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
 
 #[dom_struct]
@@ -83,7 +85,8 @@ impl SVGSVGElement {
         )
     }
 
-    pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) {
+    /// Returns whether layout must consume a new serialization result.
+    pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut JSContext) -> bool {
         let document_fragment = self.owner_document().CreateDocumentFragment(cx);
         let cloned_node = Node::clone(
             cx,
@@ -99,23 +102,77 @@ impl SVGSVGElement {
         {
             error!("Unable to clone SVG tree");
             *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
-            return;
+            return true;
         }
 
+        self.resolve_presentation_variables(cx, &cloned_node);
         self.process_use_elements(cx, &cloned_node);
 
         let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {
             *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
-            return;
+            return true;
         };
 
         let xml_source: String = xml_source.into();
         let base64_encoded_source = base64::engine::general_purpose::STANDARD.encode(xml_source);
         let data_url = format!("data:image/svg+xml;base64,{base64_encoded_source}");
         match ServoUrl::parse(&data_url) {
-            Ok(url) => *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url)),
+            Ok(url) => {
+                if matches!(&*self.cached_serialized_data_url.borrow(), Some(Ok(old)) if old == &url) {
+                    return false;
+                }
+                if self.cached_serialized_data_url.borrow().is_some() {
+                    self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
+                }
+                *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url));
+            },
             Err(error) => error!("Unable to parse serialized SVG data url: {error}"),
         };
+        true
+    }
+
+    // The standalone SVG rasterizer cannot see custom properties
+    // inherited from the embedding document. Keep the live attributes
+    // intact and materialize their computed values on the image copy.
+    fn resolve_presentation_variables(&self, cx: &mut JSContext, copy: &Node) {
+        let document = self.owner_document();
+        let original = self.upcast::<Node>().traverse_preorder(ShadowIncluding::No);
+        for (source, target) in original.zip(copy.traverse_preorder(ShadowIncluding::No)) {
+            let Some(svg) = source.downcast::<SVGElement>() else {
+                continue;
+            };
+            let source = svg.upcast::<Element>();
+            let Some(target) = target.downcast::<Element>() else {
+                continue;
+            };
+            let attributes = source.attrs().borrow();
+            let Some(hints) = attributes.presentational_hints() else {
+                continue;
+            };
+            let values: Vec<_> = {
+                let guard = document.style_shared_author_lock().read();
+                hints
+                    .read_with(&guard)
+                    .declarations()
+                    .iter()
+                    .filter_map(|declaration| {
+                        if !matches!(declaration, PropertyDeclaration::WithVariables(_)) {
+                            return None;
+                        }
+                        let PropertyDeclarationId::Longhand(id) = declaration.id() else {
+                            return None;
+                        };
+                        let style = source.style_without_reflow()?;
+                        let value = style.computed_value_to_string(declaration.id());
+                        Some((LocalName::from(id.name()), value))
+                    })
+                    .collect()
+            };
+            drop(attributes);
+            for (name, value) in values {
+                target.set_attribute(cx, &name, AttrValue::String(value.into()));
+            }
+        }
     }
 
     fn process_use_elements(&self, cx: &mut JSContext, root_node: &Node) {
