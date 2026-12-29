@@ -94,7 +94,11 @@ pub(crate) struct InlineFormattingContextBuilder {
     /// container root (see `handle_inline_level_element`).
     ///
     /// When an inline box ends, it's removed from this stack.
-    inline_box_stack: Vec<InlineBoxIdentifier>,
+    inline_box_stack: Vec<(InlineBoxIdentifier, Option<Utf8CodeUnits>)>,
+
+    /// Temporary positions of CSS isolate controls in the IFC text. Only
+    /// the resolved levels survive the construction of the paragraph.
+    pub(super) isolates: Vec<(InlineBoxIdentifier, Utf8CodeUnits, Utf8CodeUnits)>,
 
     /// Whether this [`InlineFormattingContextBuilder`] is empty for the purposes of ignoring
     /// during box tree construction. An IFC is empty if it only contains TextRuns with
@@ -291,7 +295,13 @@ impl InlineFormattingContextBuilder {
             })
             .unwrap_or_else(inline_box_creator);
 
-        let borrowed_inline_box = inline_box.borrow();
+        let mut borrowed_inline_box = inline_box.borrow_mut();
+        borrowed_inline_box.isolate_levels = None;
+        let isolate_start = matches!(
+            borrowed_inline_box.base.style.get_text().unicode_bidi,
+            UnicodeBidi::Isolate | UnicodeBidi::IsolateOverride | UnicodeBidi::Plaintext
+        )
+        .then_some(self.current_text_offset);
 
         let style = &borrowed_inline_box.base.style;
         self.push_control_character_string(style.bidi_control_chars().0);
@@ -305,7 +315,7 @@ impl InlineFormattingContextBuilder {
         let identifier = self.inline_boxes.start_inline_box(inline_box.clone());
         let inline_item = InlineItem::StartInlineBox(inline_box);
         self.inline_items.push(inline_item.clone());
-        self.inline_box_stack.push(identifier);
+        self.inline_box_stack.push((identifier, isolate_start));
         self.is_empty = false;
         inline_item
     }
@@ -315,7 +325,7 @@ impl InlineFormattingContextBuilder {
     /// a single box tree items may be produced for a single inline box when that inline
     /// box is split around a block-level element.
     pub(crate) fn end_inline_box(&mut self) {
-        let identifier = self
+        let (identifier, isolate_start) = self
             .inline_box_stack
             .pop()
             .expect("Ended non-existent inline box");
@@ -326,6 +336,15 @@ impl InlineFormattingContextBuilder {
             .push(InlineItem::EndInlineBox(inline_level_box.clone()));
         self.inline_boxes.end_inline_box(identifier);
         let bidi_control_chars = inline_level_box.borrow().base.style.bidi_control_chars();
+        if let Some(start) = isolate_start {
+            // isolate-override emits PDF before the closing PDI.
+            let end = self.current_text_offset
+                + Utf8CodeUnits::length_of(
+                    AssumeUnder4GB,
+                    bidi_control_chars.1.trim_end_matches('\u{2069}'),
+                );
+            self.isolates.push((identifier, start, end));
+        }
         self.push_control_character_string(bidi_control_chars.1);
     }
 

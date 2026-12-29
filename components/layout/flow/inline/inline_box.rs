@@ -18,6 +18,7 @@ use style::computed_values::box_decoration_break::T as BoxDecorationBreak;
 use style::context::SharedStyleContext;
 use style::properties::ComputedValues;
 use style::values::computed::{BaselineShift, LengthPercentage};
+use unicode_bidi::Level;
 
 use super::{
     InlineContainerState, InlineContainerStateFlags, SharedInlineStyles,
@@ -42,6 +43,8 @@ pub(crate) struct InlineBox {
     /// The index of the default font in the [`super::InlineFormattingContext`]'s font metrics store.
     /// This is initialized during IFC shaping.
     pub default_font: Option<FontRef>,
+    /// Resolved levels of the isolate initiator and its closing PDI.
+    pub(super) isolate_levels: Option<(Level, Level)>,
     /// Whether or not this [`InlineBox`] breaks shaping at the start.
     pub breaks_shaping_at_start: bool,
     /// Whether or not this [`InlineBox`] breaks shaping at the end.
@@ -58,6 +61,7 @@ impl InlineBox {
             // This will be assigned later, when the box is actually added to the IFC.
             identifier: InlineBoxIdentifier::default(),
             default_font: None,
+            isolate_levels: None,
             breaks_shaping_at_start,
             breaks_shaping_at_end,
         }
@@ -237,6 +241,7 @@ pub(super) struct InlineBoxContainerState {
     /// True if the writing direction of this inline box is reversed from that of
     /// the containing inline formatting context.
     pub writing_direction_reversed: bool,
+    pub isolate_levels: Option<(Level, Level)>,
 }
 
 impl InlineBoxContainerState {
@@ -262,6 +267,7 @@ impl InlineBoxContainerState {
         Self {
             base: InlineContainerState::new(style, flags, Some(parent_container), default_font),
             identifier: inline_box.identifier,
+            isolate_levels: inline_box.isolate_levels,
             base_fragment_info: inline_box.base.base_fragment_info,
             pbm,
             leading_edge_on_current_line: Cell::new(false),

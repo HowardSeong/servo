@@ -337,6 +337,19 @@ impl LineItemLayout<'_, '_> {
         for (index, item) in line_items.iter().enumerate() {
             let explicit_level = match item {
                 LineItem::TextRun(_, text_run) => Some(text_run.bidi_level),
+                // Isolate controls have no glyphs. Preserve their resolved
+                // levels on the box edges so adjacent opposite-direction
+                // runs cannot reorder across an isolate boundary (UAX #9 L2).
+                LineItem::InlineStartBoxPaddingBorderMargin(state)
+                    if state.isolate_levels.is_some() =>
+                {
+                    state.isolate_levels.map(|(start, _)| start)
+                },
+                LineItem::InlineEndBoxPaddingBorderMargin(state)
+                    if state.isolate_levels.is_some() =>
+                {
+                    state.isolate_levels.map(|(_, end)| end)
+                },
                 LineItem::InlineStartBoxPaddingBorderMargin(_) => {
                     // If this inline box has some in-flow inline-level contents, we want to use
                     // the level of the first such content; otherwise, fall back to `last_level`.

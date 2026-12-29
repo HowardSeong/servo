@@ -2239,6 +2239,19 @@ impl InlineFormattingContext {
                 .then(|| BidiInfo::new(&text_content, Some(starting_bidi_level))),
         };
 
+        if bidi_levels.info.is_some() {
+            for (identifier, start, end) in builder.isolates {
+                builder
+                    .inline_boxes
+                    .get(&identifier)
+                    .borrow_mut()
+                    .isolate_levels = Some((
+                    bidi_levels.level(usize::from(start)),
+                    bidi_levels.level(usize::from(end)),
+                ));
+            }
+        }
+
         let shared_inline_styles = builder
             .shared_inline_styles_stack
             .last()
