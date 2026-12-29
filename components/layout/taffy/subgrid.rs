@@ -186,7 +186,7 @@ impl Subgrid {
         placement: &taffy::DetailedGridItemsInfo,
         layout: &taffy::Layout,
         style: &ComputedValues,
-        parent_ltr: bool,
+        parent_mode: style::logical_geometry::WritingMode,
     ) -> Option<Self> {
         let position = style.get_position();
         let ltr = style.writing_mode.is_bidi_ltr();
@@ -194,37 +194,73 @@ impl Subgrid {
         let right = layout.margin.right + layout.padding.right + layout.border.right;
         let top = layout.margin.top + layout.padding.top + layout.border.top;
         let bottom = layout.margin.bottom + layout.padding.bottom + layout.border.bottom;
-        let columns = Axis::project(
-            &position.grid_template_columns,
+        // Taffy numbers tracks in the grid's own inline/block space. A
+        // perpendicular subgrid takes its columns from the parent's rows.
+        let mode = style.writing_mode;
+        let vertical = mode.is_vertical();
+        let column_source = (
             &parent.columns,
             (placement.column_start, placement.column_end),
-            if ltr { (left, right) } else { (right, left) },
+            parent_mode.is_bidi_ltr(),
+        );
+        let row_source = (
+            &parent.rows,
+            (placement.row_start, placement.row_end),
+            !parent_mode.is_vertical() || parent_mode.is_vertical_lr(),
+        );
+        let (inline, block) = if vertical != parent_mode.is_vertical() {
+            (row_source, column_source)
+        } else {
+            (column_source, row_source)
+        };
+        let (inline_edges, block_edges, inline_size, block_size) = if vertical {
+            (
+                (top, bottom),
+                (left, right),
+                layout.content_box_height(),
+                layout.content_box_width(),
+            )
+        } else {
+            (
+                (left, right),
+                (top, bottom),
+                layout.content_box_width(),
+                layout.content_box_height(),
+            )
+        };
+        let block_forward = !vertical || mode.is_vertical_lr();
+        let ordered = |(first, last), forward| {
+            if forward {
+                (first, last)
+            } else {
+                (last, first)
+            }
+        };
+        let columns = Axis::project(
+            &position.grid_template_columns,
+            inline.0,
+            inline.1,
+            ordered(inline_edges, ltr),
             match &position.column_gap {
                 GenericLengthPercentageOrNormal::Normal => None,
-                GenericLengthPercentageOrNormal::LengthPercentage(value) => Some(
-                    value
-                        .0
-                        .resolve(CSSPixelLength::new(layout.content_box_width()))
-                        .px(),
-                ),
+                GenericLengthPercentageOrNormal::LengthPercentage(value) => {
+                    Some(value.0.resolve(CSSPixelLength::new(inline_size)).px())
+                },
             },
-            ltr != parent_ltr,
+            ltr != inline.2,
         );
         let rows = Axis::project(
             &position.grid_template_rows,
-            &parent.rows,
-            (placement.row_start, placement.row_end),
-            (top, bottom),
+            block.0,
+            block.1,
+            ordered(block_edges, block_forward),
             match &position.row_gap {
                 GenericLengthPercentageOrNormal::Normal => None,
-                GenericLengthPercentageOrNormal::LengthPercentage(value) => Some(
-                    value
-                        .0
-                        .resolve(CSSPixelLength::new(layout.content_box_height()))
-                        .px(),
-                ),
+                GenericLengthPercentageOrNormal::LengthPercentage(value) => {
+                    Some(value.0.resolve(CSSPixelLength::new(block_size)).px())
+                },
             },
-            false,
+            block_forward != block.2,
         );
         if columns.is_none() && rows.is_none() {
             return None;

@@ -89,10 +89,20 @@ struct TaffyContainerContext<'a> {
 }
 
 impl TaffyContainerContext<'_> {
+    fn vertical_tracks(&self) -> bool {
+        self.subgrid.is_some() && self.style.writing_mode.is_vertical()
+    }
+
     /// Resolve inherited tracks once parent placement and track sizing are complete.
     /// Parent lines can move without changing the child's total available size,
     /// so an ordinary size-only formatting context cache is insufficient.
-    fn finish_grid_item(&mut self, child: &mut TaffyItemBox, child_id: usize, item_index: usize) {
+    fn finish_grid_item(
+        &mut self,
+        child: &mut TaffyItemBox,
+        child_id: usize,
+        item_index: usize,
+        block_extent: f32,
+    ) {
         let TaffyItemBoxInner::InFlowBox(context) = &child.taffy_level_box else {
             return;
         };
@@ -121,6 +131,23 @@ impl TaffyContainerContext<'_> {
                 );
             }
         }
+        // The track algorithm returns an inline coordinate (including RTL)
+        // and a distance from block-start. Restore physical fragment geometry.
+        if self.vertical_tracks() {
+            let layout = &mut child.taffy_layout;
+            let reverse = !self.style.writing_mode.is_vertical_lr();
+            if reverse {
+                layout.location.y = block_extent - layout.location.y - layout.size.height;
+            }
+            layout.location = layout.location.transpose();
+            layout.size = layout.size.transpose();
+            for sides in [&mut layout.margin, &mut layout.padding, &mut layout.border] {
+                if reverse {
+                    std::mem::swap(&mut sides.top, &mut sides.bottom);
+                }
+                *sides = sides.transpose();
+            }
+        }
         let Some(grid) = context.grid_container() else {
             return;
         };
@@ -130,14 +157,19 @@ impl TaffyContainerContext<'_> {
             placement,
             layout,
             &child.style,
-            self.style.writing_mode.is_bidi_ltr(),
+            self.style.writing_mode,
         ) else {
             return;
         };
+        let (inline, block) = if child.style.writing_mode.is_vertical() {
+            (layout.content_box_height(), layout.content_box_width())
+        } else {
+            (layout.content_box_width(), layout.content_box_height())
+        };
         let child_box = ContainingBlock {
             size: ContainingBlockSize::new(
-                Au::from_f32_px(layout.content_box_width()),
-                SizeConstraint::Definite(Au::from_f32_px(layout.content_box_height())),
+                Au::from_f32_px(inline),
+                SizeConstraint::Definite(Au::from_f32_px(block)),
             ),
             style: &child.style,
         };
@@ -194,7 +226,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
         Self: 'a;
 
     fn get_core_container_style(&self, _node_id: taffy::NodeId) -> Self::CoreContainerStyle<'_> {
-        TaffyStyloStyle::new(self.style, self.fragment_flags)
+        taffy::LayoutGridContainer::get_grid_container_style(self, _node_id)
     }
 
     fn set_unrounded_layout(&mut self, node_id: taffy::NodeId, layout: &taffy::Layout) {
@@ -255,6 +287,12 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
         let mut child = node.borrow_mut();
         let child = &mut *child;
 
+        let orthogonal = self.vertical_tracks() && !child.style.writing_mode.is_vertical();
+        let inputs = if orthogonal {
+            inputs.transpose()
+        } else {
+            inputs
+        };
         let output = with_independent_formatting_context(
             &mut child.taffy_level_box,
             |independent_context| -> taffy::LayoutOutput {
@@ -451,6 +489,11 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                 }
             },
         );
+        let output = if orthogonal {
+            output.transpose()
+        } else {
+            output
+        };
         if id < self.source_child_nodes.len() {
             child.taffy_baselines = output.baselines;
         }
@@ -474,6 +517,7 @@ impl taffy::LayoutGridContainer for TaffyContainerContext<'_> {
         _node_id: taffy::prelude::NodeId,
     ) -> Self::GridContainerStyle<'_> {
         let mut wrapper = TaffyStyloStyle::new(self.style, self.fragment_flags);
+        wrapper.vertical_mode = self.vertical_tracks().then_some(self.style.writing_mode);
         wrapper.subgrid = self.subgrid;
         wrapper.measuring_inline = self.measuring_inline;
         wrapper
@@ -494,6 +538,7 @@ impl taffy::LayoutGridContainer for TaffyContainerContext<'_> {
         let fragment_flags = child.with_base(|base| base.base_fragment_info.flags);
         let stylo_style = AtomicRef::map(child, |c| &*c.style);
         let mut wrapper = TaffyStyloStyle::new(stylo_style, fragment_flags);
+        wrapper.vertical_mode = self.vertical_tracks().then_some(self.style.writing_mode);
         wrapper.contribution = contribution;
         wrapper
     }
@@ -632,10 +677,15 @@ impl TaffyContainer {
         let container_style = &content_box_size_override.style;
         let align_items = container_style.get_align_items();
         let justify_items = container_style.get_justify_items();
+        let writing_mode = if subgrid.is_some() {
+            container_style.writing_mode
+        } else {
+            containing_block.style.writing_mode
+        };
         let pbm = self
             .layout_style()
             .padding_border_margin_with_writing_mode_and_containing_block_inline_size(
-                containing_block.style.writing_mode,
+                writing_mode,
                 containing_block.inline_size().unwrap_or_default(),
             );
 
@@ -680,7 +730,6 @@ impl TaffyContainer {
             _ => panic!("Servo is only configured to use Taffy for CSS Grid layout"),
         };
 
-        let writing_mode = containing_block.style.writing_mode;
         let physical_padding = pbm.padding.to_physical(writing_mode);
         let physical_border = pbm.border.to_physical(writing_mode);
         let content_box_offset = PhysicalVec::new(
@@ -718,7 +767,12 @@ impl TaffyContainer {
                 }
 
                 if matches!(child.taffy_level_box, TaffyItemBoxInner::InFlowBox(_)) {
-                    container_ctx.finish_grid_item(&mut child, child_id, in_flow_index);
+                    container_ctx.finish_grid_item(
+                        &mut child,
+                        child_id,
+                        in_flow_index,
+                        output.size.height,
+                    );
                     in_flow_index += 1;
                 }
                 let layout = &child.taffy_layout;

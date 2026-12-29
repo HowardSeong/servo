@@ -20,6 +20,7 @@ use crate::style_ext::ComputedValuesExt;
 /// implements Taffy's layout traits and can used with Taffy's layout algorithms.
 pub struct TaffyStyloStyle<'grid, T: Deref<Target = ComputedValues>> {
     pub style: T,
+    pub vertical_mode: Option<style::logical_geometry::WritingMode>,
     pub measuring_inline: bool,
     pub contribution: Option<&'grid crate::taffy::contributions::Contribution>,
     pub subgrid: Option<&'grid crate::taffy::subgrid::Subgrid>,
@@ -27,10 +28,28 @@ pub struct TaffyStyloStyle<'grid, T: Deref<Target = ComputedValues>> {
 }
 
 impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<'_, T> {
+    fn grid_sides<U>(&self, sides: taffy::Rect<U>) -> taffy::Rect<U> {
+        let Some(mode) = self.vertical_mode else {
+            return sides;
+        };
+        let mut sides = sides.transpose();
+        if !mode.is_vertical_lr() {
+            std::mem::swap(&mut sides.top, &mut sides.bottom);
+        }
+        sides
+    }
+    fn grid_size<U>(&self, size: taffy::Size<U>) -> taffy::Size<U> {
+        if self.vertical_mode.is_some() {
+            size.transpose()
+        } else {
+            size
+        }
+    }
     pub fn new(style: T, fragment_flags: FragmentFlags) -> Self {
         Self {
             style,
             subgrid: None,
+            vertical_mode: None,
             measuring_inline: false,
             contribution: None,
             fragment_flags,
@@ -105,12 +124,12 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<'_,
     #[inline]
     fn inset(&self) -> taffy::Rect<taffy::LengthPercentageAuto> {
         let position_styles = self.style.get_position();
-        taffy::Rect {
+        self.grid_sides(taffy::Rect {
             left: convert::inset(&position_styles.left),
             right: convert::inset(&position_styles.right),
             top: convert::inset(&position_styles.top),
             bottom: convert::inset(&position_styles.bottom),
-        }
+        })
     }
 
     #[inline]
@@ -119,10 +138,10 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<'_,
             return taffy::style_helpers::zero();
         }
         let position_styles = self.style.get_position();
-        taffy::Size {
+        self.grid_size(taffy::Size {
             width: convert::dimension(&position_styles.width),
             height: convert::dimension(&position_styles.height),
-        }
+        })
     }
 
     #[inline]
@@ -131,10 +150,10 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<'_,
             return taffy::style_helpers::zero();
         }
         let position_styles = self.style.get_position();
-        taffy::Size {
+        self.grid_size(taffy::Size {
             width: convert::min_size(&position_styles.min_width),
             height: convert::min_size(&position_styles.min_height),
-        }
+        })
     }
 
     #[inline]
@@ -143,10 +162,10 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<'_,
             return taffy::style_helpers::zero();
         }
         let position_styles = self.style.get_position();
-        taffy::Size {
+        self.grid_size(taffy::Size {
             width: convert::max_size(&position_styles.max_width),
             height: convert::max_size(&position_styles.max_height),
-        }
+        })
     }
 
     #[inline]
@@ -160,12 +179,12 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<'_,
             return item.margin;
         }
         let margin_styles = self.style.get_margin();
-        taffy::Rect {
+        self.grid_sides(taffy::Rect {
             left: convert::margin(&margin_styles.margin_left),
             right: convert::margin(&margin_styles.margin_right),
             top: convert::margin(&margin_styles.margin_top),
             bottom: convert::margin(&margin_styles.margin_bottom),
-        }
+        })
     }
 
     #[inline]
@@ -174,12 +193,12 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<'_,
             return taffy::style_helpers::zero();
         }
         let padding_styles = self.style.get_padding();
-        taffy::Rect {
+        self.grid_sides(taffy::Rect {
             left: convert::length_percentage(&padding_styles.padding_left.0),
             right: convert::length_percentage(&padding_styles.padding_right.0),
             top: convert::length_percentage(&padding_styles.padding_top.0),
             bottom: convert::length_percentage(&padding_styles.padding_bottom.0),
-        }
+        })
     }
 
     #[inline]
@@ -195,12 +214,12 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<'_,
                 width.0.to_f32_px()
             })
         };
-        taffy::Rect {
+        self.grid_sides(taffy::Rect {
             left: resolve(&border.border_left_width, border.border_left_style),
             right: resolve(&border.border_right_width, border.border_right_style),
             top: resolve(&border.border_top_width, border.border_top_style),
             bottom: resolve(&border.border_bottom_width, border.border_bottom_style),
-        }
+        })
     }
 }
 

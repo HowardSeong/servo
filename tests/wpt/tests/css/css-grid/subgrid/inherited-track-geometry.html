@@ -107,4 +107,36 @@ test(t => {
   assert_equals(sub.offsetWidth, 40);
   assert_equals(sub.lastChild.offsetLeft - sub.firstChild.offsetLeft, 28);
 }, 'Percentage gaps resolve after intrinsic sizing even with a minimum width');
+
+for (const mode of ['vertical-lr', 'vertical-rl']) {
+  for (const direction of ['ltr', 'rtl']) {
+    test(t => {
+      const sub = layout(t, 'grid-template:60px 140px / 90px 230px',
+        'grid-area:1/1/3/3;grid-template:subgrid/subgrid;' +
+        'writing-mode:' + mode + ';direction:' + direction,
+        '<i style="writing-mode:horizontal-tb"></i>');
+      const box = sub.firstChild.getBoundingClientRect();
+      const parent = sub.getBoundingClientRect();
+      assert_equals(box.width, mode === 'vertical-lr' ? 90 : 230);
+      assert_equals(box.height, direction === 'ltr' ? 60 : 140);
+      assert_equals(box.left - parent.left, mode === 'vertical-lr' ? 0 : 90);
+      assert_equals(box.top - parent.top, direction === 'ltr' ? 0 : 60);
+      sub.parentNode.style.gridTemplateRows = '110px 90px';
+      assert_equals(sub.firstChild.offsetHeight, direction === 'ltr' ? 110 : 90);
+    }, 'Orthogonal track order and dynamic dimensions in ' + mode + ' ' + direction);
+  }
+}
+
+test(t => {
+  const sub = layout(t, 'grid-template: 80px 120px / 100px 220px',
+    'grid-area:1/1/3/3;grid-template:subgrid/subgrid;writing-mode:vertical-rl;' +
+    'padding:10px 20px 5px 15px;border:2px solid',
+    '<i style="writing-mode:horizontal-tb"></i>');
+  const box = sub.firstChild.getBoundingClientRect();
+  const parent = sub.getBoundingClientRect();
+  assert_equals(box.width, 198);
+  assert_equals(box.height, 68);
+  assert_equals(box.left - parent.left, 100);
+  assert_equals(box.top - parent.top, 12);
+}, 'Orthogonal projection removes the correct physical padding and borders');
 </script>
