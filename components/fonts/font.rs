@@ -516,6 +516,56 @@ impl Font {
         }
     }
 
+    /// Representative character advance and widest-cell allowance for
+    /// fixed-size single-line form controls, in CSS pixels.
+    pub fn text_control_advances(&self, scale: f64) -> Option<(f64, f64)> {
+        let metrics = self.horizontal_metrics();
+        // Avoid quantizing each column to app units before multiplication.
+        let zero = self
+            .glyph_index('0')
+            .map(|glyph| self.glyph_h_advance(glyph));
+        let x = self
+            .glyph_index('x')
+            .map(|glyph| self.glyph_h_advance(glyph));
+        let average = if cfg!(target_os = "macos") {
+            x.or(zero)?
+        } else {
+            let unit_scale = metrics.em_size.to_f64_px() / self.skrifa_font().units_per_em() as f64;
+            self.skrifa_font()
+                .metrics()
+                .average_char_width
+                .map(|width| width.to_f64() * unit_scale)
+                .filter(|width| *width > 0.0)
+                .or(x)
+                .or(zero)?
+        };
+        let family = self.family_name();
+        // Full-width CJK averages are unsuitable for Latin input columns.
+        // Legacy Courier uses its fixed cell without an ascent allowance.
+        if let Some(width) = zero
+            && width > 0.0
+            && (average > width * 1.7 || family.as_deref() == Some("Courier"))
+        {
+            return Some((width, width));
+        }
+        let maximum = if cfg!(target_os = "macos") || metrics.max_advance <= Au::zero() {
+            metrics.ascent
+        } else {
+            metrics.max_advance
+        };
+        // Round up advances only in the upper half of a device pixel.
+        // Rounding all fractional widths compounds the error for long fields.
+        let average = average.max((average * scale).round() / scale);
+        let mut maximum = (maximum.to_f64_px() * scale).round();
+        // Match WebKit and Blink's Mac ascent adjustment for the legacy
+        // system faces, without affecting line height elsewhere (crbug.com/445830).
+        if cfg!(target_os = "macos") && matches!(family.as_deref(), Some("Times" | "Helvetica")) {
+            let descent = (metrics.descent.to_f64_px() * scale).round();
+            maximum += ((maximum + descent) * 0.15).round();
+        }
+        Some((average, (maximum / scale).max(average)))
+    }
+
     /// Return the horizontal metrics of this font. The ascent and descent are measured from the
     /// alphabetic baseline of the font.
     pub fn horizontal_metrics(&self) -> &Arc<FontMetrics> {

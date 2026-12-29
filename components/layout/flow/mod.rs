@@ -809,8 +809,21 @@ impl ComputeInlineContentSizes for BlockFormattingContext {
         let from_input_size = |size: u32| {
             // This applies the *converting a character width to pixels* algorithm
             // as specified in HTML5 § 14.5.4.
-            // FIXME(#4378): Implement the calculation of average character width for
-            //               textual input correctly.
+            // Use the same loaded font as the field's text. Only synthesize
+            // an em-based size when font metrics are unavailable.
+            let scale = f64::from(layout_context.style_context.device_pixel_ratio().get());
+            if let Some((average, maximum)) = get_font_for_first_font_for_style(
+                constraint_space.style,
+                &layout_context.font_context,
+            )
+            .and_then(|font| font.text_control_advances(scale))
+            {
+                let width = average * f64::from(size.saturating_sub(1)) + maximum;
+                return InlineContentSizesResult {
+                    sizes: Au::from_f64_px((width * scale).ceil() / scale).into(),
+                    depends_on_block_constraints: false,
+                };
+            }
             let reference_font_size = constraint_space.style.get_font().font_size.computed_size();
             let average_advance = reference_font_size * 0.5;
             let max_advance = reference_font_size;
