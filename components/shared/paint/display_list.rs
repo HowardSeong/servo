@@ -234,27 +234,31 @@ impl ScrollableNodeInfo {
         scroll_range_for_scrolling_area_and_scrollport(&self.content_rect, &self.clip_rect)
     }
 
+    fn projected_offset(
+        &self,
+        new_offset: LayoutVector2D,
+        context: ScrollType,
+    ) -> LayoutVector2D {
+        let mut offset = self.offset;
+        let (min_scroll_range, max_scroll_range) = self.scroll_range();
+        if min_scroll_range.x != max_scroll_range.x && self.scroll_sensitivity.x.contains(context) {
+            offset.x = new_offset.x.clamp(min_scroll_range.x, max_scroll_range.x);
+        }
+
+        if min_scroll_range.y != max_scroll_range.y && self.scroll_sensitivity.y.contains(context) {
+            offset.y = new_offset.y.clamp(min_scroll_range.y, max_scroll_range.y);
+        }
+
+        offset
+    }
+
     fn scroll_to_offset(
         &mut self,
         new_offset: LayoutVector2D,
         context: ScrollType,
     ) -> Option<LayoutVector2D> {
-        if !self.scroll_sensitivity.x.contains(context) &&
-            !self.scroll_sensitivity.y.contains(context)
-        {
-            return None;
-        }
-
         let original_layer_scroll_offset = self.offset;
-        let (min_scroll_range, max_scroll_range) = self.scroll_range();
-        if min_scroll_range.x != max_scroll_range.x && self.scroll_sensitivity.x.contains(context) {
-            self.offset.x = new_offset.x.clamp(min_scroll_range.x, max_scroll_range.x);
-        }
-
-        if min_scroll_range.y != max_scroll_range.y && self.scroll_sensitivity.y.contains(context) {
-            self.offset.y = new_offset.y.clamp(min_scroll_range.y, max_scroll_range.y);
-        }
-
+        self.offset = self.projected_offset(new_offset, context);
         if self.offset != original_layer_scroll_offset {
             self.offset_changed.set(true);
             Some(self.offset)
@@ -656,6 +660,20 @@ impl ScrollTree {
             },
             _ => None,
         }))
+    }
+
+    /// Resolve the script destination without moving the scroll frame.
+    pub fn script_scroll_destination(
+        &self,
+        id: ExternalScrollId,
+        requested: LayoutVector2D,
+    ) -> Option<LayoutVector2D> {
+        self.nodes.iter().find_map(|node| match &node.info {
+            SpatialTreeNodeInfo::Scroll(info) if info.external_id == id => {
+                Some(info.projected_offset(requested, ScrollType::Script))
+            },
+            _ => None,
+        })
     }
 
     /// Get the scroll offset for the given [`ExternalScrollId`] or `None` if that node cannot

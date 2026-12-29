@@ -1215,8 +1215,11 @@ impl Element {
             // Step 1.3: If `position` is not the same as `scrolling box`’s current scroll position, or
             // `scrolling box` has an ongoing smooth scroll,
             //
-            // TODO: Handle smooth scrolling.
-            if position != scrolling_box.scroll_position(cx) {
+            if position != scrolling_box.scroll_position(cx)
+                || self
+                    .owner_document()
+                    .is_smooth_scrolling(scrolling_box.node().upcast())
+            {
                 //  ↪ If `scrolling box` is associated with an element
                 //    Perform a scroll of the element’s scrolling box to `position`,
                 //    with the `element` as the associated element and `behavior` as the
@@ -1246,7 +1249,14 @@ impl Element {
             // scroller moves the already clipped area as a unit.
             if parent_scrolling_box.is_some() {
                 let after = get_target_rect(cx);
-                let moved = visible_target.translate(after.origin - original.origin);
+                // Smooth ancestors start in parallel. Project the inner box to
+                // its clamped destination before aligning the next scrollport.
+                let displacement = self
+                    .owner_document()
+                    .smooth_scroll_translation(scrolling_box.node().upcast())
+                    .map(|[x, y]| euclid::Vector2D::new(Au::from_f32_px(x), Au::from_f32_px(y)))
+                    .unwrap_or_else(|| after.origin - original.origin);
+                let moved = visible_target.translate(displacement);
                 visible_target = scrolling_box
                     .node()
                     .padding_box(cx)
@@ -3168,7 +3178,7 @@ impl Element {
 
         // Step 4. If document is not the active document, return a promise resolved with
         // a non-interrupted scroll result and abort the remaining steps.
-        // TODO: Implement the promise and smooth scroll behavior.
+        // TODO: Implement the scroll promise.
         if !document.is_fully_active() {
             return;
         }
@@ -3177,14 +3187,14 @@ impl Element {
         let Some(window) = document.GetDefaultView() else {
             // Step 6. If window is null, return a promise resolved with a non-interrupted
             // scroll result and abort the remaining steps.
-            // TODO: Implement the promise and smooth scroll behavior.
+            // TODO: Implement the scroll promise.
             return;
         };
 
         // Step 7. If the element is the root element and document is in quirks mode,
         // return a promise resolved with a non-interrupted scroll result and abort the
         // remaining steps.
-        // TODO: Implement the promise and smooth scroll behavior.
+        // TODO: Implement the scroll promise.
         if *self.root_element() == *self {
             if document.quirks_mode() == QuirksMode::Quirks {
                 return;
@@ -3193,7 +3203,7 @@ impl Element {
             // Step 8. If the element is the root element, return the Promise returned by
             // scroll() on window after the method is invoked with scrollX on window as
             // first argument and y as second argument, and abort the remaining steps.
-            // TODO: Implement the promise and smooth scroll behavior.
+            // TODO: Implement the scroll promise.
             window.scroll(cx, x, y, behavior);
             return;
         }
@@ -3202,7 +3212,7 @@ impl Element {
         // element is not potentially scrollable in either axis, return the Promise
         // returned by scroll() on window after the method is invoked with options as the
         // only argument, and abort the remaining steps.
-        // TODO: Implement the promise and smooth scroll behavior.
+        // TODO: Implement the scroll promise.
         if document.GetBody().as_deref() == self.downcast::<HTMLElement>() &&
             document.quirks_mode() == QuirksMode::Quirks &&
             !self.is_potentially_scrollable_body(cx)
@@ -3217,7 +3227,7 @@ impl Element {
         //
         // TODO: This needs to match the spec a bit more closely with regard to the
         // box and overflow checks.
-        // TODO: Implement the promise and smooth scroll behavior.
+        // TODO: Implement the scroll promise.
         if !self.has_scrolling_box(cx) {
             return;
         }
@@ -3225,11 +3235,11 @@ impl Element {
         // Step 11. Scroll the element to x,y, with the scroll behavior being the value of
         // the behavior dictionary member of options. Let scrollPromise be the Promise
         // returned from this step.
-        // TODO: Implement the promise and smooth scroll behavior.
+        // TODO: Implement the scroll promise.
         window.scroll_an_element(cx, self, x, y, behavior);
 
         // Step 12. Return scrollPromise.
-        // TODO: Implement the promise and smooth scroll behavior.
+        // TODO: Implement the scroll promise.
     }
 
     /// <https://html.spec.whatwg.org/multipage/#fragment-parsing-algorithm-steps>

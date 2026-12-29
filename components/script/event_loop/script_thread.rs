@@ -2120,8 +2120,9 @@ impl ScriptThread {
         // This issue is still open and states that only user scrolls should halt LCP.
         window.mark_has_dispatched_scroll_event();
 
-        window
-            .Document()
+        let document = window.Document();
+        document.abort_smooth_scroll(scroll_states.scrolled_node);
+        document
             .event_handler()
             .handle_scroll_node_update(scroll_states.scrolled_node);
     }

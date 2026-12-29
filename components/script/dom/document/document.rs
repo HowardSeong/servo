@@ -399,6 +399,18 @@ struct PendingScrollEvent {
     event: Atom,
 }
 
+#[derive(JSTraceable, MallocSizeOf)]
+struct SmoothScroll {
+    target: Dom<EventTarget>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "WebRender scroll identifier"]
+    id: webrender_api::ExternalScrollId,
+    started: std::time::Instant,
+    start: [f32; 2],
+    end: [f32; 2],
+    moved: bool,
+}
+
 impl PendingScrollEvent {
     fn equivalent(&self, target: &EventTarget, event: &Atom) -> bool {
         &*self.target == target && self.event == *event
@@ -722,6 +734,8 @@ pub(crate) struct Document {
     /// > Each Document has an associated list of pending scroll events, which stores
     /// > pairs of (EventTarget, DOMString), initially empty.
     pending_scroll_events: DomRefCell<Vec<PendingScrollEvent>>,
+    smooth_scrolls: DomRefCell<Vec<SmoothScroll>>,
+    smooth_frame_pending: Cell<bool>,
     /// Other reasons that a rendering update might be required for this [`Document`].
     rendering_update_reasons: Cell<RenderingUpdateReason>,
     /// Whether or not this [`Document`] is waiting on canvas image updates. If it is
@@ -1802,21 +1816,111 @@ impl Document {
         }
     }
 
+    pub(crate) fn abort_smooth_scroll(&self, id: webrender_api::ExternalScrollId) {
+        self.smooth_scrolls
+            .borrow_mut()
+            .retain(|scroll| scroll.id != id);
+    }
+
+    pub(crate) fn is_smooth_scrolling(&self, target: &EventTarget) -> bool {
+        self.smooth_scrolls
+            .borrow()
+            .iter()
+            .any(|scroll| &*scroll.target == target)
+    }
+
+    pub(crate) fn smooth_scroll_translation(&self, target: &EventTarget) -> Option<[f32; 2]> {
+        self.smooth_scrolls
+            .borrow()
+            .iter()
+            .find(|scroll| &*scroll.target == target)
+            .map(|scroll| {
+                [
+                    scroll.start[0] - scroll.end[0],
+                    scroll.start[1] - scroll.end[1],
+                ]
+            })
+    }
+
+    pub(crate) fn start_smooth_scroll(
+        &self,
+        id: webrender_api::ExternalScrollId,
+        target: &EventTarget,
+        start: [f32; 2],
+        end: [f32; 2],
+    ) {
+        self.smooth_scrolls.borrow_mut().push(SmoothScroll {
+            target: Dom::from_ref(target),
+            id,
+            started: std::time::Instant::now(),
+            start,
+            end,
+            moved: false,
+        });
+        self.schedule_smooth_frame();
+    }
+
+    fn schedule_smooth_frame(&self) {
+        if !self.smooth_frame_pending.replace(true) {
+            self.request_animation_frame(AnimationFrameCallback::SmoothScroll);
+        }
+    }
+
+    fn advance_smooth_scrolls(&self, cx: &mut JSContext) {
+        self.smooth_frame_pending.set(false);
+        rooted_vec!(let mut active <- self.smooth_scrolls.take().into_iter());
+        for scroll in active.iter_mut() {
+            let element = scroll.target.downcast::<Element>();
+            if let Some(element) = element
+                && (!element.upcast::<Node>().is_connected() || &*element.owner_document() != self)
+            {
+                continue;
+            }
+            let progress = (scroll.started.elapsed().as_secs_f32() / 0.3).min(1.0);
+            let eased = progress * progress * (3.0 - 2.0 * progress);
+            let position = |axis: usize| {
+                if progress == 1.0 {
+                    scroll.end[axis]
+                } else {
+                    scroll.start[axis] + (scroll.end[axis] - scroll.start[axis]) * eased
+                }
+            };
+            let changed =
+                self.window
+                    .apply_scroll_step(cx, position(0), position(1), scroll.id, element);
+            if progress < 1.0 {
+                self.smooth_scrolls.borrow_mut().push(SmoothScroll {
+                    target: Dom::from_ref(&scroll.target),
+                    moved: scroll.moved || changed,
+                    ..*scroll
+                });
+            } else if scroll.moved && !changed {
+                // Clamping may have reached the destination before the last sample.
+                self.pending_scroll_events
+                    .borrow_mut()
+                    .push(PendingScrollEvent {
+                        target: Dom::from_ref(&scroll.target),
+                        event: "scrollend".into(),
+                    });
+            }
+        }
+        if !self.smooth_scrolls.borrow().is_empty() {
+            self.schedule_smooth_frame();
+        }
+    }
+
     /// <https://drafts.csswg.org/cssom-view/#document-run-the-scroll-steps>
     pub(crate) fn run_the_scroll_steps(&self, cx: &mut JSContext) {
         // Step 1: For each scrolling box `box` that was scrolled:
         //
-        // Note: Since scrolling is currently synchronous (no scroll animations /
-        // smooth scrolling), we consider any box event target that had a scroll
-        // event to be a box that scrolled. Once scrolling is asynchronous this
-        // should reflect scrolling targets which have finished their scroll
-        // animation.
         let boxes_that_were_scrolled: Vec<_> = self
             .pending_scroll_events
             .borrow()
             .iter()
             .filter_map(|pending_event| {
-                if &*pending_event.event == "scroll" {
+                if &*pending_event.event == "scroll"
+                    && !self.is_smooth_scrolling(&pending_event.target)
+                {
                     Some(pending_event.target.as_rooted())
                 } else {
                     None
@@ -2113,7 +2217,8 @@ impl Document {
             !matches!(
                 callback,
                 Some(
-                    AnimationFrameCallback::AnimationReady { .. }
+                    AnimationFrameCallback::SmoothScroll
+                        | AnimationFrameCallback::AnimationReady { .. }
                         | AnimationFrameCallback::AnimationTick { .. }
                         | AnimationFrameCallback::AnimationReplacement { .. }
                         | AnimationFrameCallback::PlaybackEvent { .. }
@@ -4630,6 +4735,8 @@ impl Document {
             container_first_render_times: DomRefCell::new(Default::default()),
             adopted_stylesheets: Default::default(),
             pending_scroll_events: Default::default(),
+            smooth_scrolls: Default::default(),
+            smooth_frame_pending: Cell::new(false),
             rendering_update_reasons: Default::default(),
             waiting_on_canvas_image_updates: Cell::new(false),
             root_removal_noted: Cell::new(true),
@@ -5546,7 +5653,8 @@ impl Document {
             matches!(
                 callback,
                 Some(
-                    AnimationFrameCallback::AnimationReady { .. }
+                    AnimationFrameCallback::SmoothScroll
+                        | AnimationFrameCallback::AnimationReady { .. }
                         | AnimationFrameCallback::AnimationTick { .. }
                 )
             )
@@ -7894,6 +8002,7 @@ fn update_with_current_instant(marker: &Cell<Option<CrossProcessInstant>>) {
 
 #[derive(JSTraceable, MallocSizeOf)]
 pub(crate) enum AnimationFrameCallback {
+    SmoothScroll,
     PlaybackEvent {
         animation: Dom<crate::dom::animation::Animation>,
         event: Dom<crate::dom::animationplaybackevent::AnimationPlaybackEvent>,
@@ -7919,6 +8028,7 @@ impl AnimationFrameCallback {
                 let devtools_sender = document.window().as_global_scope().devtools_chan().unwrap();
                 devtools_sender.send(msg).unwrap();
             },
+            AnimationFrameCallback::SmoothScroll => document.advance_smooth_scrolls(cx),
             AnimationFrameCallback::PlaybackEvent { ref animation, ref event } => {
                 event.upcast::<Event>().fire(cx, animation.upcast());
             },

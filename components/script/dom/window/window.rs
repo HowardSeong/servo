@@ -2735,7 +2735,11 @@ impl Window {
         // Step 10: If position is the same as the viewport’s current scroll position, and
         // the viewport does not have an ongoing smooth scroll, abort these steps.
         let scroll_offset = self.scroll_offset(cx);
-        if x == scroll_offset.x && y == scroll_offset.y {
+        let document = self.Document();
+        if x == scroll_offset.x
+            && y == scroll_offset.y
+            && !document.is_smooth_scrolling(document.upcast())
+        {
             return;
         }
 
@@ -2760,32 +2764,50 @@ impl Window {
         x: f32,
         y: f32,
         scroll_id: ExternalScrollId,
-        _behavior: ScrollBehavior,
+        behavior: ScrollBehavior,
         element: Option<&Element>,
     ) {
-        // Step 1. Abort any ongoing smooth scroll for box.
-        // TODO: Implement this when we have smooth scrolling.
+        let document = self.Document();
+        document.abort_smooth_scroll(scroll_id);
+        let use_smooth_behavior = match behavior {
+            ScrollBehavior::Smooth => true,
+            ScrollBehavior::Instant => false,
+            ScrollBehavior::Auto => {
+                let root = document.GetDocumentElement();
+                element
+                    .or(root.as_deref())
+                    .and_then(|element| element.style(cx))
+                    .is_some_and(|style| {
+                        *style.get_box().get_scroll_behavior()
+                            == style::values::computed::ScrollBehavior::Smooth
+                    })
+            },
+        };
+        if use_smooth_behavior {
+            let start = self.scroll_offset_query_with_external_scroll_id(cx, scroll_id);
+            let Some(end) = self
+                .layout()
+                .script_scroll_destination(scroll_id, Vector2D::new(x, y))
+            else {
+                return;
+            };
+            if start != end {
+                let target = element.map_or(document.upcast(), |element| element.upcast());
+                document.start_smooth_scroll(scroll_id, target, [start.x, start.y], [end.x, end.y]);
+            }
+            return;
+        }
+        self.apply_scroll_step(cx, x, y, scroll_id, element);
+    }
 
-        // Step 2. Resolve all pending scroll Promises whose scroll container is box with
-        // an interrupted scroll result.
-        // TODO: Implement this when we have smooth scrolling.
-
-        // Step 3. Let scrollPromise be a new Promise.
-        // TODO: Implement this when we have smooth scrolling.
-
-        // Step 4. Return scrollPromise, and run the remaining steps in parallel.
-        // TODO: Implement this when we have smooth scrolling.
-
-        // Step 5. If the user agent honors the scroll-behavior property and one of the
-        // following is true:
-        // * behavior is "auto" and element is not null and its computed value of the
-        //   scroll-behavior property is smooth, or
-        // * behavior is smooth
-        // then perform a smooth scroll of box to position; otherwise, perform an instant
-        // scroll of box to position.
-        //
-        // TODO(mrobinson, #18709): Add smooth scrolling support to WebRender so that we
-        // can properly process ScrollBehavior here.
+    pub(crate) fn apply_scroll_step(
+        &self,
+        cx: &mut JSContext,
+        x: f32,
+        y: f32,
+        scroll_id: ExternalScrollId,
+        element: Option<&Element>,
+    ) -> bool {
         let (reflow_phases_run, _) = self.reflow(
             cx,
             ReflowGoal::UpdateScrollNode(scroll_id, Vector2D::new(x, y)),
@@ -2795,22 +2817,14 @@ impl Window {
                 .generate_frame(vec![self.webview_id().into()]);
         }
 
-        // Step 6. Wait until either the position has finished updating, or scrollPromise
-        // has been resolved.
-        // TODO: Implement this when we have smooth scrolling.
-
-        // Step 7. If scrollPromise is still in the pending state:
-        // Step 7.1. If the scroll position changed as a result of this call, emit the
-        // scrollend event.
         if reflow_phases_run.contains(ReflowPhasesRun::UpdatedScrollNodeOffset) {
             match element {
                 Some(element) if !scroll_id.is_root() => element.handle_scroll_event(),
                 _ => self.Document().handle_viewport_scroll_event(),
             };
+            return true;
         }
-
-        // Step 7.2. Resolve scrollPromise with a non-interrupted scroll result.
-        // TODO: Implement this when we have smooth scrolling.
+        false
     }
 
     pub(crate) fn device_pixel_ratio(&self) -> Scale<f32, CSSPixel, DevicePixel> {

@@ -354,6 +354,13 @@ pub trait Layout {
         scroll_states: &FxHashMap<ExternalScrollId, LayoutVector2D>,
     );
 
+    /// Resolve an animation endpoint using the same bounds as an instant scroll.
+    fn script_scroll_destination(
+        &self,
+        id: ExternalScrollId,
+        requested: LayoutVector2D,
+    ) -> Option<LayoutVector2D>;
+
     /// Get the scroll offset of the given scroll node with id of [`ExternalScrollId`] or `None` if it does
     /// not exist in the tree.
     fn scroll_offset(&self, id: ExternalScrollId) -> Option<LayoutVector2D>;

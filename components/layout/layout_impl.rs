@@ -836,6 +836,19 @@ impl Layout for LayoutThread {
         }
     }
 
+    fn script_scroll_destination(
+        &self,
+        id: ExternalScrollId,
+        requested: LayoutVector2D,
+    ) -> Option<LayoutVector2D> {
+        self.stacking_context_tree
+            .borrow()
+            .as_ref()?
+            .paint_info
+            .scroll_tree
+            .script_scroll_destination(id, requested)
+    }
+
     fn scroll_offset(&self, id: ExternalScrollId) -> Option<LayoutVector2D> {
         self.stacking_context_tree
             .borrow_mut()
