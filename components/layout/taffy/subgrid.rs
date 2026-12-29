@@ -97,6 +97,12 @@ pub(crate) fn serialize(list: &LineNameList<i32>, tracks: usize) -> String {
 }
 
 impl Axis {
+    pub fn clamp_span(&self, start: &mut u16, end: &mut u16, implicit: u16) {
+        let count = self.list.values.len() as u16;
+        *start = start.saturating_sub(implicit).clamp(1, count);
+        *end = end.saturating_sub(implicit).clamp(*start + 1, count + 1);
+    }
+
     pub fn adjustment(&self, line: u16, implicit: u16) -> f32 {
         let index = line.saturating_sub(1).saturating_sub(implicit);
         self.line_adjustments
@@ -112,6 +118,8 @@ impl Axis {
         edges: (f32, f32),
         explicit_gap: Option<f32>,
         reverse: bool,
+        parent_style: &ComputedValues,
+        parent_columns: bool,
     ) -> Option<Self> {
         let GenericGridTemplateComponent::Subgrid(names) = template else {
             return None;
@@ -133,6 +141,32 @@ impl Axis {
             .unwrap_or_else(|| gutters.first().copied().unwrap_or_default())
             .max(0.);
         let mut line_names = local_names(names, count + 1);
+        // DetailedGridTracksInfo exposes explicit names only. An area
+        // also generates <name>-start and <name>-end on each parent axis.
+        if let style::values::computed::GridTemplateAreas::Areas(areas) =
+            &parent_style.get_position().grid_template_areas
+        {
+            for area in areas.0.areas.iter() {
+                let range = if parent_columns {
+                    &area.columns
+                } else {
+                    &area.rows
+                };
+                let first = range.start as usize - 1 + usize::from(parent.negative_implicit_tracks);
+                let last = range.end as usize - 1 + usize::from(parent.negative_implicit_tracks);
+                if last <= start || first >= end {
+                    continue;
+                }
+                for (edge, suffix) in [(first.max(start), "start"), (last.min(end), "end")] {
+                    let index = if reverse { end - edge } else { edge - start };
+                    let name =
+                        CustomIdent(Atom::from(format!("{}-{}", area.name, suffix).as_str()));
+                    if !line_names[index].contains(&name) {
+                        line_names[index].push(name);
+                    }
+                }
+            }
+        }
         let mut values = Vec::with_capacity(count);
         let mut line_adjustments = Vec::with_capacity(count);
         let mut adjustment = 0.;
@@ -188,6 +222,19 @@ impl Axis {
 }
 
 impl Subgrid {
+    pub fn for_measurement(mut self) -> Self {
+        for axis in [&mut self.columns, &mut self.rows].into_iter().flatten() {
+            axis.list.values =
+                vec![
+                    TrackListValue::TrackSize(TrackSize::Breadth(TrackBreadth::Auto));
+                    axis.list.values.len()
+                ]
+                .into();
+            axis.line_adjustments.fill(0.);
+        }
+        self
+    }
+
     pub fn has_clamped_tracks(&self) -> bool {
         [&self.columns, &self.rows]
             .into_iter()
@@ -231,8 +278,9 @@ impl Subgrid {
         placement: &taffy::DetailedGridItemsInfo,
         layout: &taffy::Layout,
         style: &ComputedValues,
-        parent_mode: style::logical_geometry::WritingMode,
+        parent_style: &ComputedValues,
     ) -> Option<Self> {
+        let parent_mode = parent_style.writing_mode;
         let position = style.get_position();
         let ltr = style.writing_mode.is_bidi_ltr();
         let left = layout.margin.left + layout.padding.left + layout.border.left;
@@ -293,6 +341,8 @@ impl Subgrid {
                 },
             },
             ltr != inline.2,
+            parent_style,
+            vertical == parent_mode.is_vertical(),
         );
         let rows = Axis::project(
             &position.grid_template_rows,
@@ -306,6 +356,8 @@ impl Subgrid {
                 },
             },
             block_forward != block.2,
+            parent_style,
+            vertical != parent_mode.is_vertical(),
         );
         if columns.is_none() && rows.is_none() {
             return None;

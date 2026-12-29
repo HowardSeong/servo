@@ -567,7 +567,11 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
 impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle<'_, T> {
     #[inline]
     fn grid_row(&self) -> taffy::Line<taffy::GridPlacement<Atom>> {
-        if let Some(area) = self.placed {
+        // Keep auto placement on the independent axis after clipping the
+        // shared axis. Two distinct out-of-range lines may now coincide.
+        if let Some(area) = self.placed
+            && self.subgrid.is_none_or(|grid| grid.rows.is_some())
+        {
             return taffy::Line {
                 start: taffy::style_helpers::line(area.row_start as i16),
                 end: taffy::style_helpers::line(area.row_end as i16),
@@ -589,7 +593,11 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle
 
     #[inline]
     fn grid_column(&self) -> taffy::Line<taffy::GridPlacement<Atom>> {
-        if let Some(area) = self.placed {
+        // Keep auto placement on the independent axis after clipping the
+        // shared axis. Two distinct out-of-range lines may now coincide.
+        if let Some(area) = self.placed
+            && self.subgrid.is_none_or(|grid| grid.columns.is_some())
+        {
             return taffy::Line {
                 start: taffy::style_helpers::line(area.column_start as i16),
                 end: taffy::style_helpers::line(area.column_end as i16),
