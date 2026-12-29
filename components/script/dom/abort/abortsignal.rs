@@ -46,6 +46,7 @@ impl js::gc::Rootable for AbortAlgorithm {}
 #[derive(Clone, JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) enum AbortAlgorithm {
+    Lock(Dom<crate::dom::lockmanager::LockManager>, u64),
     /// <https://dom.spec.whatwg.org/#add-an-event-listener>
     DomEventListener(RemovableDomEventListener),
     /// <https://streams.spec.whatwg.org/#readable-stream-pipe-to>
@@ -194,6 +195,10 @@ impl AbortSignal {
         algorithm: &AbortAlgorithm,
     ) {
         match algorithm {
+            AbortAlgorithm::Lock(manager, id) => {
+                rooted!(&in(cx) let reason = self.abort_reason.get());
+                manager.abort(cx, *id, reason.handle());
+            },
             AbortAlgorithm::StreamPiping(pipe) => {
                 rooted!(&in(cx) let mut reason = UndefinedValue());
                 reason.set(self.abort_reason.get());

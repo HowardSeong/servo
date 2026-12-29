@@ -15,6 +15,7 @@ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::utils::to_frozen_array;
 use crate::dom::navigator::hardware_concurrency;
+use crate::dom::lockmanager::LockManager;
 use crate::dom::navigatorinfo;
 use crate::dom::permissions::Permissions;
 use crate::dom::serviceworkercontainer::ServiceWorkerContainer;
@@ -27,6 +28,7 @@ use crate::dom::workerglobalscope::WorkerGlobalScope;
 #[dom_struct]
 pub(crate) struct WorkerNavigator {
     reflector_: Reflector,
+    locks: MutNullableDom<LockManager>,
     permissions: MutNullableDom<Permissions>,
     storage: MutNullableDom<StorageManager>,
     #[cfg(feature = "webgpu")]
@@ -35,9 +37,16 @@ pub(crate) struct WorkerNavigator {
 }
 
 impl WorkerNavigator {
+    pub(crate) fn release_locks(&self) {
+        if let Some(locks) = self.locks.get() {
+            locks.close();
+        }
+    }
+
     fn new_inherited() -> WorkerNavigator {
         WorkerNavigator {
             reflector_: Reflector::new(),
+            locks: Default::default(),
             permissions: Default::default(),
             storage: Default::default(),
             #[cfg(feature = "webgpu")]
@@ -52,6 +61,10 @@ impl WorkerNavigator {
 }
 
 impl WorkerNavigatorMethods<crate::DomTypeHolder> for WorkerNavigator {
+    fn Locks(&self, cx: &mut js::context::JSContext) -> DomRoot<LockManager> {
+        self.locks.or_init(|| LockManager::new(cx, &self.global()))
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-navigator-product>
     fn Product(&self) -> DOMString {
         navigatorinfo::Product()

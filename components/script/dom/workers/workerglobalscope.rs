@@ -562,6 +562,9 @@ impl WorkerGlobalScope {
 
     /// Clear various items when the worker event-loop shuts-down.
     pub(crate) fn clear_js_runtime(&self) {
+        if let Some(navigator) = self.navigator.get() {
+            navigator.release_locks();
+        }
         self.shared_worker_control.borrow_mut().take();
         self.upcast::<GlobalScope>()
             .remove_web_messaging_and_dedicated_workers_infra();

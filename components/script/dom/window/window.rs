@@ -592,6 +592,9 @@ impl Window {
     }
 
     fn clear_js_runtime_common(&self) {
+        if let Some(navigator) = self.navigator.get() {
+            navigator.release_locks();
+        }
         self.stop_geolocation_watches();
         self.as_global_scope()
             .remove_web_messaging_and_dedicated_workers_infra();
@@ -3790,6 +3793,9 @@ impl Window {
     }
 
     pub(crate) fn suspend(&self, cx: &mut JSContext) {
+        if let Some(navigator) = self.navigator.get() {
+            navigator.release_locks();
+        }
         // Suspend timer events.
         self.as_global_scope().suspend();
 

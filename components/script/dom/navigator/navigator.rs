@@ -52,6 +52,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::mediadevices::MediaDevices;
 use crate::dom::mediasession::MediaSession;
 use crate::dom::mimetypearray::MimeTypeArray;
+use crate::dom::lockmanager::LockManager;
 use crate::dom::navigatorinfo;
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
 use crate::dom::permissions::Permissions;
@@ -117,6 +118,7 @@ fn matches_web_plus_protocol(scheme: &str) -> bool {
 #[dom_struct]
 pub(crate) struct Navigator {
     reflector_: Reflector,
+    locks: MutNullableDom<LockManager>,
     #[cfg(feature = "bluetooth")]
     bluetooth: MutNullableDom<Bluetooth>,
     credentials: MutNullableDom<CredentialsContainer>,
@@ -145,9 +147,16 @@ pub(crate) struct Navigator {
 }
 
 impl Navigator {
+    pub(crate) fn release_locks(&self) {
+        if let Some(locks) = self.locks.get() {
+            locks.release_all();
+        }
+    }
+
     fn new_inherited() -> Navigator {
         Navigator {
             reflector_: Reflector::new(),
+            locks: Default::default(),
             #[cfg(feature = "bluetooth")]
             bluetooth: Default::default(),
             credentials: Default::default(),
@@ -306,6 +315,10 @@ impl Navigator {
 }
 
 impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
+    fn Locks(&self, cx: &mut js::context::JSContext) -> DomRoot<LockManager> {
+        self.locks.or_init(|| LockManager::new(cx, &self.global()))
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-navigator-product>
     fn Product(&self) -> DOMString {
         navigatorinfo::Product()
