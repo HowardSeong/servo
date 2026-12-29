@@ -514,6 +514,18 @@ impl Layout for LayoutThread {
         .unwrap_or_default()
     }
 
+    fn query_sticky_offset(&self, node: TrustedNodeAddress) -> LayoutVector2D {
+        use crate::dom::NodeExt;
+        with_layout_state(|| {
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            let tree = self.stacking_context_tree.borrow();
+            let scroll_tree = &tree.as_ref()?.paint_info.scroll_tree;
+            let id = node.with_fragments(|fragments| fragments.first()?.spatial_tree_node())?;
+            Some(scroll_tree.cumulative_sticky_offsets(id))
+        })
+        .unwrap_or_default()
+    }
+
     #[servo_tracing::instrument(skip_all)]
     fn query_scroll_container(
         &self,

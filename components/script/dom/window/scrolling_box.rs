@@ -45,23 +45,24 @@ pub(crate) enum ScrollingBoxAxis {
 pub(crate) enum ScrollRequirement {
     Always,
     IfNotVisible,
+    CenterIfOutside,
 }
 
 impl ScrollRequirement {
-    fn compute_need_scroll(
-        &self,
+    fn alignment(
+        self,
+        position: ScrollLogicalPosition,
         element_start: f32,
         element_end: f32,
         container_size: f32,
-    ) -> bool {
+    ) -> Option<ScrollLogicalPosition> {
+        let outside = element_end <= 0. || element_start >= container_size;
         match self {
-            ScrollRequirement::Always => true,
-            ScrollRequirement::IfNotVisible => {
-                let scrollport_start = 0.;
-                let scrollport_end = container_size;
-
-                element_end <= scrollport_start || element_start >= scrollport_end
-            },
+            Self::Always => Some(position),
+            Self::IfNotVisible => outside.then_some(position),
+            // Partly visible targets use the nearest edge on this axis.
+            Self::CenterIfOutside if outside => Some(ScrollLogicalPosition::Center),
+            Self::CenterIfOutside => Some(ScrollLogicalPosition::Nearest),
         }
     }
 }
@@ -212,6 +213,7 @@ impl ScrollingBox {
         cx: &mut JSContext,
         block: ScrollAxisState,
         inline: ScrollAxisState,
+        target: &Node,
         target_rect: Rect<Au, CSSPixel>,
     ) -> LayoutVector2D {
         let device_pixel_ratio = self.node().owner_window().device_pixel_ratio().get();
@@ -251,21 +253,78 @@ impl ScrollingBox {
                 (block, block_flipped, inline, inline_flipped)
             };
 
-        let size = self.size(cx);
+        // Scroll padding insets the scrollport, not the target. Its percentages
+        // resolve against the original size of the corresponding physical axis.
+        use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
+        let mut size = self.size(cx);
+        let mut start = adjusted_element_top_left;
+        let mut end = adjusted_element_bottom_right;
+        let style = match self.target() {
+            ScrollingBoxSource::Element(element) => element.style(cx),
+            ScrollingBoxSource::Viewport(document) => document
+                .GetDocumentElement()
+                .and_then(|root| root.style(cx)),
+        };
+        if let Some(style) = style {
+            let padding = style.get_padding();
+            let width = Au::from_f32_px(size.width);
+            let height = Au::from_f32_px(size.height);
+            let left = padding
+                .scroll_padding_left
+                .to_used_value(width)
+                .unwrap_or_default()
+                .to_f32_px();
+            let right = padding
+                .scroll_padding_right
+                .to_used_value(width)
+                .unwrap_or_default()
+                .to_f32_px();
+            let top = padding
+                .scroll_padding_top
+                .to_used_value(height)
+                .unwrap_or_default()
+                .to_f32_px();
+            let bottom = padding
+                .scroll_padding_bottom
+                .to_used_value(height)
+                .unwrap_or_default()
+                .to_f32_px();
+            if left != 0. || right != 0. || top != 0. || bottom != 0. {
+                // A stuck target (or its descendant) already sits on the sticky
+                // edge. Only inset axes that can move relative to this scroller.
+                let window = target.owner_window();
+                let layout = window.layout();
+                let mut sticky = layout.query_sticky_offset(target.to_trusted_node_address());
+                if let ScrollingBoxSource::Element(element) = self.target() {
+                    sticky -= layout
+                        .query_sticky_offset(element.upcast::<Node>().to_trusted_node_address());
+                }
+                if sticky.x == 0. {
+                    start.x -= left;
+                    end.x -= left;
+                    size.width = (size.width - left - right).max(0.);
+                }
+                if sticky.y == 0. {
+                    start.y -= top;
+                    end.y -= top;
+                    size.height = (size.height - top - bottom).max(0.);
+                }
+            }
+        }
         let current_scroll_position = self.scroll_position(cx);
         Vector2D::new(
             Self::calculate_scroll_position_one_axis(
                 x_scroll_axis_state,
-                adjusted_element_top_left.x,
-                adjusted_element_bottom_right.x,
+                start.x,
+                end.x,
                 size.width,
                 current_scroll_position.x,
                 x_flipped,
             ),
             Self::calculate_scroll_position_one_axis(
                 y_scroll_axis_state,
-                adjusted_element_top_left.y,
-                adjusted_element_bottom_right.y,
+                start.y,
+                end.y,
                 size.height,
                 current_scroll_position.y,
                 y_flipped,
@@ -282,16 +341,18 @@ impl ScrollingBox {
         current_scroll_offset: f32,
         flipped: bool,
     ) -> f32 {
-        if !state
-            .requirement
-            .compute_need_scroll(element_start, element_end, container_size)
-        {
+        let Some(position) = state.requirement.alignment(
+            state.position,
+            element_start,
+            element_end,
+            container_size,
+        ) else {
             return current_scroll_offset;
-        }
+        };
 
         let element_size = element_end - element_start;
         current_scroll_offset +
-            match (state.position, flipped) {
+            match (position, flipped) {
                 // Step 1 & 5: If inline is "start", then align element start edge with scrolling box start edge.
                 (ScrollLogicalPosition::Start, false) | (ScrollLogicalPosition::End, true) => {
                     element_start

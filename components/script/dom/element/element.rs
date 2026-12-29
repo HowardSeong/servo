@@ -1161,7 +1161,21 @@ impl Element {
         inner_target_rect: Option<Rect<Au, CSSPixel>>,
     ) {
         let get_target_rect = |cx: &mut JSContext| match inner_target_rect {
-            None => self.upcast::<Node>().border_box(cx).unwrap_or_default(),
+            None => {
+                let rect = self.upcast::<Node>().border_box(cx).unwrap_or_default();
+                let Some(style) = self.style(cx) else {
+                    return rect;
+                };
+                // The target's snap area extends the border box even when
+                // scroll snapping is disabled on its ancestors.
+                let margin = style.get_margin();
+                rect.outer_rect(euclid::SideOffsets2D::new(
+                    Au::from_f32_px(margin.scroll_margin_top.px()),
+                    Au::from_f32_px(margin.scroll_margin_right.px()),
+                    Au::from_f32_px(margin.scroll_margin_bottom.px()),
+                    Au::from_f32_px(margin.scroll_margin_left.px()),
+                ))
+            },
             Some(inner_target_rect) => inner_target_rect.translate(
                 self.upcast::<Node>()
                     .content_box(cx)
@@ -1174,6 +1188,8 @@ impl Element {
         // Step 1: For each ancestor element or viewport that establishes a scrolling box `scrolling
         // box`, in order of innermost to outermost scrolling box, run these substeps:
         let mut parent_scrolling_box = self.scrolling_box(cx, ScrollContainerQueryFlags::empty());
+        let mut original = get_target_rect(cx);
+        let mut visible_target = original;
         while let Some(scrolling_box) = parent_scrolling_box {
             parent_scrolling_box = scrolling_box.parent(cx);
 
@@ -1187,9 +1203,14 @@ impl Element {
             // determine the scroll-into-view position of `target` with `behavior` as the scroll
             // behavior, `block` as the block flow position, `inline` as the inline base direction
             // position and `scrolling box` as the scrolling box.
-            let target_rect = get_target_rect(cx);
-            let position =
-                scrolling_box.determine_scroll_into_view_position(cx, block, inline, target_rect);
+            let target_rect = visible_target;
+            let position = scrolling_box.determine_scroll_into_view_position(
+                cx,
+                block,
+                inline,
+                self.upcast(),
+                target_rect,
+            );
 
             // Step 1.3: If `position` is not the same as `scrolling box`’s current scroll position, or
             // `scrolling box` has an ongoing smooth scroll,
@@ -1219,6 +1240,19 @@ impl Element {
                     .is_shadow_including_inclusive_ancestor_of(container_node)
             }) {
                 return;
+            }
+
+            // Propagate only the part exposed by this scrollport. Each outer
+            // scroller moves the already clipped area as a unit.
+            if parent_scrolling_box.is_some() {
+                let after = get_target_rect(cx);
+                let moved = visible_target.translate(after.origin - original.origin);
+                visible_target = scrolling_box
+                    .node()
+                    .padding_box(cx)
+                    .and_then(|clip| moved.intersection(&clip))
+                    .unwrap_or(moved);
+                original = after;
             }
         }
 
@@ -4216,6 +4250,22 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         // "auto".
         let element_scroll_top = self.ScrollTop(cx) as f32;
         window.scroll_an_element(cx, self, x, element_scroll_top, behavior);
+    }
+
+    fn ScrollIntoViewIfNeeded(&self, cx: &mut JSContext, center_if_needed: bool) {
+        use crate::dom::window::scrolling_box::ScrollRequirement;
+        if !self.has_css_layout_box_deprecated(cx) {
+            return;
+        }
+        let axis = ScrollAxisState {
+            position: ScrollLogicalPosition::Nearest,
+            requirement: if center_if_needed {
+                ScrollRequirement::CenterIfOutside
+            } else {
+                ScrollRequirement::Always
+            },
+        };
+        self.scroll_into_view_with_options(cx, ScrollBehavior::Auto, axis, axis, None, None);
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollintoview>

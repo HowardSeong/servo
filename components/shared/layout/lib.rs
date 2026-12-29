@@ -393,6 +393,9 @@ pub trait Layout {
     fn query_current_css_zoom(&self, node: TrustedNodeAddress) -> f32;
     fn query_element_inner_outer_text(&self, node: TrustedNodeAddress) -> String;
     fn query_offset_parent(&self, node: TrustedNodeAddress) -> OffsetParentResponse;
+
+    /// Displacement contributed by sticky boxes through the target's ancestors.
+    fn query_sticky_offset(&self, node: TrustedNodeAddress) -> LayoutVector2D;
     /// Query the scroll container for the given node. If node is `None`, the scroll container for
     /// the viewport is returned.
     fn query_scroll_container(
