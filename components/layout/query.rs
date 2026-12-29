@@ -984,7 +984,7 @@ pub fn get_the_text_steps(node: ServoLayoutNode<'_>) -> String {
     let mut state = Default::default();
     for child in node.dom_children() {
         // Step 1: Let current be the list resulting in running the rendered text collection steps with node.
-        let mut current = rendered_text_collection_steps(child, &mut state);
+        let mut current = rendered_text_collection_steps(child, &mut state, TextContext::Html);
         // Step 2: For each item item in current, append item to results.
         results.append(&mut current);
     }
@@ -1058,11 +1058,21 @@ impl Default for RenderedTextCollectionState {
     }
 }
 
+// Inline SVG is painted as a single replaced box. Walk its text-bearing
+// elements explicitly, without collecting indentation, titles or definitions.
+#[derive(Clone, Copy, PartialEq)]
+enum TextContext {
+    Html,
+    SvgContainer,
+    SvgText,
+}
+
 /// <https://html.spec.whatwg.org/multipage/#rendered-text-collection-steps>
 #[expect(unsafe_code)]
 fn rendered_text_collection_steps(
     node: ServoLayoutNode<'_>,
     state: &mut RenderedTextCollectionState,
+    context: TextContext,
 ) -> Vec<InnerOrOuterTextItem> {
     // Step 1. Let items be the result of running the rendered text collection
     // steps with each child node of node in tree order,
@@ -1074,6 +1084,9 @@ fn rendered_text_collection_steps(
 
     match node.type_id() {
         Some(LayoutNodeType::Text) => {
+            if context == TextContext::SvgContainer {
+                return items;
+            }
             if let Some(parent_node) = unsafe { node.dangerous_dom_parent() } {
                 match parent_node.type_id() {
                     // Any text contained in these elements must be ignored.
@@ -1167,8 +1180,10 @@ fn rendered_text_collection_steps(
                 let text_content = node.text_content();
 
                 let white_space_collapse = style.get_white_space_collapse();
-                let preserve_whitespace =
-                    white_space_collapse == &WhiteSpaceCollapseValue::Preserve;
+                let preserve_whitespace = matches!(
+                    white_space_collapse,
+                    WhiteSpaceCollapseValue::Preserve | WhiteSpaceCollapseValue::BreakSpaces
+                );
                 let is_inline = matches!(
                     display,
                     Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
@@ -1200,8 +1215,11 @@ fn rendered_text_collection_steps(
                     transformed_text.extend(iteration.characters());
                 }
 
-                let is_preformatted_element =
-                    white_space_collapse == &WhiteSpaceCollapseValue::Preserve;
+                // pre-line collapses spaces, but preserves segment breaks
+                // even at the end of a text node (including before a br).
+                let preserve_trailing = preserve_whitespace ||
+                    (white_space_collapse == &WhiteSpaceCollapseValue::PreserveBreaks &&
+                        transformed_text.ends_with('\n'));
 
                 let is_final_character_whitespace = transformed_text
                     .chars()
@@ -1225,7 +1243,7 @@ fn rendered_text_collection_steps(
                 if !transformed_text.is_empty() {
                     // Here we decide whether to keep or truncate the final white
                     // space character, if there is one.
-                    if is_final_character_whitespace && !is_preformatted_element {
+                    if is_final_character_whitespace && !preserve_trailing {
                         state.may_start_with_whitespace = false;
                         state.did_truncate_trailing_white_space = true;
                         transformed_text.pop();
@@ -1264,6 +1282,26 @@ fn rendered_text_collection_steps(
             let Some(style) = element_data.styles.get_primary() else {
                 return items;
             };
+            let svg_root = matches!(
+                node.type_id(),
+                Some(LayoutNodeType::Element(LayoutElementType::SVGSVGElement))
+            );
+            if (svg_root || context != TextContext::Html) && style.get_box().display == Display::None {
+                return items;
+            }
+            let context = if svg_root {
+                TextContext::SvgContainer
+            } else if context != TextContext::Html {
+                match (&**element.local_name(), context) {
+                    ("text", TextContext::SvgContainer) => TextContext::SvgText,
+                    ("tspan" | "textPath", TextContext::SvgText) => TextContext::SvgText,
+                    ("foreignObject", TextContext::SvgContainer) => TextContext::Html,
+                    ("g" | "switch", TextContext::SvgContainer) | ("a", _) => context,
+                    _ => return items,
+                }
+            } else {
+                TextContext::Html
+            };
             let inherited_box = style.get_inherited_box();
 
             if inherited_box.visibility != Visibility::Visible {
@@ -1271,7 +1309,7 @@ fn rendered_text_collection_steps(
                 // skipping all other processing.
                 // We can't just stop here since a child can override a parents visibility.
                 for child in node.dom_children() {
-                    items.append(&mut rendered_text_collection_steps(child, state));
+                    items.append(&mut rendered_text_collection_steps(child, state, context));
                 }
                 return items;
             }
@@ -1393,7 +1431,7 @@ fn rendered_text_collection_steps(
                     // Now we can finally iterate over all children, appending whatever
                     // they produce to items.
                     for child in node.dom_children() {
-                        items.append(&mut rendered_text_collection_steps(child, state));
+                        items.append(&mut rendered_text_collection_steps(child, state, context));
                     }
                 },
             }
