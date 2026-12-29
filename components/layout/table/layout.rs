@@ -709,7 +709,13 @@ impl<'a> TableLayout<'a> {
             grid_min_max
         );
 
-        let inline_border_spacing = self.table.total_border_spacing().inline;
+        // Intrinsic contributions include both outer gaps even when there
+        // are no columns. Actual grid distribution still has no tracks.
+        let inline_border_spacing = if self.columns.is_empty() {
+            self.table.border_spacing().inline * 2
+        } else {
+            self.table.total_border_spacing().inline
+        };
         grid_min_max.min_content += inline_border_spacing;
         grid_min_max.max_content += inline_border_spacing;
         grid_min_max
@@ -2793,8 +2799,23 @@ impl ComputeInlineContentSizes for Table {
                 layout.pbm.padding_border_sums.inline,
         );
 
+        let mut sizes = grid_content_sizes.max(caption_content_sizes);
+        // During intrinsic sizing the containing block does not yet supply a
+        // percentage basis. A fixed-layout percentage table should still let
+        // a shrink-to-fit ancestor expand to the available width. Keep this
+        // finite, as in Blink's TableLayoutAlgorithm::ComputeMinMaxSizes.
+        if layout.is_in_fixed_mode &&
+            self.style
+                .box_size(self.style.writing_mode)
+                .inline
+                .to_numeric()
+                .is_some_and(|size| size.has_percentage())
+        {
+            sizes.max_content.max_assign(Au::from_px(500_000));
+        }
+
         InlineContentSizesResult {
-            sizes: grid_content_sizes.max(caption_content_sizes),
+            sizes,
             depends_on_block_constraints: false,
         }
     }
