@@ -734,6 +734,30 @@ impl ScrollTree {
         Default::default()
     }
 
+    /// Collect sticky frames from the subject towards its nearest scroller.
+    /// Express each frame in scrollport coordinates, before applying scroll
+    /// or sticky translations, even across intermediate reference frames.
+    pub fn timeline_sticky_frames(&self, node_id: ScrollTreeNodeId) -> Vec<StickyNodeInfo> {
+        let mut frames = Vec::new();
+        let mut current = self.get_node(node_id);
+        while let Some(parent) = current.parent {
+            match &current.info {
+                SpatialTreeNodeInfo::Scroll(_) => break,
+                SpatialTreeNodeInfo::Sticky(info) => {
+                    let port = self
+                        .cumulative_node_transform(parent)
+                        .nearest_scrolling_ancestor_viewport;
+                    let mut frame = info.clone();
+                    frame.frame_rect = frame.frame_rect.translate(-port.min.to_vector());
+                    frames.push(frame);
+                },
+                SpatialTreeNodeInfo::ReferenceFrame(_) => {},
+            }
+            current = self.get_node(parent);
+        }
+        frames
+    }
+
     /// Find the cumulative offsets of sticky positioned boxes from the given node up to
     /// the root.
     pub fn cumulative_sticky_offsets(&self, node_id: ScrollTreeNodeId) -> LayoutVector2D {

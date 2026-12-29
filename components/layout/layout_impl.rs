@@ -423,6 +423,36 @@ impl Layout for LayoutThread {
         })
     }
 
+    fn query_timeline_box(
+        &self,
+        node: TrustedNodeAddress,
+        pseudo: Option<PseudoElement>,
+        area: BoxAreaType,
+    ) -> Option<layout_api::TimelineBox> {
+        with_layout_state(|| {
+            let tree = self.stacking_context_tree.borrow();
+            let tree = tree.as_ref()?;
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            let (rect, spatial) = if pseudo.is_some() {
+                let fragments = node.fragments_for_pseudo(pseudo);
+                let rect = fragments
+                    .iter()
+                    .filter_map(|fragment| fragment.cumulative_box_area_rect(area, self.into()))
+                    .reduce(|a, b| a.union(&b))?;
+                (rect, fragments.first()?.spatial_tree_node())
+            } else {
+                let rect =
+                    process_box_area_request(self, tree, node, area, BoxAreaInclusion::Inlines)?;
+                let spatial = node.with_fragments(|fragments| fragments.first()?.spatial_tree_node());
+                (rect, spatial)
+            };
+            let sticky = spatial
+                .map(|id| tree.paint_info.scroll_tree.timeline_sticky_frames(id))
+                .unwrap_or_default();
+            Some(layout_api::TimelineBox { rect, sticky })
+        })
+    }
+
     /// Return the union of this node's areas in the coordinate space of the Document. This is used
     /// to implement `getBoundingClientRect()` and support many other API where the such query is
     /// required.

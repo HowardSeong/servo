@@ -1345,6 +1345,15 @@ impl Element {
             .map(|data| data.element_data.borrow().styles.primary().clone())
     }
 
+    pub(crate) fn pseudo_style_without_reflow(
+        &self,
+        pseudo: style::selector_parser::PseudoElement,
+    ) -> Option<ServoArc<ComputedValues>> {
+        let data = self.style_data.borrow();
+        let element = data.as_ref()?.element_data.borrow();
+        element.styles.pseudos.get(&pseudo).cloned()
+    }
+
     pub(crate) fn is_styled(&self) -> bool {
         self.style_data.borrow().is_some()
     }

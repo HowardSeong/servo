@@ -2,18 +2,22 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::ScrollTimelineBinding::ScrollTimelineMethods;
 use crate::dom::bindings::reflector::DomGlobal;
+use crate::dom::node::NodeTraits;
 use app_units::Au;
 use cssparser::Parser;
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::gc::HandleObject;
+use layout_api::BoxAreaType;
 use script_bindings::codegen::GenericBindings::ScrollTimelineBinding::ScrollAxis;
 use script_bindings::codegen::GenericBindings::ViewTimelineBinding::ViewTimelineOptions;
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use style::animation::AttachmentRange;
 use style::parser::Parse;
+use style::selector_parser::PseudoElement;
 use style::stylesheets::CssRuleType;
 use style::values::specified::animation::TimelineRangeName;
 use style::values::{computed, specified};
@@ -35,35 +39,41 @@ use crate::dom::types::{CSSNumericValue, CSSUnitValue, Element, Node, ScrollTime
 
 pub(crate) type Insets = [Option<computed::LengthPercentage>; 2];
 
+#[derive(PartialEq)]
+pub(crate) struct ViewOptions {
+    pub insets: Insets,
+    pub pseudo: Option<PseudoElement>,
+}
+
 #[dom_struct]
 pub(crate) struct ViewTimeline {
     timeline: ScrollTimeline,
     subject: Option<Dom<Element>>,
     #[no_trace]
     #[ignore_malloc_size_of = "Stylo length values"]
-    insets: Insets,
+    options: ViewOptions,
 }
 
 pub(crate) struct ViewGeometry {
     pub offset: f64,
     pub start: f64,
     pub end: f64,
-    subject_size: f64,
+    contain_start: f64,
+    contain_end: f64,
+    entry_crossing_end: f64,
+    exit_crossing_start: f64,
 }
 
 impl ViewGeometry {
     fn interval(&self, name: TimelineRangeName) -> (f64, f64) {
         use TimelineRangeName::*;
         let cover = self.end - self.start;
-        let port = cover - self.subject_size;
-        let first = port.min(self.subject_size);
-        let last = port.max(self.subject_size);
         match name {
-            Contain => (first, last),
-            Entry => (0., first),
-            Exit => (last, cover),
-            EntryCrossing => (0., self.subject_size),
-            ExitCrossing => (port, cover),
+            Contain => (self.contain_start, self.contain_end),
+            Entry => (0., self.contain_start),
+            Exit => (self.contain_end, cover),
+            EntryCrossing => (0., self.entry_crossing_end),
+            ExitCrossing => (self.exit_crossing_start, cover),
             _ => (0., cover),
         }
     }
@@ -140,34 +150,46 @@ impl ViewTimeline {
         proto: Option<HandleObject>,
         subject: Option<Dom<Element>>,
         axis: ScrollAxis,
-        insets: Insets,
+        options: ViewOptions,
     ) -> DomRoot<Self> {
         reflect_dom_object_with_proto(
             cx,
             Box::new(Self {
                 timeline: ScrollTimeline::new_inherited(None, axis),
                 subject,
-                insets,
+                options,
             }),
             window,
             proto,
         )
     }
 
-    pub(crate) fn matches(&self, subject: &Element, axis: ScrollAxis, insets: &Insets) -> bool {
+    pub(crate) fn matches(
+        &self,
+        subject: &Element,
+        axis: ScrollAxis,
+        options: &ViewOptions,
+    ) -> bool {
         self.subject.as_deref() == Some(subject)
             && self.timeline.Axis() == axis
-            && &self.insets == insets
+            && &self.options == options
     }
 
     pub(crate) fn source(&self, cx: &mut JSContext) -> Option<DomRoot<Element>> {
-        Self::source_for(cx, self.subject.as_deref()?)
+        Self::source_for(cx, self.subject.as_deref()?, self.options.pseudo)
     }
-    fn source_for(cx: &mut JSContext, subject: &Element) -> Option<DomRoot<Element>> {
+    fn source_for(
+        cx: &mut JSContext,
+        subject: &Element,
+        pseudo: Option<PseudoElement>,
+    ) -> Option<DomRoot<Element>> {
         subject.style(cx)?;
         let node = subject.upcast::<Node>();
         if !node.is_connected() || node.border_box_without_reflow().is_none() {
             return None;
+        }
+        if pseudo.is_some() && subject.establishes_scroll_container_without_reflow() {
+            return Some(DomRoot::from_ref(subject));
         }
         std::iter::successors(node.containing_block_node_without_reflow(), |ancestor| {
             ancestor.containing_block_node_without_reflow()
@@ -182,7 +204,7 @@ impl ViewTimeline {
             cx,
             self.subject.as_deref()?,
             self.timeline.Axis(),
-            &self.insets,
+            &self.options,
         )
     }
 
@@ -190,9 +212,9 @@ impl ViewTimeline {
         cx: &mut JSContext,
         subject: &Element,
         axis: ScrollAxis,
-        insets: &Insets,
+        options: &ViewOptions,
     ) -> Option<ViewGeometry> {
-        let source = Self::source_for(cx, subject)?;
+        let source = Self::source_for(cx, subject, options.pseudo)?;
         let node = source.upcast::<Node>();
         let root = node.owner_doc().GetScrollingElement(cx).as_deref() == Some(&*source);
         let style = source.style_without_reflow()?;
@@ -212,7 +234,13 @@ impl ViewTimeline {
         } else {
             mode.is_vertical() && !mode.is_inline_tb()
         };
-        let rect = subject.upcast::<Node>().border_box(cx)?;
+        let window = node.owner_window();
+        let subject_box = window.timeline_box_after_reflow(
+            subject.upcast(),
+            options.pseudo,
+            BoxAreaType::Border,
+        )?;
+        let rect = subject_box.rect;
         let (origin, size) = if horizontal {
             (rect.origin.x, rect.size.width)
         } else {
@@ -228,7 +256,9 @@ impl ViewTimeline {
                 }),
             )
         } else {
-            let port = node.padding_box(cx)?;
+            let port = window
+                .timeline_box_after_reflow(node, None, BoxAreaType::Padding)?
+                .rect;
             if horizontal {
                 (port.origin.x, port.size.width)
             } else {
@@ -251,7 +281,7 @@ impl ViewTimeline {
             defaults.swap(0, 1)
         }
         let inset = |index: usize| {
-            insets[index]
+            options.insets[index]
                 .as_ref()
                 .map(|value| value.to_used_value(port_size))
                 .or_else(|| defaults[index].to_used_value(port_size))
@@ -263,14 +293,95 @@ impl ViewTimeline {
         } else {
             origin - port_start
         };
-        let position = position.to_f64_px() + offset;
-        let start = position - port_size.to_f64_px() + inset(1);
-        let end = position + size.to_f64_px() - inset(0);
+        let start = position.to_f64_px() - port_size.to_f64_px() + inset(1);
+        let end = (position + size).to_f64_px() - inset(0);
+        let entry_end = start + size.to_f64_px();
+        let exit_start = end - size.to_f64_px();
+
+        // Invert sticky positioning from the innermost frame outward. A
+        // coincident edge can stay there for an interval of scroll offsets.
+        // Containment uses the outer endpoints, crossing uses the inner ones.
+        // A block inside a split inline can be attached to an empty line
+        // fragment. Its border box still occupies room in the containing block.
+        let split_inline = !subject_box.sticky.is_empty()
+            && options.pseudo.is_none()
+            && subject
+                .upcast::<Node>()
+                .GetParentElement()
+                .and_then(|parent| parent.style_without_reflow())
+                .is_some_and(|style| {
+                    style.get_box().display.is_inline_flow()
+                        && style.get_box().position == style::computed_values::position::T::Sticky
+                });
+        let crossing = |mut distance: f64, latest: bool| {
+            for (index, frame) in subject_box.sticky.iter().enumerate() {
+                let (near, far, low, high, bounds) = if horizontal {
+                    (
+                        frame.frame_rect.min.x,
+                        frame.frame_rect.max.x,
+                        frame.margins.left,
+                        frame.margins.right,
+                        &frame.horizontal_offset_bounds,
+                    )
+                } else {
+                    (
+                        frame.frame_rect.min.y,
+                        frame.frame_rect.max.y,
+                        frame.margins.top,
+                        frame.margins.bottom,
+                        &frame.vertical_offset_bounds,
+                    )
+                };
+                let port = port_size.to_f64_px();
+                let (start_edge, end_edge, start_inset, end_inset, min, max) = if reverse {
+                    (
+                        port - f64::from(far),
+                        port - f64::from(near),
+                        high,
+                        low,
+                        -bounds.max,
+                        -bounds.min,
+                    )
+                } else {
+                    (
+                        f64::from(near),
+                        f64::from(far),
+                        low,
+                        high,
+                        bounds.min,
+                        bounds.max,
+                    )
+                };
+                let (min, max) = if split_inline && index == 0 && near == far {
+                    let before = (start_edge - position.to_f64_px()).max(0.) as f32;
+                    let after = ((position + size).to_f64_px() - end_edge).max(0.) as f32;
+                    ((min + before).min(0.), (max - after).max(0.))
+                } else {
+                    (min, max)
+                };
+                if start_inset.is_some_and(|inset| {
+                    let stop = start_edge - f64::from(inset);
+                    distance > stop || (latest && distance == stop)
+                }) {
+                    distance += f64::from(max);
+                } else if end_inset.is_some_and(|inset| {
+                    let stop = end_edge - port + f64::from(inset);
+                    distance < stop || (!latest && distance == stop)
+                }) {
+                    distance += f64::from(min);
+                }
+            }
+            distance
+        };
+        let start = crossing(start, false);
         Some(ViewGeometry {
             offset,
             start,
-            end,
-            subject_size: size.to_f64_px(),
+            end: crossing(end, true),
+            contain_start: crossing(entry_end.min(exit_start), false) - start,
+            contain_end: crossing(entry_end.max(exit_start), true) - start,
+            entry_crossing_end: crossing(entry_end, false) - start,
+            exit_crossing_start: crossing(exit_start, true) - start,
         })
     }
 
@@ -299,7 +410,10 @@ impl ViewTimelineMethods<crate::DomTypeHolder> for ViewTimeline {
             proto,
             options.subject.clone(),
             options.axis,
-            insets,
+            ViewOptions {
+                insets,
+                pseudo: None,
+            },
         ))
     }
     fn GetCurrentTime(

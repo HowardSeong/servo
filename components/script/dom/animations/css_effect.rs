@@ -128,6 +128,53 @@ fn snapshot(owner: &Element) -> Vec<CssEffect> {
 }
 
 impl Animation {
+    fn set_css_range(&self, mut range: style::animation::AttachmentRange) {
+        let mut current = self.attachment_range.borrow_mut();
+        if let Some(previous) = current.as_ref() {
+            if self.ignore_css_range_start.get() {
+                range.start = previous.start.clone();
+            }
+            if self.ignore_css_range_end.get() {
+                range.end = previous.end.clone();
+            }
+        }
+        *current = Some(range);
+    }
+
+    /// Script playback control takes sampling out of the CSS cascade, but the
+    /// range still tracks style unless both boundaries were set by script.
+    /// Avoid rebuilding keyframes or reflecting other animations every tick.
+    pub(super) fn refresh_controlled_range(&self, cx: &mut JSContext) {
+        if !self.css_controlled.get()
+            || (self.ignore_css_range_start.get() && self.ignore_css_range_end.get())
+        {
+            return;
+        }
+        let (Some(id), Some(owner)) = (self.css_id.get(), self.css_owner.get()) else {
+            return;
+        };
+        owner.style(cx);
+        let node = owner.upcast::<Node>();
+        let sets = node.owner_doc().animation_manager().sets();
+        let sets = sets.sets.read();
+        for pseudo in [
+            None,
+            Some(PseudoElement::Marker),
+            Some(PseudoElement::Before),
+            Some(PseudoElement::After),
+        ] {
+            let key = AnimationSetKey::new(node.to_opaque(), pseudo);
+            if let Some(animation) = sets.get(&key).and_then(|set| {
+                set.animations
+                    .iter()
+                    .find(|a| a.script_id == id && a.state != AnimationState::Canceled)
+            }) {
+                self.set_css_range(animation.attachment_range.clone());
+                break;
+            }
+        }
+    }
+
     pub(crate) fn sync_css(cx: &mut JSContext, owner: &Element) {
         let effects = snapshot(owner);
         let mut old: Vec<_> = owner
@@ -168,23 +215,14 @@ impl Animation {
                     animation
                 };
             animation.css_index.set(index);
-            if let Some(mut range) = css.attachment_range {
-                let mut current = animation.attachment_range.borrow_mut();
-                if let Some(previous) = current.as_ref() {
-                    if animation.ignore_css_range_start.get() {
-                        range.start = previous.start.clone();
-                    }
-                    if animation.ignore_css_range_end.get() {
-                        range.end = previous.end.clone();
-                    }
-                }
-                *current = Some(range);
+            if let Some(range) = css.attachment_range {
+                animation.set_css_range(range);
             }
             let paused = css.paused.is_some();
             if !animation.ignore_css_timeline.get() {
                 if !css.timeline.is_auto() {
                     if let Some((source, axis, insets)) =
-                        crate::dom::scrolltimeline::resolve(cx, owner, &css.timeline)
+                        crate::dom::scrolltimeline::resolve(cx, owner, &css.timeline, css.pseudo)
                     {
                         if !animation
                             .timeline

@@ -401,6 +401,13 @@ pub trait Layout {
         area: BoxAreaType,
         exclude_transform_and_inline: bool,
     ) -> Option<Rect<Au, CSSPixel>>;
+    fn query_timeline_box(
+        &self,
+        node: TrustedNodeAddress,
+        pseudo: Option<PseudoElement>,
+        area: BoxAreaType,
+    ) -> Option<TimelineBox>;
+
     fn query_content_transform(
         &self,
         node: TrustedNodeAddress,
@@ -529,6 +536,12 @@ pub trait ScriptThreadFactory {
         image_cache_factory: Arc<dyn ImageCacheFactory>,
         background_hang_monitor_register: Box<dyn BackgroundHangMonitorRegister>,
     ) -> JoinHandle<()>;
+}
+
+/// Static document geometry for scroll-driven animations, including inline fragments.
+pub struct TimelineBox {
+    pub rect: Rect<Au, CSSPixel>,
+    pub sticky: Vec<paint_api::display_list::StickyNodeInfo>,
 }
 
 /// Type of the area of CSS box for query.

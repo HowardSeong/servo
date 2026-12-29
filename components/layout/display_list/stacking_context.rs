@@ -1330,14 +1330,17 @@ impl BoxFragment {
             },
             _ => containing_block_rect,
         };
-        // Signed distance between each side of the border box to the corresponding side of the
-        // containing block. Note that |border_rect| is already in the coordinate system of the
-        // containing block.
+        // Anonymous block wrappers can preserve the ancestor scroll frame
+        // while changing the containing block origin. Compare both rectangles
+        // in the same space so that the wrapper offset is counted only once.
+        let relative_border = border_rect.translate(
+            containing_block_rect.origin - sticky_offset_boundary.origin,
+        );
         let distance_from_border_box_to_cb = PhysicalSides::new(
-            border_rect.min_y(),
-            sticky_offset_boundary.width() - border_rect.max_x(),
-            sticky_offset_boundary.height() - border_rect.max_y(),
-            border_rect.min_x(),
+            relative_border.min_y(),
+            sticky_offset_boundary.width() - relative_border.max_x(),
+            sticky_offset_boundary.height() - relative_border.max_y(),
+            relative_border.min_x(),
         );
         // Shrinks the signed distance by the margin, producing a limit on how much we can shift
         // the sticky positioned box without forcing the margin to move outside of the containing

@@ -474,6 +474,9 @@ impl Animation {
     }
     pub(crate) fn tick(&self, cx: &mut JSContext) {
         self.tick_frame.set(None);
+        if self.uses_scroll_clock() {
+            self.refresh_controlled_range(cx);
+        }
         self.sample_clock(cx);
         if self.uses_scroll_clock() {
             // Scroll can return inside the active interval after finishing.

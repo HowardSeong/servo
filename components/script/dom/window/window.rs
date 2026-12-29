@@ -3296,6 +3296,17 @@ impl Window {
         self.box_area_query_without_reflow(node, area, exclude_transform_and_inline)
     }
 
+    pub(crate) fn timeline_box_after_reflow(
+        &self,
+        node: &Node,
+        pseudo: Option<PseudoElement>,
+        area: BoxAreaType,
+    ) -> Option<layout_api::TimelineBox> {
+        let layout = self.layout.borrow();
+        layout.ensure_stacking_context_tree(self.viewport_details.get());
+        layout.query_timeline_box(node.to_trusted_node_address(), pseudo, area)
+    }
+
     pub(crate) fn content_transform_after_reflow(
         &self,
         node: &Node,

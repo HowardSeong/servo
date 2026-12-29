@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use crate::dom::viewtimeline::{Insets, ViewGeometry, ViewTimeline};
+use crate::dom::viewtimeline::{Insets, ViewGeometry, ViewOptions, ViewTimeline};
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::gc::HandleObject;
@@ -12,6 +12,7 @@ use script_bindings::codegen::GenericBindings::ScrollTimelineBinding::{
 use script_bindings::inheritance::Castable;
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use script_bindings::root::{Dom, DomRoot};
+use style::selector_parser::PseudoElement;
 use style::values::computed::{AnimationTimeline as CssTimeline, ScrollAxis as Axis, TimelineName};
 use style::values::computed::{LengthPercentageOrAuto, ViewTimelineInset};
 use style::values::specified::animation::Scroller;
@@ -38,15 +39,23 @@ fn css_insets(inset: ViewTimelineInset) -> Insets {
     })
 }
 
-fn named_axis(element: &Element, name: &TimelineName) -> Option<(Axis, Option<Insets>)> {
-    let style = element.style_without_reflow()?;
+fn named_axis(
+    element: &Element,
+    name: &TimelineName,
+    pseudo: Option<PseudoElement>,
+) -> Option<(Axis, Option<ViewOptions>)> {
+    let style = match pseudo {
+        Some(pseudo) => element.pseudo_style_without_reflow(pseudo)?,
+        None => element.style_without_reflow()?,
+    };
     let ui = style.get_ui();
-    if let Some(index) = ui
-        .scroll_timeline_name_iter()
-        .enumerate()
-        .filter(|(_, candidate)| candidate.value == name.value)
-        .map(|(index, _)| index)
-        .last()
+    if pseudo.is_none()
+        && let Some(index) = ui
+            .scroll_timeline_name_iter()
+            .enumerate()
+            .filter(|(_, candidate)| candidate.value == name.value)
+            .map(|(index, _)| index)
+            .last()
     {
         return Some((ui.scroll_timeline_axis_mod(index), None));
     }
@@ -58,7 +67,10 @@ fn named_axis(element: &Element, name: &TimelineName) -> Option<(Axis, Option<In
         .last()?;
     Some((
         ui.view_timeline_axis_mod(index),
-        Some(css_insets(ui.view_timeline_inset_mod(index))),
+        Some(ViewOptions {
+            insets: css_insets(ui.view_timeline_inset_mod(index)),
+            pseudo,
+        }),
     ))
 }
 
@@ -75,7 +87,7 @@ fn scopes_name(element: &Element, name: &TimelineName) -> bool {
 fn resolve_name(
     element: &Element,
     name: &TimelineName,
-) -> Option<(DomRoot<Element>, (Axis, Option<Insets>))> {
+) -> Option<(DomRoot<Element>, (Axis, Option<ViewOptions>))> {
     if name.value.is_none() {
         return None;
     }
@@ -86,7 +98,7 @@ fn resolve_name(
     {
         if let Some(ancestor) = node.downcast::<Element>() {
             // Prefer an ancestor declaration even if more sources exist in the scope.
-            if let Some(axis) = named_axis(ancestor, name) {
+            if let Some(axis) = named_axis(ancestor, name, None) {
                 return Some((DomRoot::from_ref(ancestor), axis));
             }
             if scopes_name(ancestor, name) {
@@ -118,7 +130,15 @@ fn resolve_name(
                 descendants.next_skipping_children();
                 continue;
             }
-            if let Some(axis) = named_axis(candidate, name) {
+            for pseudo in [
+                None,
+                Some(PseudoElement::Before),
+                Some(PseudoElement::After),
+                Some(PseudoElement::Marker),
+            ] {
+                let Some(axis) = named_axis(candidate, name, pseudo) else {
+                    continue;
+                };
                 if found.is_some() {
                     return None;
                 }
@@ -134,7 +154,8 @@ pub(crate) fn resolve(
     cx: &mut JSContext,
     owner: &Element,
     timeline: &CssTimeline,
-) -> Option<(DomRoot<Element>, ScrollAxis, Option<Insets>)> {
+    pseudo: Option<PseudoElement>,
+) -> Option<(DomRoot<Element>, ScrollAxis, Option<ViewOptions>)> {
     let node = owner.upcast::<Node>();
     let (source, (axis, insets)) = match timeline {
         CssTimeline::Timeline(name) => resolve_name(owner, name)?,
@@ -157,7 +178,13 @@ pub(crate) fn resolve(
         },
         CssTimeline::View(function) => (
             DomRoot::from_ref(owner),
-            (function.axis, Some(css_insets(function.inset.clone()))),
+            (
+                function.axis,
+                Some(ViewOptions {
+                    insets: css_insets(function.inset.clone()),
+                    pseudo,
+                }),
+            ),
         ),
         _ => return None,
     };

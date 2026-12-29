@@ -186,7 +186,7 @@ impl AnimationManager {
             let position = match &timeline {
                 AnimationTimeline::Timeline(name) if name.value.is_none() => Some(0.),
                 _ => {
-                    resolve(cx, owner, &timeline).and_then(|(source, axis, insets)| match insets {
+                    resolve(cx, owner, &timeline, key.pseudo_element).and_then(|(source, axis, insets)| match insets {
                         Some(values) => {
                             let view = crate::dom::types::ViewTimeline::measure_for(
                                 cx, &source, axis, &values,
