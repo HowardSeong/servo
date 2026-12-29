@@ -132,6 +132,52 @@ impl InputStep {
         }
     }
 
+    fn mismatch(&self, value: f64) -> bool {
+        let position = self.position(value);
+        if self.tolerance != 0.0 && position.abs() >= (1_u64 << 28) as f64 {
+            // At large offsets binary division can lose the fractional part
+            // of a step. Beyond 2^53 even adjacent indices are indistinguishable.
+            if position.abs() >= (1_u64 << 53) as f64 {
+                return false;
+            }
+            if let Some(distance) = self.decimal_step_distance(value) {
+                return distance > self.tolerance;
+            }
+        }
+        position.fract() != 0.0
+    }
+
+    /// Compare the shortest decimal representations on a common integer scale.
+    /// Fall back to floating-point arithmetic for widely separated exponents.
+    fn decimal_step_distance(&self, value: f64) -> Option<f64> {
+        let decimal = |number: f64| {
+            let text = format!("{number:e}");
+            let (digits, exponent) = text.split_once('e')?;
+            let places = digits.split_once('.').map_or(0, |(_, tail)| tail.len());
+            let coefficient = digits.replace('.', "").parse::<i128>().ok()?;
+            Some((coefficient, exponent.parse::<i32>().ok()? - places as i32))
+        };
+        let value = decimal(value)?;
+        let base = decimal(self.base)?;
+        let step = decimal(self.step)?;
+        let scale = [value, base, step]
+            .into_iter()
+            .filter(|(n, _)| *n != 0)
+            .map(|(_, e)| e)
+            .min()?;
+        let scaled = |(n, exponent): (i128, i32)| {
+            if n == 0 {
+                return Some(0);
+            }
+            n.checked_mul(10_i128.checked_pow((exponent - scale) as u32)?)
+        };
+        let unit = scaled(step)?;
+        let remainder = scaled(value)?
+            .checked_sub(scaled(base)?)?
+            .checked_rem_euclid(unit)?;
+        Some(remainder.min(unit - remainder) as f64 / unit as f64)
+    }
+
     pub(crate) fn value_at(&self, index: f64) -> f64 {
         let value = index.mul_add(self.step, self.base);
         if value.fract() == 0.0 || !value.is_finite() {
@@ -949,7 +995,7 @@ impl HTMLInputElement {
 
         // https://html.spec.whatwg.org/multipage/#the-step-attribute%3Asuffering-from-a-step-mismatch
         if let Some(grid) = self.input_step()
-            && grid.position(value_as_number).fract() != 0.0
+            && grid.mismatch(value_as_number)
         {
             failed_flags.insert(ValidationFlags::STEP_MISMATCH);
         }
@@ -1413,9 +1459,12 @@ impl HTMLInputElementMethods<crate::DomTypeHolder> for HTMLInputElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-input-files>
-    fn SetFiles(&self, _cx: &mut JSContext, files: Option<&FileList>) {
-        if let Some(files) = files {
-            self.input_type().as_specific().set_files(files)
+    fn SetFiles(&self, cx: &mut JSContext, files: Option<&FileList>) {
+        if let Some(files) = files
+            && matches!(*self.input_type(), InputType::File(_))
+        {
+            self.input_type().as_specific().set_files(files);
+            self.value_changed(cx, false);
         }
     }
 

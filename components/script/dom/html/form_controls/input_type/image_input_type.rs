@@ -74,16 +74,19 @@ impl ImageInputType {
         input: &HTMLInputElement,
         event: &Event,
     ) {
-        if !event.IsTrusted() {
+        // HTMLElement.click() has no pointing location. A dispatched MouseEvent
+        // still carries viewport coordinates even when it is untrusted.
+        if !event.IsTrusted() && input.upcast::<Element>().click_in_progress() {
+            self.selected_coordinate.set(Point2D::zero());
             return;
         }
         let Some(mouse_event) = event.downcast::<MouseEvent>() else {
             return;
         };
-        let rect = input.upcast::<Node>().client_rect(cx);
+        let rect = input.upcast::<Node>().border_box(cx).unwrap_or_default();
         self.selected_coordinate.set(Point2D::new(
-            mouse_event.ClientX() - rect.origin.x,
-            mouse_event.ClientY() - rect.origin.y,
+            mouse_event.ClientX() - rect.origin.x.to_nearest_px(),
+            mouse_event.ClientY() - rect.origin.y.to_nearest_px(),
         ));
     }
 

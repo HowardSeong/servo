@@ -96,8 +96,8 @@ pub(crate) enum Mode {
 #[derive(MallocSizeOf)]
 pub(crate) struct DragDataStore {
     /// <https://html.spec.whatwg.org/multipage/#drag-data-store-item-list>
-    item_list: IndexMap<u16, Kind>,
-    next_item_id: u16,
+    item_list: IndexMap<u64, Kind>,
+    next_item_id: u64,
     /// <https://html.spec.whatwg.org/multipage/#drag-data-store-default-feedback>
     default_feedback: Option<String>,
     bitmap: Option<Bitmap>,
@@ -167,7 +167,7 @@ impl DragDataStore {
             .map(DOMString::from)
     }
 
-    pub(crate) fn add(&mut self, kind: Kind) -> Fallible<u16> {
+    pub(crate) fn add(&mut self, kind: Kind) -> Fallible<u64> {
         if let Kind::Text { ref type_, .. } = kind {
             // Step 2.1 If there is already an item in the item list whose kind is text
             // and whose type string is equal to the method's second argument, throw "NotSupportedError".
@@ -240,6 +240,7 @@ impl DragDataStore {
         cx: &mut JSContext,
         global: &GlobalScope,
         file_list: &mut Vec<DomRoot<File>>,
+        original_file: impl Fn(u64) -> Option<DomRoot<File>>,
     ) {
         // Step 3 If the data store is in the protected mode return the empty list.
         if self.mode == Mode::Protected {
@@ -248,8 +249,8 @@ impl DragDataStore {
 
         // Step 4 For each item in the drag data store item list whose kind is File, add the item's data to the list L.
         self.item_list
-            .values()
-            .filter_map(|item| item.as_file(cx, global))
+            .iter()
+            .filter_map(|(&id, item)| original_file(id).or_else(|| item.as_file(cx, global)))
             .for_each(|file| file_list.push(file));
     }
 
@@ -257,15 +258,15 @@ impl DragDataStore {
         self.item_list.len()
     }
 
-    pub(crate) fn iter_item_list(&self) -> indexmap::map::Values<'_, u16, Kind> {
+    pub(crate) fn iter_item_list(&self) -> indexmap::map::Values<'_, u64, Kind> {
         self.item_list.values()
     }
 
-    pub(crate) fn get_by_index(&self, index: usize) -> Option<(&u16, &Kind)> {
+    pub(crate) fn get_by_index(&self, index: usize) -> Option<(&u64, &Kind)> {
         self.item_list.get_index(index)
     }
 
-    pub(crate) fn get_by_id(&self, id: &u16) -> Option<&Kind> {
+    pub(crate) fn get_by_id(&self, id: &u64) -> Option<&Kind> {
         self.item_list.get(id)
     }
 

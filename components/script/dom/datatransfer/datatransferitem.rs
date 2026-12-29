@@ -31,7 +31,7 @@ pub(crate) struct DataTransferItem {
     /// The `DataTransferItemList` that created this item. It owns the drag data
     /// store and the entries-api `FileSystem` shared by all of its items.
     list: Dom<DataTransferItemList>,
-    id: u16,
+    id: u64,
     pending_callbacks: DomRefCell<Vec<PendingStringCallback>>,
     next_callback: Cell<usize>,
 }
@@ -44,7 +44,7 @@ struct PendingStringCallback {
 }
 
 impl DataTransferItem {
-    fn new_inherited(list: &DataTransferItemList, id: u16) -> DataTransferItem {
+    fn new_inherited(list: &DataTransferItemList, id: u64) -> DataTransferItem {
         DataTransferItem {
             reflector_: Reflector::new(),
             list: Dom::from_ref(list),
@@ -58,7 +58,7 @@ impl DataTransferItem {
         cx: &mut JSContext,
         global: &GlobalScope,
         list: &DataTransferItemList,
-        id: u16,
+        id: u64,
     ) -> DomRoot<DataTransferItem> {
         reflect_dom_object(
             cx,
@@ -150,7 +150,10 @@ impl DataTransferItemMethods<crate::DomTypeHolder> for DataTransferItem {
         // Step 2 If the drag data item kind is not File, then return null.
         // Step 3 Return a new File object representing the actual data
         // of the item represented by the DataTransferItem object.
-        self.item_kind()?.as_file(cx, &self.global())
+        let kind = self.item_kind()?;
+        self.list
+            .original_file(self.id)
+            .or_else(|| kind.as_file(cx, &self.global()))
     }
 
     /// <https://wicg.github.io/entries-api/#dom-datatransferitem-webkitgetasentry>

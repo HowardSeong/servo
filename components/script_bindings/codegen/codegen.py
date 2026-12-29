@@ -7045,6 +7045,18 @@ class CGProxyUnwrap(CGAbstractMethod):
 return box_;""")
 
 
+def named_property_visibility(descriptor: Descriptor, condition: str, getter: str) -> str:
+    """Apply Web IDL named property visibility after checking indexed and own properties."""
+    if not descriptor.interface.getExtendedAttribute("LegacyOverrideBuiltIns"):
+        getter = """let mut has_on_proto = false;
+if !has_property_on_prototype(cx, proxy, id, &mut has_on_proto) {
+    return false;
+}
+if !has_on_proto {
+""" + indent(getter, 4) + "\n}"
+    return f"if {condition} {{\n{indent(getter, 4)}\n}}\n"
+
+
 class CGDOMJSProxyHandler_getOwnPropertyDescriptor(CGAbstractExternMethod):
     def __init__(self, descriptor: Descriptor) -> None:
         args = [
@@ -7148,20 +7160,9 @@ class CGDOMJSProxyHandler_getOwnPropertyDescriptor(CGAbstractExternMethod):
             condition = "id.is_string() || id.is_int()"
             if indexedGetter:
                 condition = f"index.is_none() && ({condition})"
-            # Once we start supporting OverrideBuiltins we need to make
-            # ResolveOwnProperty or EnumerateOwnProperties filter out named
-            # properties that shadow prototype properties.
-            namedGet = f"""
-if {condition} {{
-    let mut has_on_proto = false;
-    if !has_property_on_prototype(cx, proxy, id, &mut has_on_proto) {{
-        return false;
-    }}
-    if !has_on_proto {{
-        {CGIndenter(CGProxyNamedGetter(self.descriptor, templateValues), 8).define()}
-    }}
-}}
-"""
+            namedGet = named_property_visibility(
+                self.descriptor, condition, CGProxyNamedGetter(self.descriptor, templateValues).define()
+            )
         else:
             namedGet = ""
 
@@ -7447,20 +7448,11 @@ class CGDOMJSProxyHandler_hasOwn(CGAbstractExternMethod):
         if indexedGetter:
             condition = f"index.is_none() && ({condition})"
         if self.descriptor.supportsNamedProperties():
-            named = f"""
-if {condition} {{
-    let mut has_on_proto = false;
-    if !has_property_on_prototype(cx, proxy, id, &mut has_on_proto) {{
-        return false;
-    }}
-    if !has_on_proto {{
-        {CGIndenter(CGProxyNamedGetter(self.descriptor), 8).define()}
-        *bp = result.is_some();
-        return true;
-    }}
-}}
-
-"""
+            named = named_property_visibility(
+                self.descriptor,
+                condition,
+                CGProxyNamedGetter(self.descriptor).define() + "\n*bp = result.is_some();\nreturn true;",
+            )
         else:
             named = ""
 
@@ -7562,6 +7554,20 @@ if !expando.is_null() {
         else:
             getNamed = ""
 
+        prototype = """let mut found = false;
+if !get_property_on_prototype(cx, proxy, receiver, id, &mut found, vp.reborrow()) {
+    return false;
+}
+
+if found {
+    return true;
+}
+"""
+        if self.descriptor.interface.getExtendedAttribute("LegacyOverrideBuiltIns"):
+            lookup = getNamed + prototype
+        else:
+            lookup = prototype + getNamed
+
         return f"""
 //MOZ_ASSERT(!xpc::WrapperFactory::IsXrayWrapper(proxy),
 //"Should not have a XrayWrapper here");
@@ -7577,15 +7583,7 @@ let mut vp = MutableHandle::from_raw(vp);
 {maybeCrossOriginGet}
 
 {getIndexedOrExpando}
-let mut found = false;
-if !get_property_on_prototype(cx, proxy, receiver, id, &mut found, vp.reborrow()) {{
-    return false;
-}}
-
-if found {{
-    return true;
-}}
-{getNamed}
+{lookup}
 vp.set(UndefinedValue());
 true"""
 

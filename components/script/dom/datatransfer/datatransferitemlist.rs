@@ -3,11 +3,13 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Ref, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::rust::MutableHandleValue;
+use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 
 use crate::dom::bindings::codegen::Bindings::DataTransferItemListBinding::DataTransferItemListMethods;
@@ -16,7 +18,7 @@ use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::frozenarray::CachedFrozenArray;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::{DomRoot, MutNullableDom};
+use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::datatransferitem::DataTransferItem;
 use crate::dom::file::File;
@@ -34,6 +36,10 @@ pub(crate) struct DataTransferItemList {
     #[no_trace]
     data_store: Rc<RefCell<Option<DragDataStore>>>,
     frozen_types: CachedFrozenArray,
+    /// Keep JS-supplied Files on the traced list. The drag store itself only
+    /// carries transferable data and cannot preserve DOM identity.
+    original_files: DomRefCell<HashMap<u64, Dom<File>>>,
+    items: DomRefCell<HashMap<u64, Dom<DataTransferItem>>>,
     /// The entries-api file system for the drag data store, built lazily by
     /// `webkitGetAsEntry()` and shared by all of the store's items.
     /// Must be cleared whenever the store's File items change.
@@ -45,6 +51,8 @@ impl DataTransferItemList {
         DataTransferItemList {
             reflector_: Reflector::new(),
             frozen_types: CachedFrozenArray::new(),
+            original_files: Default::default(),
+            items: Default::default(),
             data_store,
             filesystem: MutNullableDom::new(None),
         }
@@ -75,7 +83,26 @@ impl DataTransferItemList {
         );
     }
 
-    pub(crate) fn invalidate_frozen_types(&self) {
+    pub(crate) fn original_file(&self, id: u64) -> Option<DomRoot<File>> {
+        self.original_files
+            .borrow()
+            .get(&id)
+            .map(|file| file.as_rooted())
+    }
+
+    fn item(&self, cx: &mut JSContext, id: u64) -> DomRoot<DataTransferItem> {
+        if let Some(item) = self.items.borrow().get(&id) {
+            return item.as_rooted();
+        }
+        let item = DataTransferItem::new(cx, &self.global(), self, id);
+        self.items.borrow_mut().insert(id, Dom::from_ref(&item));
+        item
+    }
+
+    pub(crate) fn text_items_changed(&self, store: &DragDataStore) {
+        self.items
+            .borrow_mut()
+            .retain(|id, _| store.get_by_id(id).is_some());
         self.frozen_types.clear();
     }
 
@@ -157,7 +184,7 @@ impl DataTransferItemListMethods<crate::DomTypeHolder> for DataTransferItemList 
         // Step 2
         data_store
             .get_by_index(index as usize)
-            .map(|(id, _)| DataTransferItem::new(cx, &self.global(), self, *id))
+            .map(|(id, _)| self.item(cx, *id))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-datatransferitemlist-add>
@@ -187,7 +214,7 @@ impl DataTransferItemListMethods<crate::DomTypeHolder> for DataTransferItemList 
 
             // Step 3 Determine the value of the indexed property corresponding to the newly added item,
             // and return that value (a newly created DataTransferItem object).
-            Some(DataTransferItem::new(cx, &self.global(), self, id))
+            Some(self.item(cx, id))
         })
     }
 
@@ -220,12 +247,15 @@ impl DataTransferItemListMethods<crate::DomTypeHolder> for DataTransferItemList 
         };
         index.map(|id| {
             self.frozen_types.clear();
+            self.original_files
+                .borrow_mut()
+                .insert(id, Dom::from_ref(data));
             // The entries root no longer matches the drag data store item list.
             self.filesystem.set(None);
 
             // Step 3 Determine the value of the indexed property corresponding to the newly added item,
             // and return that value (a newly created DataTransferItem object).
-            Some(DataTransferItem::new(cx, &self.global(), self, id))
+            Some(self.item(cx, id))
         })
     }
 
@@ -245,6 +275,10 @@ impl DataTransferItemListMethods<crate::DomTypeHolder> for DataTransferItemList 
         if index < data_store.list_len() {
             // Step 3 Remove the indexth item from the drag data store.
             // The entries root no longer matches the item list if a File was removed.
+            if let Some((id, _)) = data_store.get_by_index(index) {
+                self.original_files.borrow_mut().remove(id);
+                self.items.borrow_mut().remove(id);
+            }
             if data_store.remove(index).is_some_and(|item| item.is_file()) {
                 self.filesystem.set(None);
             }
@@ -267,6 +301,8 @@ impl DataTransferItemListMethods<crate::DomTypeHolder> for DataTransferItemList 
         // If the item list is empty we don't clear it.
         if data_store.list_len() > 0 {
             data_store.clear_list();
+            self.original_files.borrow_mut().clear();
+            self.items.borrow_mut().clear();
             // The entries root no longer matches the drag data store item list.
             self.filesystem.set(None);
             self.frozen_types.clear();

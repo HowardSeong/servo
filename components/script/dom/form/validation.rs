@@ -173,7 +173,7 @@ pub(crate) trait Validatable {
         if report {
             let validity_data = self.validity_data();
             let flags = validity_data.invalid_flags();
-            println!(
+            log::error!(
                 "Validation error: {}",
                 validation_message_for_flags(validity_data, flags)
             );

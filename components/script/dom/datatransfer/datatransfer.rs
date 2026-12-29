@@ -186,6 +186,7 @@ impl DataTransferMethods<crate::DomTypeHolder> for DataTransfer {
         }
 
         // Step 3 Let format be the first argument, converted to ASCII lowercase.
+        format.strip_leading_and_trailing_ascii_whitespace();
         format.make_ascii_lowercase();
         // Step 4 Let convert-to-URL be false.
         let mut convert_to_url = false;
@@ -210,7 +211,13 @@ impl DataTransferMethods<crate::DomTypeHolder> for DataTransfer {
             // Step 9 If convert-to-URL is true, then parse result as appropriate for text/uri-list data,
             // and then set result to the first URL from the list, if any, or the empty string otherwise.
             if convert_to_url {
-                // TODO parse uri-list as [RFC2483]
+                return result
+                    .str()
+                    .lines()
+                    .map(str::trim_ascii)
+                    .find(|line| !line.is_empty() && !line.starts_with('#'))
+                    .map(DOMString::from)
+                    .unwrap_or_default();
             }
 
             // Step 10 Return result.
@@ -237,7 +244,7 @@ impl DataTransferMethods<crate::DomTypeHolder> for DataTransfer {
         }
 
         data_store.set_data(format, data);
-        self.items.invalidate_frozen_types();
+        self.items.text_items_changed(data_store);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-datatransfer-cleardata>
@@ -255,7 +262,7 @@ impl DataTransferMethods<crate::DomTypeHolder> for DataTransfer {
         }
 
         if data_store.clear_data(format) {
-            self.items.invalidate_frozen_types();
+            self.items.text_items_changed(data_store);
         }
     }
 
@@ -266,7 +273,9 @@ impl DataTransferMethods<crate::DomTypeHolder> for DataTransfer {
 
         // Step 2 If the DataTransfer is not associated with a data store return the empty list.
         if let Some(data_store) = self.data_store.borrow().as_ref() {
-            data_store.files(cx, &self.global(), &mut files);
+            data_store.files(cx, &self.global(), &mut files, |id| {
+                self.items.original_file(id)
+            });
         }
 
         // Step 5
