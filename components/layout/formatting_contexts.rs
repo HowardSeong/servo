@@ -310,6 +310,21 @@ impl IndependentFormattingContext {
         layout_context: &LayoutContext,
         constraint_space: &ConstraintSpace,
     ) -> InlineContentSizesResult {
+        // Size containment measures the principal box as if it were empty.
+        // Outer sizing still applies explicit dimensions, padding and borders.
+        if self
+            .style()
+            .get_box()
+            .get_container_type()
+            .is_size_container_type()
+            && crate::container_queries::allows_size_containment(self.style())
+            && !self.is_replaced()
+        {
+            return InlineContentSizesResult {
+                sizes: Au(0).into(),
+                depends_on_block_constraints: false,
+            };
+        }
         self.base
             .inline_content_sizes(layout_context, constraint_space, &self.contents)
     }
@@ -570,7 +585,7 @@ impl IndependentFormattingContext {
             required = ?containing_block_for_children.size,
         );
         let mut child_positioning_context = PositioningContext::default();
-        let result = self.layout_without_caching(
+        let mut result = self.layout_without_caching(
             layout_context,
             &mut child_positioning_context,
             containing_block_for_children,
@@ -578,6 +593,18 @@ impl IndependentFormattingContext {
             preferred_aspect_ratio,
             lazy_block_size,
         );
+        // Descendants still paint and overflow, but cannot enlarge the auto
+        // block size of a two-axis size container.
+        if self
+            .style()
+            .get_box()
+            .get_container_type()
+            .contains(style::values::computed::ContainerType::SIZE)
+            && crate::container_queries::allows_size_containment(self.style())
+            && !self.is_replaced()
+        {
+            result.content_block_size = Au(0);
+        }
         self.base.cache_independent_formatting_context_layout(
             containing_block_for_children,
             &child_positioning_context,

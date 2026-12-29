@@ -1434,19 +1434,71 @@ impl IndependentFormattingContext {
             ),
         );
 
-        let layout = self.layout(
-            layout_context,
-            positioning_context,
-            &containing_block_for_children,
-            &containing_block.into(),
-            preferred_aspect_ratio,
-            &lazy_block_size,
-        );
-
-        let inline_size = layout
-            .content_inline_size_for_table
-            .unwrap_or(containing_block_for_children.inline_size());
-        let block_size = lazy_block_size.resolve(|| layout.content_block_size);
+        // Resolve outer dimensions in the parent axes, but lay out the
+        // contents of an orthogonal block in its own writing mode.
+        let inline_size = containing_block_for_children.inline_size();
+        let orthogonal = self.is_block_container()
+            && self.style().writing_mode.is_vertical()
+                != containing_block.style.writing_mode.is_vertical();
+        let (layout, inline_size, block_size) = if orthogonal
+            && let Some(available) = containing_block_for_children
+                .block_size()
+                .or(block_stretch_size)
+        {
+            let sizes = layout_style
+                .content_box_sizes_and_padding_border_margin(&containing_block.into())
+                .content_box_sizes;
+            let inner_inline = lazy_block_size.resolve(|| {
+                let space = ConstraintSpace::new(
+                    SizeConstraint::default(),
+                    self.style(),
+                    None,
+                    self.style().writing_mode,
+                );
+                self.inline_content_sizes(layout_context, &space)
+                    .sizes
+                    .shrink_to_fit(available)
+            });
+            let inner_block =
+                sizes
+                    .inline
+                    .resolve_extrinsic(Size::FitContent, Au::zero(), Some(inline_size));
+            let child_block = ContainingBlock {
+                size: ContainingBlockSize::new(inner_inline, inner_block),
+                style: containing_block_for_children.style,
+            };
+            let child_size = LazySize::new(
+                &sizes.inline,
+                LogicalAxis::Block,
+                Size::FitContent,
+                Au::zero,
+                Some(inline_size),
+                false,
+                None,
+            );
+            let layout = self.layout(
+                layout_context,
+                positioning_context,
+                &child_block,
+                &containing_block.into(),
+                preferred_aspect_ratio,
+                &child_size,
+            );
+            let outer_inline = child_size.resolve(|| layout.content_block_size);
+            (layout, outer_inline, inner_inline)
+        } else {
+            let layout = self.layout(
+                layout_context,
+                positioning_context,
+                &containing_block_for_children,
+                &containing_block.into(),
+                preferred_aspect_ratio,
+                &lazy_block_size,
+            );
+            let inline_size = layout.content_inline_size_for_table.unwrap_or(inline_size);
+            let block_size = lazy_block_size.resolve(|| layout.content_block_size);
+            (layout, inline_size, block_size)
+        };
 
         let ResolvedMargins {
             margin,

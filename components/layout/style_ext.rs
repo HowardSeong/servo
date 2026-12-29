@@ -781,8 +781,9 @@ impl ComputedValuesExt for ComputedValues {
             return true;
         }
 
-        // TODO: We need to handle CSS Contain here.
-        false
+        // Size query containers isolate their contents from surrounding floats
+        // and collapsing margins, without becoming positioned containing blocks.
+        self.get_box().get_container_type().is_size_container_type()
     }
 
     /// Whether or not the `overflow` value of this style establishes a scroll container.

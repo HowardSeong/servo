@@ -13,7 +13,7 @@ use embedder_traits::UntrustedNodeAddress;
 use euclid::default::Size2D;
 use html5ever::{LocalName, Namespace, local_name, ns};
 use js::jsapi::JSObject;
-use layout_api::{DangerousStyleElement, LayoutDamage, LayoutNode};
+use layout_api::{DangerousStyleElement, LayoutDamage, LayoutElement, LayoutNode};
 use script_bindings::root::DomRoot;
 use selectors::Element as _;
 use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
@@ -460,8 +460,17 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         self.element.namespace()
     }
 
-    fn query_container_size(&self, _display: &Display) -> Size2D<Option<app_units::Au>> {
-        todo!();
+    fn query_container_size(&self, display: &Display) -> Size2D<Option<app_units::Au>> {
+        if display.is_none() || display.is_contents() {
+            return Size2D::new(None, None);
+        }
+        let (width, height) = self
+            .layout_element()
+            .as_node()
+            .layout_data()
+            .map(|data| data.query_container_size())
+            .unwrap_or_default();
+        Size2D::new(width, height)
     }
 
     fn has_selector_flags(&self, flags: ElementSelectorFlags) -> bool {
@@ -522,7 +531,8 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
             let old_box = old.get_box();
             let new_box = new.get_box();
 
-            if old_box.display != new_box.display ||
+            if old_box.get_container_type() != new_box.get_container_type() ||
+                old_box.display != new_box.display ||
                 old_box.float != new_box.float ||
                 old_box.position != new_box.position
             {

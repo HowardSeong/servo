@@ -53,6 +53,7 @@ pub struct PseudoLayoutData {
 #[derive(Default, MallocSizeOf)]
 pub struct InnerDOMLayoutData {
     pub(super) self_box: ArcRefCell<Option<LayoutBox>>,
+    pub(super) query_size: Option<ArcRefCell<crate::container_queries::QuerySize>>,
     pub(super) pseudo_boxes: SmallVec<[PseudoLayoutData; 2]>,
 }
 
@@ -401,11 +402,20 @@ impl WeakLayoutBox {
 /// structure interior mutability, as we will need to mutate the layout data of
 /// non-mutable DOM nodes.
 #[derive(Default, MallocSizeOf)]
-pub struct DOMLayoutData(AtomicRefCell<InnerDOMLayoutData>);
+pub struct DOMLayoutData(pub(crate) AtomicRefCell<InnerDOMLayoutData>);
 
 // The implementation of this trait allows the data to be stored in the DOM.
 impl LayoutDataTrait for DOMLayoutData {}
 impl GenericLayoutDataTrait for DOMLayoutData {
+    fn query_container_size(&self) -> (Option<app_units::Au>, Option<app_units::Au>) {
+        self.0
+            .borrow()
+            .query_size
+            .as_ref()
+            .map(|size| size.borrow().dimensions)
+            .unwrap_or_default()
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

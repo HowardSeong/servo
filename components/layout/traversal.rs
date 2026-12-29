@@ -20,11 +20,18 @@ use crate::layout_root::LayoutRoot;
 
 pub struct RecalcStyle<'a> {
     context: &'a LayoutContext<'a>,
+    containers: &'a crate::container_queries::QueryContainers,
 }
 
 impl<'a> RecalcStyle<'a> {
-    pub(crate) fn new(context: &'a LayoutContext<'a>) -> Self {
-        RecalcStyle { context }
+    pub(crate) fn new(
+        context: &'a LayoutContext<'a>,
+        containers: &'a crate::container_queries::QueryContainers,
+    ) -> Self {
+        RecalcStyle {
+            context,
+            containers,
+        }
     }
 
     pub(crate) fn context(&self) -> &LayoutContext<'a> {
@@ -66,6 +73,13 @@ where
             &mut element_data,
             note_child,
         );
+        if let Some(style) = element_data.styles.get_primary() {
+            let data = layout_element.as_node().layout_data().unwrap();
+            self.containers.track(
+                data.as_any().downcast_ref::<DOMLayoutData>().unwrap(),
+                style,
+            );
+        }
     }
 
     #[inline]

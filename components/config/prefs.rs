@@ -69,6 +69,10 @@ pub fn set(preferences: Preferences) {
         preferences.layout_css_container_queries_enabled
     );
     stylo_static_prefs::set_pref!(
+        "layout.css.style-queries.enabled",
+        preferences.layout_css_container_queries_enabled
+    );
+    stylo_static_prefs::set_pref!(
         "layout.css.ellipse-corners.enabled",
         preferences.layout_css_ellipse_corners_enabled
     );
@@ -621,7 +625,7 @@ impl Preferences {
             layout_css_aspect_ratio_enabled: false,
             layout_css_backdrop_filter_enabled: false,
             layout_css_columns_enabled: false,
-            layout_css_container_queries_enabled: false,
+            layout_css_container_queries_enabled: true,
             layout_css_subgrid_enabled: false,
             layout_css_ellipse_corners_enabled: false,
             layout_css_font_variations_enabled: false,

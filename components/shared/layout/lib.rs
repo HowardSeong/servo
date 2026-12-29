@@ -98,6 +98,9 @@ pub use crate::writing_mode_ext::WritingModeExt;
 pub trait GenericLayoutDataTrait: Any + MallocSizeOfTrait + Send + Sync + 'static {
     fn as_any(&self) -> &dyn Any;
 
+    /// Content box dimensions available to size queries in this style pass.
+    fn query_container_size(&self) -> (Option<Au>, Option<Au>);
+
     /// Returns whether `new_range` was successfully set on an existing text run
     fn set_text_run_selection(
         &self,

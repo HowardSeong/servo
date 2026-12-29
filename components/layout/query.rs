@@ -240,9 +240,14 @@ pub fn process_resolved_style_request(
             match layout_element.with_pseudo(*pseudo_element_type) {
                 Some(layout_element) => layout_element,
                 None => {
-                    // The pseudo doesn't exist, return nothing.  Chrome seems to query
-                    // the element itself in this case, Firefox uses the resolved value.
-                    // https://www.w3.org/Bugs/Public/show_bug.cgi?id=29006
+                    // A before/after pseudo without generated content can
+                    // still have matching rules. Force its style for CSSOM
+                    // without inserting a box in the layout tree.
+                    if pseudo_element_type.is_before_or_after() {
+                        return process_resolved_style_request_for_unstyled_node(
+                            context, node, pseudo, property,
+                        );
+                    }
                     return String::new();
                 },
             }
@@ -527,8 +532,10 @@ pub fn process_resolved_style_request_for_unstyled_node(
     pseudo: &Option<PseudoElement>,
     property: &PropertyId,
 ) -> String {
-    // In a display: none subtree. No pseudo-element exists.
-    if pseudo.is_some() {
+    if pseudo
+        .as_ref()
+        .is_some_and(|pseudo| !pseudo.is_before_or_after())
+    {
         return String::new();
     }
 
@@ -546,7 +553,15 @@ pub fn process_resolved_style_request_for_unstyled_node(
         pseudo.as_ref(),
         None,
     );
-    let style = styles.primary();
+    let style = match pseudo {
+        Some(pseudo) => {
+            let Some(style) = styles.pseudos.get(pseudo) else {
+                return String::new();
+            };
+            style
+        },
+        None => styles.primary(),
+    };
     let longhand_id = match *property {
         PropertyId::NonCustom(id) => match id.longhand_or_shorthand() {
             Ok(longhand_id) => longhand_id,
