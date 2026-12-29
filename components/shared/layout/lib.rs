@@ -38,7 +38,7 @@ use embedder_traits::{
     NamedCursor, ScriptToEmbedderChan, Theme, UntrustedNodeAddress, ViewportDetails,
 };
 use euclid::{Point2D, Rect};
-use fonts::{FontContext, WebFontDocumentContext, WebFontSetDifference};
+use fonts::{FontContext, WebFontSetDifference};
 pub use largest_contentful_paint_candidate::LCPCandidate;
 pub use layout_damage::LayoutDamage;
 pub use layout_dom::{
@@ -811,8 +811,6 @@ pub struct ReflowRequest {
     /// The [`PaintTimingInfo`] for this reflow.
     /// <https://www.w3.org/TR/paint-timing/#paint-timing-info>
     pub paint_timing_info: PaintTimingInfo,
-    /// The current font context.
-    pub document_context: WebFontDocumentContext,
     /// If an accessibility tree update is necessary, all the information needed to do the update.
     pub accessibility: Option<ReflowRequestAccessibility>,
     /// The nodes in the top layer in painting order.

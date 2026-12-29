@@ -3058,6 +3058,10 @@ impl Document {
             }
         }
 
+        if self.window().font_context().has_pending_stylesheet_fonts() {
+            return;
+        }
+
         self.current_the_end_loading_phase
             .set(TheEndLoadingPhase::Done);
         self.queue_document_completion(cx);

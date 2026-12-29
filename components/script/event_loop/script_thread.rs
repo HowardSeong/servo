@@ -1936,11 +1936,15 @@ impl ScriptThread {
             ScriptThreadMessage::WebFontLoadFinished(pipeline_id, event) => {
                 self.handle_finished_web_font_loads(cx, pipeline_id);
 
-                // If the font load did not succeed then this message only serves to bump the script thread
-                // so it attempts to resolve the document.fonts.ready promise. This happens as a result
-                // of processing this message, so there's nothing more to do.
+                // A successful download also invalidates shaped text. Every stylesheet
+                // request, including a failed or cancelled one, releases a load blocker.
                 if event == WebFontLoadEvent::LoadedSuccessfully {
-                    self.handle_web_font_loaded(cx.no_gc(), pipeline_id)
+                    self.handle_web_font_loaded(cx.no_gc(), pipeline_id);
+                }
+                let document = self.documents.borrow().find_document(pipeline_id);
+                if let Some(document) = document {
+                    document.window().font_context().finish_stylesheet_font();
+                    document.wait_until_load_blockers_have_resolved(cx);
                 }
             },
             ScriptThreadMessage::IFrameLoadFinished {

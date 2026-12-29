@@ -115,7 +115,7 @@ impl FontTemplateDescriptor {
     /// The smaller the score, the better the fonts match. 0 indicates an exact match. This must
     /// be commutative (distance(A, B) == distance(B, A)).
     #[inline]
-    fn distance_from(&self, target: &FontDescriptor) -> f32 {
+    pub fn distance_from(&self, target: &FontDescriptor) -> f32 {
         let width_distance = target.width.match_distance(&self.width);
         let style_distance = target.style.match_distance(&self.style);
         let weight_distance = target.weight.match_distance(&self.weight);

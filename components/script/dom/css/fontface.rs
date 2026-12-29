@@ -342,7 +342,7 @@ impl FontFace {
     ) -> Self {
         Self {
             reflector: Reflector::new(),
-            status: Cell::new(FontFaceLoadStatus::Loading),
+            status: Cell::new(FontFaceLoadStatus::Unloaded),
             descriptors: DomRefCell::new(descriptors),
             font_face_set: MutNullableDom::default(),
             family_name: DomRefCell::new(family_name.traced()),
@@ -395,6 +395,7 @@ impl FontFace {
     /// [css-connected]: https://drafts.csswg.org/css-font-loading/#css-connected
     pub(crate) fn disconnect_from_css(&self) {
         *self.css_font_face_rule.borrow_mut() = None;
+        self.font_face_set.set(None);
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#css-connected>
@@ -700,6 +701,18 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
         }
 
         let global = self.global();
+        if let Some(rule) = self.css_font_face_rule().as_ref() {
+            if global
+                .font_context()
+                .start_deferred_face(rule, &global.web_font_context(cx.no_gc()))
+            {
+                self.status.set(FontFaceLoadStatus::Loading);
+                if let Some(set) = self.font_face_set.get() {
+                    set.handle_font_face_status_changed(cx, self);
+                }
+            }
+            return self.font_status_promise.root(cx);
+        }
         let trusted = Trusted::new(self);
         let task_source = global
             .task_manager()

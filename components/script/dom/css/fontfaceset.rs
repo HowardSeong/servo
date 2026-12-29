@@ -76,10 +76,8 @@ impl FontFaceSet {
             target: EventTarget::new_inherited(),
             promise: DomRefCell::new(promise.to_traced()),
             set_entries: Default::default(),
-            // The specification does not define an initial value. The [[ReadyPromise]] starts
-            // out pending, so start out as "loading" so that `status` is "loaded" exactly
-            // when the ready promise is fulfilled.
-            status: Cell::new(FontFaceSetLoadStatus::Loading),
+            // The initial ready promise is pending even with no active loads.
+            status: Cell::new(FontFaceSetLoadStatus::Loaded),
             loading_fonts: Default::default(),
             loaded_fonts: Default::default(),
             failed_fonts: Default::default(),
@@ -358,13 +356,33 @@ impl FontFaceSet {
         }
     }
 
-    /// Adds the `FontFace` of a newly added `@font-face` rule to this set. The font of the rule
-    /// starts loading right away, so the `FontFace` is also added to the [[LoadingFonts]] list.
+    /// Register a CSS-connected face without requesting its sources.
     pub(crate) fn add_css_connected_font_face(&self, cx: &mut JSContext, font_face: &FontFace) {
         self.set_entries
             .safe_borrow_mut(cx.no_gc())
             .push(Dom::from_ref(font_face));
-        self.handle_font_face_status_changed(cx, font_face);
+        font_face.set_associated_font_face_set(self);
+    }
+
+    pub(crate) fn load_requested_faces(
+        &self,
+        cx: &mut JSContext,
+        rules: &[ServoArc<FontFaceRuleInfo>],
+    ) {
+        let faces: Vec<_> = self
+            .set_entries
+            .borrow()
+            .iter()
+            .filter(|face| {
+                rules
+                    .iter()
+                    .any(|rule| face.is_connected_to_font_face_rule(rule))
+            })
+            .map(|face| face.as_rooted())
+            .collect();
+        for face in faces {
+            let _ = face.Load(cx);
+        }
     }
 
     /// Updates the `FontFace`s connected `@font-face` rules whose fonts finished loading.

@@ -52,7 +52,7 @@ use webrender_api::{
     FontVariation, SyntheticItalics,
 };
 
-use crate::font_context::SkrifaFontCache;
+use crate::font_context::{DeferredFace, SkrifaFontCache};
 use crate::font_feature_values::ResolvedFontVariantAlternates;
 use crate::platform::font::{FontTable, PlatformFont};
 use crate::platform::font_list::fallback_font_families;
@@ -1334,6 +1334,7 @@ impl FontGroup {
 
         if let Some(font) = self.find(
             font_context,
+            options.character,
             &char_in_template,
             &font_has_glyph_and_presentation,
         ) {
@@ -1385,7 +1386,7 @@ impl FontGroup {
         // > Note: it does not matter whether that font actually has a glyph for the space character.
         let space_in_template = |template: FontTemplateRef| template.char_in_unicode_range(' ');
         let font_predicate = |_: &FontRef| true;
-        self.find(font_context, &space_in_template, &font_predicate)
+        self.find(font_context, ' ', &space_in_template, &font_predicate)
             .or_else(|| {
                 self.find_fallback_using_system_font_list(
                     font_context,
@@ -1402,12 +1403,23 @@ impl FontGroup {
     fn find(
         &self,
         font_context: &FontContext,
+        character: char,
         template_predicate: &impl Fn(FontTemplateRef) -> bool,
         font_predicate: &impl Fn(&FontRef) -> bool,
     ) -> Option<FontRef> {
         self.families
             .iter()
-            .flat_map(|family| family.templates(font_context, &self.descriptor))
+            .flat_map(|family| {
+                family
+                    .stylesheet_faces
+                    .get_or_init(|| {
+                        font_context
+                            .match_stylesheet_faces(&family.family_descriptor, &self.descriptor)
+                    })
+                    .iter()
+                    .any(|face| face.request_for(character));
+                family.templates(font_context, &self.descriptor)
+            })
             .find_map(|template| {
                 template.font_if_matches(
                     font_context,
@@ -1513,6 +1525,8 @@ impl FontGroupFamilyTemplate {
 #[derive(MallocSizeOf)]
 struct FontGroupFamily {
     family_descriptor: FontFamilyDescriptor,
+    #[conditional_malloc_size_of]
+    stylesheet_faces: OnceLock<Vec<Arc<DeferredFace>>>,
     members: OnceLock<Vec<FontGroupFamilyTemplate>>,
 }
 
@@ -1520,6 +1534,7 @@ impl From<FontFamilyDescriptor> for FontGroupFamily {
     fn from(family_descriptor: FontFamilyDescriptor) -> Self {
         Self {
             family_descriptor,
+            stylesheet_faces: Default::default(),
             members: Default::default(),
         }
     }

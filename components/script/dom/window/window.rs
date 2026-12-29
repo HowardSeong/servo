@@ -2926,7 +2926,6 @@ impl Window {
         // layout runs, so that the map can gather their elements in DOM order.
         document.id_map().resolve_all(cx.no_gc(), document.upcast());
 
-        let document_context = self.as_global_scope().web_font_context(cx.no_gc());
         let should_update_accessibility_tree = matches!(
             reflow_goal,
             ReflowGoal::UpdateTheRendering | ReflowGoal::LayoutQuery(QueryMsg::AccessKitNodeQuery)
@@ -2970,7 +2969,6 @@ impl Window {
                 self.has_dispatched_input_event.get(),
             paint_timing_eligible: document.paint_timing_eligible(),
             paint_timing_info: document.paint_timing_info(),
-            document_context,
             accessibility,
             new_top_layer: document.overlay_handler().top_layer_opaque_nodes(),
         };
@@ -4000,7 +3998,8 @@ impl Window {
         cx: &mut JSContext,
         changed_web_fonts: WebFontSetDifference,
     ) {
-        if changed_web_fonts.is_empty() {
+        let requested = self.font_context().requested_faces();
+        if changed_web_fonts.is_empty() && requested.is_empty() {
             return;
         }
 
@@ -4010,20 +4009,21 @@ impl Window {
             fonts.notify_font_face_rules_removed(cx, &changed_web_fonts.removed_font_faces);
         }
 
-        if !changed_web_fonts.removed_font_faces.is_empty() ||
-            changed_web_fonts.cascade_index_of_any_rule_changed
+        if !changed_web_fonts.added_font_faces.is_empty()
+            || !changed_web_fonts.removed_font_faces.is_empty()
+            || changed_web_fonts.cascade_index_of_any_rule_changed
         {
-            // TODO: This should only dirty nodes that are rendered using any of the removed
-            // web fonts!
+            // Previously shaped runs may now match a new or removed face.
             document.dirty_all_nodes(cx.no_gc());
         }
 
-        // Adding each `FontFace` switches the set to loading if needed.
+        // Register newly matched rules before processing layout demand.
         for new_web_font in changed_web_fonts.added_font_faces {
             if let Some(font_face) = FontFace::new_for_web_font(cx, self.upcast(), new_web_font) {
                 fonts.add_css_connected_font_face(cx, &font_face);
             }
         }
+        fonts.load_requested_faces(cx, &requested);
     }
 
     /// Resolve the LCP candidate OpaqueNode to a DOM Element and store it on the document.

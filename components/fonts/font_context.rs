@@ -167,12 +167,21 @@ pub struct FontContext {
     /// equivalent to the rules that actually apply to the page, because rules that are invalid or not
     /// yet downloaded are also included.
     known_font_face_rules: Mutex<KnownFontFaceRules>,
+    // Matching can run on a layout thread. Record demand there, and start
+    // network work on the script thread after the stylesheet flush.
+    #[conditional_malloc_size_of]
+    deferred_faces: RwLock<Vec<Arc<DeferredFace>>>,
 
     /// A lazily-computed map of feature names from `@font-feature-value` rules.
     font_feature_value_map: RwLock<Option<FontFeatureValueMap>>,
 
     /// The number of fonts that are currently loading.
     number_of_loading_web_fonts: AtomicUsize,
+
+    /// Stylesheet requests keep the document load event pending even if
+    /// their CSS rule is removed before the response. Script-created faces
+    /// participate in fonts.ready separately.
+    stylesheet_loads: AtomicUsize,
 
     /// `@font-face` rules whose fonts finished loading since script last checked.
     finished_web_font_loads: Mutex<Vec<FinishedWebFontLoad>>,
@@ -261,8 +270,10 @@ impl FontContext {
             },
             currently_downloading_fonts: Default::default(),
             known_font_face_rules: Default::default(),
+            deferred_faces: Default::default(),
             font_feature_value_map: Default::default(),
             number_of_loading_web_fonts: Default::default(),
+            stylesheet_loads: Default::default(),
             finished_web_font_loads: Default::default(),
         }
     }
@@ -374,6 +385,94 @@ impl FontContext {
 
         fonts.insert(cache_key, font.clone());
         font
+    }
+
+    // A font group resolves its best style once, but different characters
+    // can select different unicode-range subsets of that style.
+    pub(crate) fn match_stylesheet_faces(
+        &self,
+        family: &FontFamilyDescriptor,
+        descriptor: &FontDescriptor,
+    ) -> Vec<Arc<DeferredFace>> {
+        if family.scope != FontSearchScope::Any {
+            return Vec::new();
+        }
+        let SingleFontFamily::FamilyName(ref name) = family.family else {
+            return Vec::new();
+        };
+        let family: LowercaseFontFamilyName = name.name.clone().into();
+        let mut best = f32::MAX;
+        let mut matches = Vec::new();
+        for face in self
+            .deferred_faces
+            .read()
+            .iter()
+            .filter(|face| face.family == family)
+        {
+            let distance = face.descriptor.distance_from(descriptor);
+            if distance < best {
+                matches.clear();
+                best = distance;
+            }
+            if distance == best {
+                matches.push(face.clone());
+            }
+        }
+        matches.sort_unstable_by_key(|face| {
+            std::cmp::Reverse(
+                face.initiator
+                    .font_face_rule
+                    .cascade_index
+                    .load(Ordering::Relaxed),
+            )
+        });
+        matches
+    }
+
+    pub fn has_pending_stylesheet_fonts(&self) -> bool {
+        self.stylesheet_loads.load(Ordering::Acquire) != 0
+    }
+
+    pub fn finish_stylesheet_font(&self) {
+        self.stylesheet_loads.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    pub fn requested_faces(&self) -> Vec<ServoArc<FontFaceRuleInfo>> {
+        self.deferred_faces
+            .read()
+            .iter()
+            .filter(|face| {
+                face.requested.load(Ordering::Acquire) && !face.started.load(Ordering::Acquire)
+            })
+            .map(|face| face.initiator.font_face_rule.clone())
+            .collect()
+    }
+
+    pub fn start_deferred_face(
+        self: &Arc<Self>,
+        rule: &ServoArc<FontFaceRuleInfo>,
+        document: &WebFontDocumentContext,
+    ) -> bool {
+        let face = {
+            let entries = self.deferred_faces.read();
+            let Some(face) = entries
+                .iter()
+                .find(|face| ServoArc::ptr_eq(&face.initiator.font_face_rule, rule))
+            else {
+                return false;
+            };
+            if face.started.swap(true, Ordering::AcqRel) {
+                return false;
+            }
+            face.clone()
+        };
+        self.load_single_font_face_rule(
+            face.webview_id,
+            rule.clone(),
+            face.initiator.callback.clone(),
+            document,
+        );
+        true
     }
 
     fn matching_web_font_templates(
@@ -692,17 +791,9 @@ impl WebFontDownloadState {
         match self.initiator {
             WebFontLoadInitiator::Stylesheet(initiator) => {
                 if !self.font_context.is_font_active(&initiator.font_face_rule) {
-                    // This font load was cancelled.
-                    if self
-                        .font_context
-                        .number_of_loading_web_fonts
-                        .fetch_sub(1, Ordering::SeqCst) ==
-                        1
-                    {
-                        // This was the last loading font - we must inform the script thread that the load
-                        // has finished because this an opportunity to resolve document.fonts.ready.
-                        (initiator.callback)(WebFontLoadEvent::UnblockedFontReadyPromise);
-                    }
+                    // Cancellation still finishes one document load blocker.
+                    self.font_context.decrement_count_of_loading_fonts_by_one();
+                    (initiator.callback)(WebFontLoadEvent::UnblockedFontReadyPromise);
                     return;
                 }
 
@@ -771,7 +862,6 @@ pub trait FontContextWebFontMethods {
         stylist: &Stylist,
         guards: &StylesheetGuards<'_>,
         callback: StylesheetWebFontLoadFinishedCallback,
-        document_context: &WebFontDocumentContext,
     ) -> WebFontSetDifference;
     fn load_single_font_face_rule(
         &self,
@@ -803,6 +893,7 @@ impl FontContextWebFontMethods for Arc<FontContext> {
             return;
         };
 
+        self.stylesheet_loads.fetch_add(1, Ordering::AcqRel);
         let css_font_face_descriptors = CSSFontFaceDescriptors::from(&font_face_rule.descriptors);
 
         let initiator = FontFaceRuleInitiator {
@@ -824,7 +915,6 @@ impl FontContextWebFontMethods for Arc<FontContext> {
         stylist: &Stylist,
         guards: &StylesheetGuards<'_>,
         callback: StylesheetWebFontLoadFinishedCallback,
-        document_context: &WebFontDocumentContext,
     ) -> WebFontSetDifference {
         let difference = self
             .known_font_face_rules
@@ -835,16 +925,42 @@ impl FontContextWebFontMethods for Arc<FontContext> {
         for removed_rule in &difference.removed_font_faces {
             self.remove_single_font_face_rule(removed_rule, &mut self.web_fonts.write());
         }
-        for added_rule in &difference.added_font_faces {
-            self.load_single_font_face_rule(
-                webview_id,
-                added_rule.clone(),
-                callback.clone(),
-                document_context,
-            );
+        {
+            let mut entries = self.deferred_faces.write();
+            entries.retain(|entry| {
+                !difference
+                    .removed_font_faces
+                    .iter()
+                    .any(|removed| ServoArc::ptr_eq(removed, &entry.initiator.font_face_rule))
+            });
+            for rule in &difference.added_font_faces {
+                let Some(family) = &rule.descriptors.font_family else {
+                    continue;
+                };
+                if rule.descriptors.src.is_none() {
+                    continue;
+                }
+                let mut descriptor = FontTemplateDescriptor::default();
+                descriptor.override_values_with_css_font_template_descriptors(
+                    &CSSFontFaceDescriptors::from(&rule.descriptors),
+                );
+                entries.push(Arc::new(DeferredFace {
+                    family: family.name.clone().into(),
+                    webview_id,
+                    descriptor,
+                    requested: AtomicBool::new(false),
+                    started: AtomicBool::new(false),
+                    initiator: FontFaceRuleInitiator {
+                        font_face_rule: rule.clone(),
+                        callback: callback.clone(),
+                    },
+                }));
+            }
         }
 
-        if !difference.removed_font_faces.is_empty() || difference.cascade_index_of_any_rule_changed
+        if !difference.added_font_faces.is_empty()
+            || !difference.removed_font_faces.is_empty()
+            || difference.cascade_index_of_any_rule_changed
         {
             // Font matching may now yield different results, so invalidate resolved font groups.
             self.resolved_font_groups.write().clear();
@@ -887,16 +1003,8 @@ impl FontContextWebFontMethods for Arc<FontContext> {
             if let WebFontLoadInitiator::Stylesheet(stylesheet_initiator) = &subscriber.initiator &&
                 !self.is_font_active(&stylesheet_initiator.font_face_rule)
             {
-                // This font load was cancelled.
-                if self
-                    .number_of_loading_web_fonts
-                    .fetch_sub(1, Ordering::SeqCst) ==
-                    1
-                {
-                    // This was the last loading font - we must inform the script thread that the load
-                    // has finished because this an opportunity to resolve document.fonts.ready.
-                    (stylesheet_initiator.callback)(WebFontLoadEvent::UnblockedFontReadyPromise);
-                }
+                self.decrement_count_of_loading_fonts_by_one();
+                (stylesheet_initiator.callback)(WebFontLoadEvent::UnblockedFontReadyPromise);
                 continue;
             }
 
@@ -1309,6 +1417,37 @@ impl FontContext {
 
 pub(crate) type ScriptWebFontLoadFinishedCallback =
     Box<dyn FnOnce(LowercaseFontFamilyName, Option<FontTemplate>) + Send>;
+
+#[derive(MallocSizeOf)]
+pub(crate) struct DeferredFace {
+    family: LowercaseFontFamilyName,
+    webview_id: WebViewId,
+    descriptor: FontTemplateDescriptor,
+    requested: AtomicBool,
+    started: AtomicBool,
+    initiator: FontFaceRuleInitiator,
+}
+
+impl DeferredFace {
+    pub(crate) fn request_for(&self, character: char) -> bool {
+        if self
+            .descriptor
+            .unicode_range
+            .as_ref()
+            .is_some_and(|ranges| {
+                !ranges
+                    .iter()
+                    .any(|range| range.contains(&(character as u32)))
+            })
+        {
+            return false;
+        }
+        if !self.requested.load(Ordering::Relaxed) {
+            self.requested.store(true, Ordering::Release);
+        }
+        true
+    }
+}
 
 #[derive(MallocSizeOf)]
 pub(crate) struct FontFaceRuleInitiator {
