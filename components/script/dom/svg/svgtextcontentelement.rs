@@ -4,7 +4,11 @@
 
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix};
+use js::context::JSContext;
 use stylo_dom::ElementState;
+
+use crate::dom::bindings::error::{Error, Fallible};
+use crate::dom::bindings::num::Finite;
 
 use crate::dom::bindings::codegen::Bindings::SVGTextContentElementBinding::SVGTextContentElementMethods;
 use crate::dom::bindings::inheritance::Castable;
@@ -54,24 +58,50 @@ impl VirtualMethods for SVGTextContentElement {
 
 impl SVGTextContentElementMethods<crate::DomTypeHolder> for SVGTextContentElement {
     /// <https://svgwg.org/svg2-draft/text.html#__svg__SVGTextContentElement__getNumberOfChars>
-    fn GetNumberOfChars(&self) -> i32 {
+    fn GetNumberOfChars(&self, cx: &mut JSContext) -> i32 {
+        self.measure(cx, |advances| advances.len().min(i32::MAX as usize) as i32)
+            .unwrap_or(0)
+    }
+
+    /// <https://svgwg.org/svg2-draft/text.html#__svg__SVGTextContentElement__getComputedTextLength>
+    fn GetComputedTextLength(&self, cx: &mut JSContext) -> Finite<f32> {
+        self.measure(cx, Self::length).unwrap_or(Finite::wrap(0.0))
+    }
+
+    /// <https://svgwg.org/svg2-draft/text.html#__svg__SVGTextContentElement__getSubStringLength>
+    fn GetSubStringLength(
+        &self,
+        cx: &mut JSContext,
+        start: u32,
+        count: u32,
+    ) -> Fallible<Finite<f32>> {
+        self.measure(cx, |advances| {
+            let start = start as usize;
+            if start >= advances.len() {
+                return Err(Error::IndexSize(None));
+            }
+            let end = start.saturating_add(count as usize).min(advances.len());
+            Ok(Self::length(&advances[start..end]))
+        })
+        .unwrap_or(Err(Error::IndexSize(None)))
+    }
+}
+
+impl SVGTextContentElement {
+    fn measure<T>(&self, cx: &mut JSContext, measure: impl FnOnce(&[f32]) -> T) -> Option<T> {
         let node = self.upcast::<Node>();
         if !node.is_connected() {
-            return 0;
+            return None;
         }
-        // Default SVG white-space processing collapses spaces across tspan boundaries.
-        let text = node.descendant_text_content();
-        let mut count = 0i32;
-        let mut pending_space = false;
-        for character in text.str().chars() {
-            if matches!(character, ' ' | '\r' | '\n' | '\t') {
-                pending_space = count > 0;
-            } else {
-                count =
-                    count.saturating_add(character.len_utf16() as i32 + i32::from(pending_space));
-                pending_space = false;
-            }
-        }
-        count
+        node.outer_svg_viewport()?
+            .with_text_advances(cx, node, measure)
+    }
+
+    fn length(advances: &[f32]) -> Finite<f32> {
+        // Iterator::sum starts at -0.0, observable for an empty substring in JS.
+        let length = advances
+            .iter()
+            .fold(0.0, |total, &value| total + f64::from(value));
+        Finite::wrap(length.min(f64::from(f32::MAX)) as f32)
     }
 }

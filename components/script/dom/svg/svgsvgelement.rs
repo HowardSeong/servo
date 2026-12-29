@@ -16,6 +16,7 @@ use layout_api::SVGElementData;
 use servo_url::ServoUrl;
 use style::attr::{AttrValue, parse_double};
 use style::parser::ParserContext;
+use style::properties::generated::LonghandId;
 use style::properties::{PropertyDeclaration, PropertyDeclarationId};
 use style::str::char_is_whitespace;
 use style::stylesheets::Origin;
@@ -213,12 +214,41 @@ impl SVGSVGElement {
                 continue;
             };
             let source = svg.upcast::<Element>();
-            if matches!(&**source.local_name(), "text" | "tspan" | "textPath") {
-                self.request_text_fonts(source);
-            }
             let Some(target) = target.downcast::<Element>() else {
                 continue;
             };
+            if matches!(&**source.local_name(), "text" | "tspan" | "textPath") {
+                self.request_text_fonts(source);
+                // The standalone SVG has no access to stylesheets outside the
+                // SVG subtree. Use the same resolved font for paint and geometry.
+                if let Some(style) = source.style_without_reflow() {
+                    for property in [
+                        LonghandId::FontFamily,
+                        LonghandId::FontSize,
+                        LonghandId::FontStyle,
+                        LonghandId::FontWeight,
+                        LonghandId::FontVariantLigatures,
+                        LonghandId::LetterSpacing,
+                        LonghandId::WordSpacing,
+                        LonghandId::WritingMode,
+                    ] {
+                        let value = style
+                            .computed_value_to_string(PropertyDeclarationId::Longhand(property));
+                        target.set_attribute(
+                            cx,
+                            &LocalName::from(property.name()),
+                            AttrValue::String(value.into()),
+                        );
+                    }
+                    if style.get_display().is_none() {
+                        target.set_attribute(
+                            cx,
+                            &LocalName::from("display"),
+                            AttrValue::String("none".into()),
+                        );
+                    }
+                }
+            }
             // Both object geometry and rasterization consume this copy. usvg
             // otherwise uses its own default locale instead of navigator.language.
             if source.has_attribute(&LocalName::from("systemLanguage"))

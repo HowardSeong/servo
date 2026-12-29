@@ -43,6 +43,8 @@ pub(super) struct GraphicsBounds {
     size: Size2D<Au, CSSPixel>,
     transforms: FxHashMap<usize, GraphicsTransform>,
     rects: FxHashMap<usize, GraphicsRect>,
+    text_advances: Vec<f32>,
+    text_ranges: FxHashMap<usize, (usize, usize)>,
 }
 
 #[derive(Clone, Copy, MallocSizeOf)]
@@ -213,6 +215,8 @@ impl SVGSVGElement {
         };
         let mut transforms = FxHashMap::default();
         let mut rects = FxHashMap::default();
+        let mut text_advances = Vec::new();
+        let mut text_ranges = FxHashMap::<usize, (usize, usize)>::default();
         let mut pending = vec![tree.root()];
         while let Some(group) = pending.pop() {
             for node in group.children() {
@@ -224,9 +228,18 @@ impl SVGSVGElement {
                     // spans. Combine shaped glyph cells before transforming
                     // into viewport space, preserving the local getBBox.
                     let mut spans = FxHashMap::<usize, usvg::Rect>::default();
+                    // Each ancestor covers a contiguous range in logical order.
+                    // Store the advances once, even for deeply nested tspans.
+                    let text_start = text_advances.len();
                     for span in text.layouted() {
+                        let start = text_advances.len();
+                        text_advances.extend_from_slice(&span.advances);
                         for id in &span.tspan_ids {
                             if let Some(key) = keys.get(id) {
+                                text_ranges
+                                    .entry(*key)
+                                    .and_modify(|range| range.1 = text_advances.len())
+                                    .or_insert((start, text_advances.len()));
                                 let cells = span.cell_bounds.to_rect();
                                 spans
                                     .entry(*key)
@@ -236,6 +249,9 @@ impl SVGSVGElement {
                                     .or_insert(cells);
                             }
                         }
+                    }
+                    if let Some(key) = keys.get(node.id()) {
+                        text_ranges.insert(*key, (text_start, text_advances.len()));
                     }
                     for (key, local) in spans {
                         if let Some(bounds) = local.transform(text.abs_transform()) {
@@ -298,6 +314,8 @@ impl SVGSVGElement {
         Some(GraphicsBounds {
             size,
             rects,
+            text_advances,
+            text_ranges,
             transforms,
         })
     }
@@ -367,6 +385,19 @@ impl SVGSVGElement {
             *self.graphics_bounds.borrow_mut() = Some(bounds);
         }
         Some(())
+    }
+
+    pub(crate) fn with_text_advances<T>(
+        &self,
+        cx: &mut JSContext,
+        node: &Node,
+        measure: impl FnOnce(&[f32]) -> T,
+    ) -> Option<T> {
+        self.ensure_geometry(cx, false)?;
+        let cache = self.graphics_bounds.borrow();
+        let geometry = cache.as_ref()?;
+        let &(start, end) = geometry.text_ranges.get(&node.to_opaque().0)?;
+        Some(measure(&geometry.text_advances[start..end]))
     }
 
     fn graphics_rect(
