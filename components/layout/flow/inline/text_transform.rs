@@ -15,7 +15,7 @@ use icu_casemap::CaseMapper;
 use icu_casemap::options::TitlecaseOptions;
 use icu_locale_core::LanguageIdentifier;
 use icu_properties::props::{EnumeratedProperty, GeneralCategory, GeneralCategoryGroup};
-use icu_segmenter::WordSegmenter;
+use icu_segmenter::{GraphemeClusterSegmenter, WordSegmenter};
 use icu_segmenter::options::WordBreakInvariantOptions;
 use malloc_size_of_derive::MallocSizeOf;
 #[cfg(test)]
@@ -296,17 +296,35 @@ impl<'a> TextTransformationIterator<'a> {
         // > only transforms spaces (U+0020) to U+3000 IDEOGRAPHIC SPACE within
         // > preserved white space.
 
+        let language = || style.get__x_lang().0.split('-').next().unwrap_or_default();
+        let locale_case = |uppercase| {
+            let tag = language();
+            tag.eq_ignore_ascii_case("lt") ||
+                (uppercase && tag.eq_ignore_ascii_case("el")) ||
+                (!uppercase && (tag.eq_ignore_ascii_case("tr") || tag.eq_ignore_ascii_case("az") ||
+                    text.contains('Σ')))
+        };
         let case_map_iterator = match text_transform.case() {
             TextTransformCase::None | TextTransformCase::MathAuto => {
                 Box::new(iterator) as Box<dyn Iterator<Item = CharacterTransformIteration>>
+            },
+            TextTransformCase::Lowercase if locale_case(false) => {
+                Box::new(contextual_case(iterator, language(), false))
             },
             TextTransformCase::Lowercase => {
                 Box::new(simple_case_transform_iterator(iterator, |character| {
                     CharacterTransformIteration::case_mapped(character.to_lowercase())
                 }))
             },
+            TextTransformCase::Uppercase if locale_case(true) => {
+                Box::new(contextual_case(iterator, language(), true))
+            },
             TextTransformCase::Uppercase => {
-                Box::new(simple_case_transform_iterator(iterator, |character| {
+                let turkic = language().eq_ignore_ascii_case("tr") || language().eq_ignore_ascii_case("az");
+                Box::new(simple_case_transform_iterator(iterator, move |character| {
+                    if turkic && character == 'i' {
+                        return CharacterTransformIteration::one_to_one('İ');
+                    }
                     CharacterTransformIteration::case_mapped(character.to_uppercase())
                 }))
             },
@@ -355,6 +373,66 @@ impl Iterator for TextTransformationIterator<'_> {
         );
         Some(iteration)
     }
+}
+
+// ICU needs the whole run for final sigma, Greek accents and contextual
+// dots. Keep each iteration's consumed UTF-32 length for selection offsets,
+// including source marks which disappear when the cluster is mapped.
+fn contextual_case(
+    input: impl Iterator<Item = CharacterTransformIteration>,
+    language: &str,
+    uppercase: bool,
+) -> std::vec::IntoIter<CharacterTransformIteration> {
+    let mut iterations: Vec<_> = input.collect();
+    let source: String = iterations.iter().flat_map(|item| item.characters()).collect();
+    let mapper = CaseMapper::new();
+    let language = language.parse().unwrap_or(LanguageIdentifier::UNKNOWN);
+    let output = if uppercase {
+        mapper.uppercase_to_string(&source, &language)
+    } else {
+        mapper.lowercase_to_string(&source, &language)
+    };
+    let segmenter = GraphemeClusterSegmenter::new();
+    let mut ends = segmenter.segment_str(&output).skip(1);
+    let mut source_start = 0;
+    let mut output_start = 0;
+    let mut slots = iterations.iter_mut().filter(|item| !item.characters.is_empty());
+    let mut mapped = output.chars();
+    let mut unassigned = mapped.clone().count();
+    let mut available = source.chars().count();
+    let mut pending = 0;
+    for end in segmenter.segment_str(&source).skip(1) {
+        let cluster = &source[source_start..end];
+        // An uppercase expansion can span multiple graphemes (e.g. ß -> SS).
+        // Locale-specific changes to accents stay within those graphemes.
+        let expansion = if uppercase && !cluster.is_ascii() {
+            let isolated = mapper.uppercase_to_string(cluster, &language);
+            segmenter.segment_str(&isolated).skip(1).count().max(1)
+        } else {
+            1
+        };
+        let output_end = ends.nth(expansion - 1).unwrap_or(output.len());
+        pending += output[output_start..output_end].chars().count();
+        let length = cluster.chars().count();
+        for remaining in (0..length).rev() {
+            let slot = slots.next().expect("one source character per nonempty input");
+            available -= 1;
+            // Keep room for the rest of the output even if grapheme
+            // boundaries change in context.
+            let minimum = unassigned.saturating_sub(available * MAX_CASE_MAPPING_LENGTH);
+            let take = pending.saturating_sub(remaining)
+                .max(usize::from(pending > 0))
+                .max(minimum)
+                .min(MAX_CASE_MAPPING_LENGTH);
+            slot.characters = mapped.by_ref().take(take).collect();
+            unassigned -= slot.characters.len();
+            pending = pending.saturating_sub(slot.characters.len());
+        }
+        source_start = end;
+        output_start = output_end;
+    }
+    debug_assert_eq!(unassigned, 0);
+    iterations.into_iter()
 }
 
 fn simple_case_transform_iterator(
@@ -437,6 +515,7 @@ pub(crate) fn capitalization_iterator(
     let mut bounds = word_segmenter.segment_str(&string).peekable();
     let mut current_byte_index = 0;
     let mut pending_word_start = false;
+    let mut dutch_ij = false;
     for iteration in iterations.iter_mut() {
         let bytes_to_advance: usize = iteration
             .characters()
@@ -455,10 +534,17 @@ pub(crate) fn capitalization_iterator(
         // From <https://drafts.csswg.org/css-text-4/#text-transform-property>:
         // > Puts the first typographic letter unit of each word, if lowercase, in titlecase;
         // > other characters are unaffected.
+        if dutch_ij && iteration.characters[0] == 'j' {
+            *iteration = CharacterTransformIteration::one_to_one('J');
+        }
+        dutch_ij = false;
         if iteration.is_one_to_one() &&
             pending_word_start &&
             is_typographic_letter_unit(iteration.characters[0])
         {
+            // Dutch IJ is a digraph at the beginning of a word.
+            dutch_ij = language.language.as_str() == "nl" &&
+                matches!(iteration.characters[0], 'i' | 'I');
             // TODO: text-transform-capitalize-007.html disagrees with the is_lowercase condition.
             if iteration.characters[0].is_lowercase() {
                 *iteration = title_case(iteration.characters[0], &language);
