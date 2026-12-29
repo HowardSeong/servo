@@ -208,6 +208,11 @@ impl Animation {
             animation.css_owner.set(None);
             animation.css_id.set(None);
             animation.needs_free_order.set(true);
+            // Stylo drops a completed transition from its cascade. Removing
+            // that sample must not reset an already settled script object.
+            if animation.is::<CSSTransition>() && animation.play_state() == AnimationPlayState::Finished {
+                continue;
+            }
             animation.cancel_playback(cx);
         }
     }
