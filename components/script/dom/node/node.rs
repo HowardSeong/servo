@@ -124,7 +124,7 @@ use crate::dom::servoparser::serialize_html_fragment;
 use crate::dom::shadowroot::shadowroot::{IsUserAgentWidget, ShadowRoot};
 use crate::dom::text::Text;
 use crate::dom::traversal::LightDomNoGcTraversal;
-use crate::dom::types::{CDATASection, KeyboardEvent, ProcessingInstruction};
+use crate::dom::types::{CDATASection, HTMLOptionElement, HTMLSelectElement, KeyboardEvent, ProcessingInstruction};
 use crate::dom::window::Window;
 use crate::event_loop::document_loader::DocumentLoader;
 use crate::event_loop::script_thread::ScriptThread;
@@ -1666,6 +1666,25 @@ impl Node {
                     None,
                 );
             }
+        }
+
+        // Moving bypasses the ordinary insert/remove hooks. Invalidate live
+        // child lists, structural selectors and derived text on both parents.
+        if &*old_parent == new_parent {
+            vtable_for(new_parent).children_changed(cx, &ChildrenMutation::ReplaceAll);
+        } else {
+            vtable_for(&old_parent).children_changed(
+                cx,
+                &ChildrenMutation::replace(
+                    old_previous_sibling.as_deref(),
+                    &Some(node),
+                    old_next_sibling.as_deref(),
+                ),
+            );
+            vtable_for(new_parent).children_changed(
+                cx,
+                &ChildrenMutation::insert(new_previous_sibling.as_deref(), child),
+            );
         }
 
         // Step 26. Queue a tree mutation record for oldParent with « », « node »,
@@ -3225,8 +3244,17 @@ impl Node {
         };
 
         // Step 5. Remove all parent’s children, in tree order, with suppressObservers set to true.
+        // No intermediate selection is observable while removing the entire
+        // list. Selecting a fallback here would mutate the detached options.
+        let select = parent.downcast::<HTMLSelectElement>();
+        if let Some(select) = select {
+            select.set_removing_all_options(true);
+        }
         for child in &*removed_nodes {
             Node::remove(cx, child, parent, SuppressObserver::Suppressed);
+        }
+        if let Some(select) = select {
+            select.set_removing_all_options(false);
         }
 
         // Step 6. If node is non-null, then insert node into parent before null with suppressObservers set to true.
@@ -4748,6 +4776,15 @@ impl VirtualMethods for Node {
 
         self.owner_doc_unrooted(cx.no_gc())
             .content_and_heritage_changed(cx.no_gc(), self);
+
+        // Option values and labels can depend on text inside wrappers.
+        // Character data changes also arrive here via the text node's parent.
+        let option = self.inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::No)
+            .find(|node| node.is::<HTMLOptionElement>())
+            .map(|node| node.as_rooted());
+        if let Some(option) = option.and_then(DomRoot::downcast::<HTMLOptionElement>) {
+            option.option_content_changed(cx);
+        }
     }
 
     fn moving_steps(&self, cx: &mut JSContext, context: &MoveContext) {

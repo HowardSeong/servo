@@ -131,6 +131,7 @@ pub(crate) struct HTMLSelectElement {
     labels_node_list: MutNullableDom<NodeList>,
     /// <https://html.spec.whatwg.org/multipage/#user-validity>
     user_validity: Cell<bool>,
+    removing_all_options: Cell<bool>,
     validity_state: ValidityStateData,
     shadow_tree: DomRefCell<Option<ShadowTree>>,
 }
@@ -208,6 +209,7 @@ impl HTMLSelectElement {
             form_owner: Default::default(),
             labels_node_list: Default::default(),
             user_validity: Cell::new(false),
+            removing_all_options: Cell::new(false),
             validity_state: Default::default(),
             shadow_tree: Default::default(),
         }
@@ -343,15 +345,21 @@ impl HTMLSelectElement {
         }
         // Step 3. Run the selectedness setting algorithm given selectElement.
         self.selectedness_setting_algorithm(cx);
+        self.update_related_validity_states(cx);
+        self.update_shadow_tree(cx);
         // Step 4. Update a select's descendant selectedcontent elements
         // given selectElement.
         self.update_a_selects_descendant_selectedcontent_elements(cx);
     }
 
+    pub(crate) fn set_removing_all_options(&self, removing: bool) {
+        self.removing_all_options.set(removing);
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#selectedness-setting-algorithm>
     pub(crate) fn selectedness_setting_algorithm(&self, no_gc: &NoGC) -> bool {
         // Step 1. If select has the multiple attribute, then return false.
-        if self.Multiple() {
+        if self.Multiple() || self.removing_all_options.get() {
             return false;
         }
 
@@ -624,36 +632,19 @@ impl HTMLSelectElement {
         }
 
         if selection_did_change {
+            self.update_related_validity_states(cx);
             self.update_shadow_tree(cx);
             self.send_update_notifications();
         }
     }
 
-    fn multiple_attribute_mutated(&self, cx: &mut JSContext, mutation: AttributeMutation) {
-        if mutation.is_removal() {
-            let mut first_enabled: Option<DomRoot<HTMLOptionElement>> = None;
-            let mut first_selected: Option<DomRoot<HTMLOptionElement>> = None;
-
-            for option in self.list_of_options(cx.no_gc()) {
-                if first_selected.is_none() && option.Selected() {
-                    first_selected = Some(DomRoot::from_ref(&option));
-                }
-                option.set_selectedness(cx.no_gc(), false);
-                if first_enabled.is_none() && !option.is_option_disabled(cx.no_gc()) {
-                    first_enabled = Some(DomRoot::from_ref(&option));
-                }
-            }
-
-            if let Some(first_selected) = first_selected {
-                first_selected.set_selectedness(cx.no_gc(), true);
-            } else if self.display_size() == 1 &&
-                let Some(first_enabled) = first_enabled
-            {
-                first_enabled.set_selectedness(cx.no_gc(), true);
-            }
-
-            self.update_shadow_tree(cx);
-        }
+    /// A size or disabledness change can select the first enabled option.
+    /// Even without a selection change the placeholder rules may have changed.
+    pub(crate) fn refresh_selection(&self, cx: &mut JSContext) {
+        self.selectedness_setting_algorithm(cx.no_gc());
+        self.update_related_validity_states(cx);
+        self.update_shadow_tree(cx);
+        self.update_a_selects_descendant_selectedcontent_elements(cx);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#send-select-update-notifications>
@@ -959,6 +950,7 @@ impl HTMLSelectElementMethods<crate::DomTypeHolder> for HTMLSelectElement {
         }
 
         if selection_did_change {
+            self.update_related_validity_states(cx);
             self.update_shadow_tree(cx);
         }
     }
@@ -1010,8 +1002,14 @@ impl VirtualMethods for HTMLSelectElement {
             .unwrap()
             .attribute_mutated(cx, attr, mutation);
         match *attr.local_name() {
-            local_name!("multiple") => {
-                self.multiple_attribute_mutated(cx, mutation);
+            local_name!("multiple") | local_name!("size") => {
+                // Collapsing a multi-select retains the first selected option.
+                if *attr.local_name() == local_name!("multiple") && mutation.is_removal() &&
+                    let Some(first) = self.list_of_options(cx.no_gc()).find(|option| option.Selected())
+                {
+                    self.pick_option(cx.no_gc(), &first);
+                }
+                self.refresh_selection(cx);
             },
             local_name!("required") => {
                 self.update_related_validity_states(cx);

@@ -36,7 +36,7 @@ use crate::dom::html::htmlselectelement::HTMLSelectElement;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{
-    BindContext, ChildrenMutation, CloneChildrenFlag, MoveContext, Node, NodeTraits, UnbindContext,
+    BindContext, CloneChildrenFlag, MoveContext, Node, NodeTraits, UnbindContext,
 };
 use crate::dom::text::Text;
 use crate::dom::types::DocumentFragment;
@@ -164,6 +164,25 @@ impl HTMLOptionElement {
         };
 
         position.try_into().unwrap_or(0)
+    }
+
+    pub(crate) fn option_content_changed(&self, cx: &mut JSContext) {
+        if !self.upcast::<Element>().has_attribute(&local_name!("value")) {
+            self.update_select_validity(cx);
+        }
+
+        // Changing the descendants of a selected option can change its displayed label
+        // if it does not have a label attribute
+        if !self
+            .upcast::<Element>()
+            .has_attribute(&local_name!("label")) &&
+            let Some(owner_select) = self.cached_nearest_ancestor_select() &&
+            owner_select
+                .selected_option(cx.no_gc())
+                .is_some_and(|selected_option| *self == **selected_option)
+        {
+            owner_select.update_shadow_tree(cx);
+        }
     }
 
     fn update_select_validity(&self, cx: &mut JSContext) {
@@ -543,6 +562,11 @@ impl VirtualMethods for HTMLOptionElement {
             .attribute_mutated(cx, attr, mutation);
         match *attr.local_name() {
             local_name!("disabled") => {
+                if let Some(select) = self.cached_nearest_ancestor_select() {
+                    select.refresh_selection(cx);
+                }
+            },
+            local_name!("value") => {
                 self.update_select_validity(cx);
             },
             local_name!("selected") => {
@@ -595,12 +619,28 @@ impl VirtualMethods for HTMLOptionElement {
             super_type.bind_to_tree(cx, context);
         }
 
-        // TODO: When several selected option elements are added at once, the specification doesn't
-        // say which one should win. Firefox chooses the last one and we should do the same here.
-        // This should ensure that all selected `<option>` elements outside of the inserted subtree
-        // are unselected.
-        if let Some(select) = self.nearest_ancestor_select() {
-            self.pick_if_selected_in_select(cx, &select);
+        // A subtree is already linked when its first option binds. Pick the last
+        // selected option in that subtree before clearing any earlier selections.
+        if let Some(select) = self.nearest_ancestor_select() &&
+            !select.Multiple() &&
+            self.cached_nearest_ancestor_select().as_deref() != Some(&*select)
+        {
+            let root = self.upcast::<Node>()
+                .inclusive_ancestors(ShadowIncluding::No)
+                .take_while(|node| &**node != context.parent)
+                .last();
+            if let Some(ref root) = root && root.is::<HTMLOptionElement>() {
+                self.pick_if_selected_in_select(cx, &select);
+            } else if let Some(root) = root {
+                let picked = select.list_of_options(cx.no_gc())
+                    .filter(|option| option.Selected() &&
+                        root.is_inclusive_ancestor_of(cx.no_gc(), option.upcast::<Node>()))
+                    .last()
+                    .map(|option| option.as_rooted());
+                if let Some(picked) = picked {
+                    select.pick_option(cx.no_gc(), &picked);
+                }
+            }
         }
 
         self.update_nearest_ancestor_selection(cx);
@@ -623,25 +663,6 @@ impl VirtualMethods for HTMLOptionElement {
                     select: select.as_traced(),
                 }),
             );
-        }
-    }
-
-    fn children_changed(&self, cx: &mut JSContext, mutation: &ChildrenMutation) {
-        if let Some(super_type) = self.super_type() {
-            super_type.children_changed(cx, mutation);
-        }
-
-        // Changing the descendants of a selected option can change it's displayed label
-        // if it does not have a label attribute
-        if !self
-            .upcast::<Element>()
-            .has_attribute(&local_name!("label")) &&
-            let Some(owner_select) = self.cached_nearest_ancestor_select() &&
-            owner_select
-                .selected_option(cx.no_gc())
-                .is_some_and(|selected_option| *self == **selected_option)
-        {
-            owner_select.update_shadow_tree(cx);
         }
     }
 
