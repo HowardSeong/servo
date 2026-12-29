@@ -11,6 +11,7 @@ use style::values::generics::grid::{
     TrackList, TrackListValue, TrackSize,
 };
 use style::values::generics::length::GenericLengthPercentageOrNormal;
+use style::values::specified::Contain;
 use style::{Atom, OwnedSlice};
 use style_traits::ToCss;
 
@@ -262,7 +263,19 @@ impl Subgrid {
         }
     }
 
+    // An out-of-flow box cannot be a grid item. A grid which would
+    // independently establish a formatting context cannot share tracks.
+    pub fn eligible(style: &ComputedValues) -> bool {
+        let box_style = style.get_box();
+        !box_style.position.is_absolutely_positioned()
+            && !box_style.get_container_type().is_size_container_type()
+            && !box_style.get_contain().intersects(Contain::LAYOUT | Contain::PAINT)
+    }
+
     pub fn applies(style: &ComputedValues) -> bool {
+        if !Self::eligible(style) {
+            return false;
+        }
         let position = style.get_position();
         matches!(
             position.grid_template_columns,
@@ -280,6 +293,9 @@ impl Subgrid {
         style: &ComputedValues,
         parent_style: &ComputedValues,
     ) -> Option<Self> {
+        if !Self::eligible(style) {
+            return None;
+        }
         let parent_mode = parent_style.writing_mode;
         let position = style.get_position();
         let ltr = style.writing_mode.is_bidi_ltr();

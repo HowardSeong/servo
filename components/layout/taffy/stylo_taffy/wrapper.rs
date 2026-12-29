@@ -15,6 +15,7 @@ use style::{Atom, OwnedSlice};
 use super::{as_clamped_i16, convert, stylo};
 use crate::fragment_tree::FragmentFlags;
 use crate::style_ext::ComputedValuesExt;
+use crate::taffy::subgrid::Subgrid;
 
 /// A wrapper struct for anything that Deref's to a [`ComputedValues`], which
 /// implements Taffy's layout traits and can used with Taffy's layout algorithms.
@@ -37,6 +38,7 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<'_, T> {
     fn inherits_axis(&self, inline: bool) -> bool {
         if self.style.get_box().display.inside()
             != style::values::specified::box_::DisplayInside::Grid
+            || !Subgrid::eligible(&self.style)
         {
             return false;
         }
@@ -101,6 +103,14 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<'_, T> {
         } else {
             size
         };
+        // In a shared axis the grid area determines the item's size,
+        // ignoring preferred, minimum and maximum sizes on that axis.
+        if self.inherits_axis(true) {
+            size.width = U::AUTO;
+        }
+        if self.inherits_axis(false) {
+            size.height = U::AUTO;
+        }
         // Taffy can use a definite dimension without calling compute_child_layout.
         // Respect a specified size on the standalone axis of the subgrid.
         if let Some(item) = self.contribution.filter(|item| item.constrained_standalone) {
@@ -251,6 +261,20 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<'_,
         let mut sides = self
             .contribution
             .map_or_else(|| self.item_margins(), |item| item.margin);
+        // Auto margins cannot absorb space in a stretched shared axis.
+        let zero_auto = |side: &mut taffy::LengthPercentageAuto| {
+            if matches!(side.expand(), taffy::ExpandedLengthPercentageAuto::Auto) {
+                *side = taffy::LengthPercentageAuto::length(0.);
+            }
+        };
+        if self.inherits_axis(true) {
+            zero_auto(&mut sides.left);
+            zero_auto(&mut sides.right);
+        }
+        if self.inherits_axis(false) {
+            zero_auto(&mut sides.top);
+            zero_auto(&mut sides.bottom);
+        }
         if let Some(shift) = self.baseline_shift {
             let edge = match (shift.inline, shift.from_end) {
                 (true, true) => &mut sides.right,
