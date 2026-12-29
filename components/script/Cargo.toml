@@ -147,6 +147,7 @@ strum = { workspace = true }
 stylo = { workspace = true }
 stylo_atoms = { workspace = true }
 stylo_dom = { workspace = true }
+svgtypes = { workspace = true }
 stylo_malloc_size_of = { workspace = true }
 stylo_traits = { workspace = true }
 swapper = { workspace = true }

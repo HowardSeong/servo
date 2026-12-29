@@ -22,6 +22,7 @@ pub(crate) mod svggelement;
 pub(crate) mod svggeometryelement;
 pub(crate) mod svggradientelement;
 pub(crate) mod svggraphicselement;
+pub(crate) mod svgforeignobjectelement;
 pub(crate) mod svgimageelement;
 pub(crate) mod svglineargradientelement;
 pub(crate) mod svglineelement;

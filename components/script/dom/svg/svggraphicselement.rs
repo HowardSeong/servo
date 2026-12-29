@@ -6,10 +6,17 @@ use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix};
 use stylo_dom::ElementState;
 
+use crate::dom::bindings::codegen::Bindings::SVGGraphicsElementBinding::{
+    SVGBoundingBoxOptions, SVGGraphicsElementMethods,
+};
 use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::root::DomRoot;
 use crate::dom::document::Document;
+use crate::dom::domrect::DOMRect;
 use crate::dom::node::virtualmethods::VirtualMethods;
+use crate::dom::node::{Node, NodeTraits};
 use crate::dom::svg::svgelement::SVGElement;
+use crate::dom::svg::svgsvgelement::SVGSVGElement;
 
 #[dom_struct]
 pub(crate) struct SVGGraphicsElement {
@@ -45,5 +52,36 @@ impl SVGGraphicsElement {
 impl VirtualMethods for SVGGraphicsElement {
     fn super_type(&self) -> Option<&dyn VirtualMethods> {
         Some(self.upcast::<SVGElement>() as &dyn VirtualMethods)
+    }
+}
+
+impl SVGGraphicsElementMethods<crate::DomTypeHolder> for SVGGraphicsElement {
+    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGGraphicsElement__getBBox>
+    fn GetBBox(
+        &self,
+        cx: &mut js::context::JSContext,
+        options: &SVGBoundingBoxOptions,
+    ) -> DomRoot<DOMRect> {
+        let node = self.upcast::<Node>();
+        let outer = node.outer_svg_viewport();
+        let viewport = outer
+            .as_deref()
+            .or_else(|| self.downcast::<SVGSVGElement>());
+        // The object bounds exclude the element's own transform and any
+        // viewport scroll. Marker and clipping options need separate geometry.
+        let bounds = if options.fill || options.stroke {
+            viewport.and_then(|svg| svg.graphics_user_bounds(cx, node, options.stroke))
+        } else {
+            None
+        };
+        let [x, y, width, height] = bounds.unwrap_or_default();
+        DOMRect::new(
+            cx,
+            self.owner_window().upcast(),
+            x.into(),
+            y.into(),
+            width.into(),
+            height.into(),
+        )
     }
 }

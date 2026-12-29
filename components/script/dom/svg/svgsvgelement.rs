@@ -5,12 +5,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use app_units::Au;
 use atomic_refcell::AtomicRefCell;
-use euclid::{Point2D, Rect, Size2D};
-use resvg::usvg;
-use rustc_hash::FxHashMap;
-use style_traits::CSSPixel;
 use base64::Engine as _;
 use cssparser::Parser;
 use dom_struct::dom_struct;
@@ -56,13 +51,8 @@ use crate::dom::svg::svgangle::SVGAngle;
 use crate::dom::svg::svgpoint::SVGPoint;
 use crate::dom::svg::svgrect::SVGRect;
 
-/// Geometry relative to the replaced SVG's content origin. Scrolling and
-/// repositioning the outer box do not require reparsing the graphics tree.
-#[derive(MallocSizeOf)]
-struct GraphicsBounds {
-    size: Size2D<Au, CSSPixel>,
-    rects: FxHashMap<usize, Rect<Au, CSSPixel>>,
-}
+mod bounds;
+use self::bounds::GraphicsBounds;
 
 #[dom_struct]
 pub(crate) struct SVGSVGElement {
@@ -138,105 +128,6 @@ impl SVGSVGElement {
         self.resolve_presentation_variables(cx, &cloned_node);
         self.process_use_elements(cx, &cloned_node);
         Some(cloned_node)
-    }
-
-    fn collect_graphics_bounds(
-        &self,
-        cx: &mut JSContext,
-        size: Size2D<Au, CSSPixel>,
-    ) -> Option<GraphicsBounds> {
-        let copy = self.image_copy(cx)?;
-        let root = copy.downcast::<Element>()?;
-        for (name, value) in [
-            (local_name!("width"), size.width),
-            (local_name!("height"), size.height),
-        ] {
-            root.set_attribute(
-                cx,
-                &name,
-                AttrValue::String(value.to_f32_px().to_string().into()),
-            );
-        }
-
-        // Keep fragment references intact. Only the private measurement copy
-        // needs identifiers for anonymous shapes and groups.
-        let mut keys = FxHashMap::default();
-        let original = self.upcast::<Node>().traverse_preorder(ShadowIncluding::No);
-        for (source, clone) in original.zip(copy.traverse_preorder(ShadowIncluding::No)) {
-            let Some(element) = clone.downcast::<Element>() else {
-                continue;
-            };
-            if !source.is::<SVGElement>() {
-                continue;
-            }
-            let key = source.to_opaque().0;
-            let id = match element.get_id() {
-                Some(id) if !id.is_empty() => id.to_string(),
-                _ => {
-                    let id = format!("servo-{}-{}", self.uuid, keys.len());
-                    element.set_attribute(
-                        cx,
-                        &local_name!("id"),
-                        AttrValue::Atom(id.as_str().into()),
-                    );
-                    id
-                },
-            };
-            keys.entry(id).or_insert(key);
-        }
-        let xml: String = copy.xml_serialize(TraversalScope::IncludeNode).ok()?.into();
-        let mut resolvers = usvg::Resolvers::default();
-        // A geometry query must not open external resources or decode images.
-        resolvers.image_href.resolve_string = Box::new(|_, _, _| None);
-        resolvers.image_href.resolve_data = Box::new(|_, _, _, _| None);
-        let tree = usvg::Tree::from_str(&xml, &usvg::Options::default(), &resolvers).ok()?;
-        let mut rects = FxHashMap::default();
-        let mut pending = vec![tree.root()];
-        while let Some(group) = pending.pop() {
-            for node in group.children() {
-                if let usvg::Node::Group(child) = node {
-                    pending.push(child);
-                }
-                if let Some(key) = keys.get(node.id())
-                    && let Some(bounds) = node.abs_bounding_box()
-                {
-                    rects.insert(
-                        *key,
-                        Rect::new(
-                            Point2D::new(Au::from_f32_px(bounds.x()), Au::from_f32_px(bounds.y())),
-                            Size2D::new(
-                                Au::from_f32_px(bounds.width()),
-                                Au::from_f32_px(bounds.height()),
-                            ),
-                        ),
-                    );
-                }
-            }
-        }
-        Some(GraphicsBounds { size, rects })
-    }
-
-    pub(crate) fn graphics_client_rect(
-        &self,
-        cx: &mut JSContext,
-        node: &Node,
-    ) -> Option<Rect<Au, CSSPixel>> {
-        let viewport = self.upcast::<Node>().content_box(cx)?;
-        if viewport.is_empty() {
-            return None;
-        }
-        if self
-            .graphics_bounds
-            .borrow()
-            .as_ref()
-            .is_none_or(|cache| cache.size != viewport.size)
-        {
-            let bounds = self.collect_graphics_bounds(cx, viewport.size)?;
-            *self.graphics_bounds.borrow_mut() = Some(bounds);
-        }
-        let cache = self.graphics_bounds.borrow();
-        let rect = cache.as_ref()?.rects.get(&node.to_opaque().0)?;
-        Some(rect.translate(viewport.origin.to_vector()))
     }
 
     /// Returns whether layout must consume a new serialization result.

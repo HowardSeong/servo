@@ -1,0 +1,324 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+use crate::dom::bindings::codegen::Bindings::ElementBinding::ElementMethods;
+use crate::dom::svg::svgrectelement::SVGRectElement;
+use crate::event_loop::svg_font::SvgFontResolver;
+use app_units::Au;
+use euclid::{Point2D, Rect, Size2D};
+use resvg::usvg;
+use rustc_hash::FxHashMap;
+use style_traits::CSSPixel;
+
+use super::SVGSVGElement;
+use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+use crate::dom::bindings::codegen::Bindings::SVGAnimatedLengthBinding::SVGAnimatedLengthMethods;
+use crate::dom::bindings::codegen::Bindings::SVGLengthBinding::SVGLengthMethods;
+use crate::dom::bindings::codegen::Bindings::SVGUseElementBinding::SVGUseElementMethods;
+use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::root::DomRoot;
+use crate::dom::element::Element;
+use crate::dom::iterators::ShadowIncluding;
+use crate::dom::node::{Node, NodeTraits};
+use crate::dom::svg::svgelement::SVGElement;
+use crate::dom::svg::svguseelement::SVGUseElement;
+use html5ever::{LocalName, local_name};
+use js::context::JSContext;
+use style::attr::AttrValue;
+use xml5ever::serialize::TraversalScope;
+
+/// Geometry relative to the replaced SVG's content origin. Scrolling and
+/// repositioning the outer box do not require reparsing the graphics tree.
+#[derive(MallocSizeOf)]
+pub(super) struct GraphicsBounds {
+    size: Size2D<Au, CSSPixel>,
+    rects: FxHashMap<usize, GraphicsRect>,
+}
+
+#[derive(Clone, Copy, MallocSizeOf)]
+struct GraphicsRect {
+    viewport: Rect<Au, CSSPixel>,
+    local: [f32; 4],
+    stroke: [f32; 4],
+}
+
+impl GraphicsRect {
+    fn from_bounds(viewport: usvg::Rect, local: usvg::Rect, stroke: Option<usvg::Rect>) -> Self {
+        let values = |rect: usvg::Rect| [rect.x(), rect.y(), rect.width(), rect.height()];
+        Self {
+            viewport: Rect::new(
+                Point2D::new(Au::from_f32_px(viewport.x()), Au::from_f32_px(viewport.y())),
+                Size2D::new(
+                    Au::from_f32_px(viewport.width()),
+                    Au::from_f32_px(viewport.height()),
+                ),
+            ),
+            local: values(local),
+            stroke: values(stroke.unwrap_or(local)),
+        }
+    }
+}
+
+impl SVGSVGElement {
+    fn parse_geometry(&self, xml: &str) -> Option<usvg::Tree> {
+        let fonts = SvgFontResolver::new(self.owner_window().font_context());
+        let mut resolvers = usvg::Resolvers {
+            font: &fonts,
+            ..Default::default()
+        };
+        // A geometry query must not open external resources or decode images.
+        resolvers.image_href.resolve_string = Box::new(|_, _, _| None);
+        resolvers.image_href.resolve_data = Box::new(|_, _, _, _| None);
+        usvg::Tree::from_str(xml, &usvg::Options::default(), &resolvers).ok()
+    }
+
+    fn collect_graphics_bounds(
+        &self,
+        cx: &mut JSContext,
+        size: Size2D<Au, CSSPixel>,
+    ) -> Option<GraphicsBounds> {
+        let copy = self.image_copy(cx)?;
+        let root = copy.downcast::<Element>()?;
+        for (name, value) in [
+            (local_name!("width"), size.width),
+            (local_name!("height"), size.height),
+        ] {
+            root.set_attribute(
+                cx,
+                &name,
+                // usvg requires a nonempty raster viewport even when the
+                // caller only needs a shape's unscaled user-space bounds.
+                AttrValue::String(value.to_f32_px().max(f32::EPSILON).to_string().into()),
+            );
+        }
+
+        // Keep fragment references intact. Only the private measurement copy
+        // needs identifiers for anonymous shapes and groups.
+        let mut keys = FxHashMap::default();
+        let mut replaced = Vec::new();
+        let original = self.upcast::<Node>().traverse_preorder(ShadowIncluding::No);
+        for (source, clone) in original.zip(copy.traverse_preorder(ShadowIncluding::No)) {
+            let Some(element) = clone.downcast::<Element>() else {
+                continue;
+            };
+            if !source.is::<SVGElement>() {
+                continue;
+            }
+            let key = source.to_opaque().0;
+            let id = match element.get_id() {
+                Some(id) if !id.is_empty() => id.to_string(),
+                _ => {
+                    let id = format!("servo-{}-{}", self.uuid, keys.len());
+                    element.set_attribute(
+                        cx,
+                        &local_name!("id"),
+                        AttrValue::Atom(id.as_str().into()),
+                    );
+                    id
+                },
+            };
+            if matches!(&**element.local_name(), "image" | "foreignObject") {
+                replaced.push(DomRoot::from_ref(element));
+            }
+            keys.entry(id).or_insert(key);
+        }
+        // Replaced elements occupy their positioning rectangle, independent
+        // of the intrinsic image ratio or the foreign document's contents.
+        for element in replaced {
+            let rect = SVGRectElement::new(
+                cx,
+                LocalName::from("rect"),
+                None,
+                &self.owner_document(),
+                None,
+            );
+            let shape = rect.upcast::<Element>();
+            for name in [
+                "id",
+                "x",
+                "y",
+                "width",
+                "height",
+                "transform",
+                "display",
+                "style",
+                "class",
+            ] {
+                if let Some(value) = element.GetAttribute(name.into()) {
+                    let parsed = if name == "id" {
+                        AttrValue::Atom(value.into())
+                    } else {
+                        AttrValue::String(value.into())
+                    };
+                    shape.set_attribute(cx, &LocalName::from(name), parsed);
+                }
+            }
+            let node = element.upcast::<Node>();
+            node.GetParentNode()?
+                .ReplaceChild(cx, shape.upcast(), node)
+                .ok()?;
+        }
+        let xml: String = copy.xml_serialize(TraversalScope::IncludeNode).ok()?.into();
+        let tree = self.parse_geometry(&xml)?;
+        let mut rects = FxHashMap::default();
+        let mut pending = vec![tree.root()];
+        while let Some(group) = pending.pop() {
+            for node in group.children() {
+                if let usvg::Node::Group(child) = node {
+                    pending.push(child);
+                }
+                if let Some(key) = keys.get(node.id())
+                    && let Some(bounds) = node.abs_bounding_box()
+                    && let Some(local) = node.bounding_box()
+                {
+                    rects.insert(
+                        *key,
+                        GraphicsRect::from_bounds(bounds, local, node.stroke_bounding_box()),
+                    );
+                }
+            }
+        }
+        // usvg wraps the scene in an anonymous group when it applies a
+        // root transform or viewBox. Its local bounds exclude this mapping.
+        let scene = tree.root();
+        let user_space = match scene.children() {
+            [usvg::Node::Group(group)]
+                if group.id().is_empty()
+                    && (root.GetAttribute("viewBox".into()).is_some()
+                        || root.GetAttribute("transform".into()).is_some()) =>
+            {
+                group.as_ref()
+            },
+            _ => scene,
+        };
+        if let Some(bounds) = scene.abs_bounding_box()
+            && let Some(local) = user_space.bounding_box()
+        {
+            rects.insert(
+                self.upcast::<Node>().to_opaque().0,
+                GraphicsRect::from_bounds(bounds, local, user_space.stroke_bounding_box()),
+            );
+        }
+        Some(GraphicsBounds { size, rects })
+    }
+
+    fn graphics_rect(
+        &self,
+        cx: &mut JSContext,
+        node: &Node,
+        require_visible_viewport: bool,
+    ) -> Option<(Point2D<Au, CSSPixel>, GraphicsRect)> {
+        let viewport = self.upcast::<Node>().content_box(cx)?;
+        if require_visible_viewport && viewport.is_empty() {
+            return None;
+        }
+        if self
+            .graphics_bounds
+            .borrow()
+            .as_ref()
+            .is_none_or(|cache| cache.size != viewport.size)
+        {
+            let bounds = self.collect_graphics_bounds(cx, viewport.size)?;
+            *self.graphics_bounds.borrow_mut() = Some(bounds);
+        }
+        let cache = self.graphics_bounds.borrow();
+        let rect = cache.as_ref()?.rects.get(&node.to_opaque().0)?;
+        Some((viewport.origin, *rect))
+    }
+
+    pub(crate) fn graphics_client_rect(
+        &self,
+        cx: &mut JSContext,
+        node: &Node,
+    ) -> Option<Rect<Au, CSSPixel>> {
+        let (origin, rect) = self.graphics_rect(cx, node, true)?;
+        Some(rect.viewport.translate(origin.to_vector()))
+    }
+
+    pub(crate) fn graphics_user_bounds(
+        &self,
+        cx: &mut JSContext,
+        node: &Node,
+        stroke: bool,
+    ) -> Option<[f32; 4]> {
+        if let Some((_, rect)) = self.graphics_rect(cx, node, false) {
+            let mut result = if stroke { rect.stroke } else { rect.local };
+            // usvg represents <use> positioning as a group transform. Its
+            // x/y are geometry in the referencing element's user space.
+            if let Some(instance) = node.downcast::<SVGUseElement>() {
+                for (axis, length) in [instance.X(cx), instance.Y(cx)].into_iter().enumerate() {
+                    if let Ok(value) = length.BaseVal(cx).GetValue(cx) {
+                        result[axis] += *value;
+                    }
+                }
+            }
+            return Some(result);
+        }
+        let element = node.downcast::<Element>()?;
+        let name = &**element.local_name();
+        // The paint tree drops paths with no drawable segments. SVG still
+        // defines a point at the last move or the sole vertex.
+        let single_point = match name {
+            "polygon" | "polyline" => {
+                let points: String = element.GetAttribute("points".into())?.into();
+                let mut vertices = svgtypes::PointsParser::from(points.as_str());
+                let first = vertices.next()?;
+                vertices.next().is_none().then_some(first)
+            },
+            "path" => {
+                let data: String = element.GetAttribute("d".into())?.into();
+                let mut last = None;
+                for segment in svgtypes::SimplifyingPathParser::from(data.as_str()) {
+                    if let Ok(svgtypes::SimplePathSegment::MoveTo { x, y }) = segment {
+                        last = Some((x, y));
+                    } else {
+                        last = None;
+                        break;
+                    }
+                }
+                last
+            },
+            _ => None,
+        };
+        if let Some((x, y)) = single_point {
+            let (x, y) = (x as f32, y as f32);
+            return (x.is_finite() && y.is_finite()).then_some([x, y, 0., 0.]);
+        }
+
+        // A shape inside a definition or a hidden ancestor still has its
+        // own user-space bounds. Measure it separately without contributing
+        // to the painted parent's bounds or client rects.
+        if !matches!(
+            name,
+            "rect" | "circle" | "ellipse" | "line" | "path" | "polygon" | "polyline" | "g"
+        ) {
+            return None;
+        }
+        let viewport = self.upcast::<Node>().content_box(cx)?;
+        let shape = Node::clone(
+            cx,
+            node,
+            None,
+            crate::dom::node::CloneChildrenFlag::CloneChildren,
+            None,
+        );
+        let target = shape.downcast::<Element>()?;
+        target.set_attribute(cx, &local_name!("id"), AttrValue::Atom("measured".into()));
+        let xml = shape.xml_serialize(TraversalScope::IncludeNode).ok()?;
+        let document = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}">{}</svg>"#,
+            viewport.size.width.to_f32_px().max(f32::EPSILON),
+            viewport.size.height.to_f32_px().max(f32::EPSILON),
+            String::from(xml)
+        );
+        let tree = self.parse_geometry(&document)?;
+        let graphic = tree.node_by_id("measured")?;
+        let rect = if stroke {
+            graphic.stroke_bounding_box()?
+        } else {
+            graphic.bounding_box()?
+        };
+        Some([rect.x(), rect.y(), rect.width(), rect.height()])
+    }
+}
