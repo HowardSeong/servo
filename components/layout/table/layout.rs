@@ -1210,7 +1210,7 @@ impl<'a> TableLayout<'a> {
         let mut row_sizes = (0..self.table.size.height)
             .map(|row_index| {
                 let (mut max_ascent, mut max_descent, mut max_row_height) =
-                    (Au::zero(), Au::zero(), Au::zero());
+                    (Au::zero(), None::<Au>, Au::zero());
 
                 for column_index in 0..self.table.size.width {
                     let cell = match self.table.slots[row_index][column_index] {
@@ -1245,14 +1245,16 @@ impl<'a> TableLayout<'a> {
                         // rows. The descent portion of the cell in cells that do span rows
                         // may extend into other rows.
                         if cell.rowspan == 1 {
-                            max_descent.max_assign(
-                                layout.layout.content_block_size - ascent + border_padding_end,
-                            );
+                            // Overflowing content can place a cell's baseline below its
+                            // bottom border. Preserve negative descents so the baseline
+                            // does not increase a row when all its cells overflow.
+                            let descent = layout.layout.content_block_size - ascent + border_padding_end;
+                            max_descent = Some(max_descent.map_or(descent, |old| old.max(descent)));
                         }
                     }
                 }
                 self.row_baselines.push(max_ascent);
-                max_row_height.max(max_ascent + max_descent)
+                max_row_height.max(max_ascent + max_descent.unwrap_or_default())
             })
             .collect::<Vec<_>>();
         self.calculate_row_sizes_after_first_layout(&mut row_sizes, writing_mode);
