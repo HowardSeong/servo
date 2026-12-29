@@ -16,10 +16,10 @@ use style::values::specified::animation::Scroller;
 use time::Duration;
 
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
-use crate::dom::bindings::codegen::Bindings::ElementBinding::ElementMethods;
 use crate::dom::bindings::codegen::Bindings::ScrollTimelineBinding::ScrollTimelineMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::iterators::ShadowIncluding;
+use crate::dom::node::NodeTraits;
 use crate::dom::types::{AnimationTimeline, Element, Node, Window};
 
 #[dom_struct]
@@ -159,14 +159,9 @@ fn geometry(cx: &mut JSContext, source: &Element, axis: ScrollAxis) -> Option<(f
     let vertical = source.style(cx)?.writing_mode.is_vertical();
     // A viewport scroller can have visible overflow. A regular element with
     // visible overflow has no scroll timeline even if its content is larger.
-    if !source.establishes_scroll_container_without_reflow()
-        && source
-            .upcast::<Node>()
-            .owner_doc()
-            .GetScrollingElement(cx)
-            .as_deref()
-            != Some(source)
-    {
+    let node = source.upcast::<Node>();
+    let viewport = node.owner_doc().GetScrollingElement(cx).as_deref() == Some(source);
+    if !viewport && !source.establishes_scroll_container_without_reflow() {
         return None;
     }
     let horizontal = match axis {
@@ -175,22 +170,20 @@ fn geometry(cx: &mut JSContext, source: &Element, axis: ScrollAxis) -> Option<(f
         ScrollAxis::Inline => !vertical,
         ScrollAxis::Block => vertical,
     };
-    let (offset, range) = if horizontal {
-        (
-            source.ScrollLeft(cx),
-            source.ScrollWidth(cx) - source.ClientWidth(cx),
-        )
+    // scrollHeight and clientHeight round independently to integers.
+    // A fractional maximum offset must still produce exactly 100%.
+    let (offset, extent) = node
+        .owner_window()
+        .scroll_timeline_geometry(cx, node, viewport)?;
+    let (position, range) = if horizontal {
+        (offset.x, extent.x)
     } else {
-        (
-            source.ScrollTop(cx),
-            source.ScrollHeight(cx) - source.ClientHeight(cx),
-        )
+        (offset.y, extent.y)
     };
-    if range <= 0 {
+    if range <= 0. {
         return None;
     }
-    let extent = f64::from(range);
-    Some((offset.abs().min(extent), extent))
+    Some((f64::from(position.abs().min(range)), f64::from(range)))
 }
 
 impl ScrollTimeline {

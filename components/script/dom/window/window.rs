@@ -3351,6 +3351,24 @@ impl Window {
             .query_scrolling_area(node.map(Node::to_trusted_node_address))
     }
 
+    pub(crate) fn scroll_timeline_geometry(
+        &self,
+        cx: &mut JSContext,
+        node: &Node,
+        viewport: bool,
+    ) -> Option<(Vector2D<f32, LayoutPixel>, Vector2D<f32, LayoutPixel>)> {
+        let id = if viewport {
+            self.pipeline_id().root_scroll_id()
+        } else {
+            ExternalScrollId(
+                combine_id_with_fragment_type(node.to_opaque().id(), FragmentType::FragmentBody),
+                self.pipeline_id().into(),
+            )
+        };
+        self.layout_reflow(cx, QueryMsg::ScrollingAreaOrOffsetQuery);
+        self.layout.borrow().scroll_timeline_geometry(id)
+    }
+
     pub(crate) fn scroll_offset_query(
         &self,
         cx: &mut JSContext,

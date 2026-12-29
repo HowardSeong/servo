@@ -676,6 +676,20 @@ impl ScrollTree {
         })
     }
 
+    /// Sample offset and range from the same scroll frame before CSSOM rounding.
+    pub fn scroll_timeline_geometry(
+        &self,
+        id: ExternalScrollId,
+    ) -> Option<(LayoutVector2D, LayoutVector2D)> {
+        self.nodes.iter().find_map(|node| match &node.info {
+            SpatialTreeNodeInfo::Scroll(info) if info.external_id == id => {
+                let (min, max) = info.scroll_range();
+                Some((info.offset, max - min))
+            },
+            _ => None,
+        })
+    }
+
     /// Get the scroll offset for the given [`ExternalScrollId`] or `None` if that node cannot
     /// be found in the tree.
     pub fn scroll_offset(&self, id: ExternalScrollId) -> Option<LayoutVector2D> {

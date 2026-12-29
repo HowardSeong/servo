@@ -361,6 +361,12 @@ pub trait Layout {
         requested: LayoutVector2D,
     ) -> Option<LayoutVector2D>;
 
+    /// Sample the offset and unrounded scroll extent together.
+    fn scroll_timeline_geometry(
+        &self,
+        id: ExternalScrollId,
+    ) -> Option<(LayoutVector2D, LayoutVector2D)>;
+
     /// Get the scroll offset of the given scroll node with id of [`ExternalScrollId`] or `None` if it does
     /// not exist in the tree.
     fn scroll_offset(&self, id: ExternalScrollId) -> Option<LayoutVector2D>;
