@@ -5,7 +5,7 @@
 use app_units::Au;
 use malloc_size_of_derive::MallocSizeOf;
 use parking_lot::Mutex;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use style::dom::OpaqueNode;
 use style::properties::ComputedValues;
 use style::values::computed::ContainerType;
@@ -40,6 +40,37 @@ pub(crate) fn allows_size_containment(style: &ComputedValues) -> bool {
     display.inside() != DisplayInside::Table && display.outside() != DisplayOutside::InternalTable
 }
 
+// The height measured with stale descendant styles may reject a float band
+// that would fit after querying its inline size. Keep the actual layout valid
+// while trying these candidates in order, without backing up to an earlier band.
+#[derive(Default)]
+pub(crate) struct QueryPlacements(Mutex<FxHashMap<OpaqueNode, FloatPlacement>>);
+
+#[derive(Default)]
+struct FloatPlacement {
+    clearance: Au,
+    inline_limit: Option<Au>,
+    candidates: Vec<(Au, Au)>,
+}
+
+impl QueryPlacements {
+    pub fn begin(&self, node: OpaqueNode) -> Au {
+        let mut placements = self.0.lock();
+        let placement = placements.entry(node).or_default();
+        placement.candidates.clear();
+        placement.clearance
+    }
+
+    pub fn record(&self, node: OpaqueNode, clearance: Au, inline_size: Au) {
+        self.0
+            .lock()
+            .entry(node)
+            .or_default()
+            .candidates
+            .push((clearance, inline_size));
+    }
+}
+
 impl QueryContainers {
     pub fn track(&self, node: OpaqueNode, data: &DOMLayoutData, style: &ComputedValues) {
         let kind = *style.get_box().get_container_type();
@@ -72,7 +103,8 @@ impl QueryContainers {
         size.height = eligible && (both || vertical);
     }
 
-    pub fn refresh(&self) -> FxHashSet<OpaqueNode> {
+    pub fn refresh(&self, placements: &QueryPlacements) -> FxHashSet<OpaqueNode> {
+        let mut placements = placements.0.lock();
         let mut changed = FxHashSet::default();
         self.0.lock().retain(|container| {
             let (Some(layout_box), Some(size)) =
@@ -81,7 +113,7 @@ impl QueryContainers {
                 return false;
             };
             let mut size = size.borrow_mut();
-            let dimensions = layout_box
+            let mut dimensions = layout_box
                 .borrow()
                 .as_ref()
                 .and_then(|layout_box| {
@@ -101,6 +133,30 @@ impl QueryContainers {
                         .flatten()
                 })
                 .unwrap_or_default();
+            if let Some(placement) = placements.get_mut(&container.node) {
+                let (previous, inline) = if size.vertical {
+                    (size.dimensions.1, &mut dimensions.1)
+                } else {
+                    (size.dimensions.0, &mut dimensions.0)
+                };
+                if inline.is_some() {
+                    for (clearance, candidate) in placement.candidates.drain(..) {
+                        // When several overlapping floats narrow the same
+                        // band, do not restart at a width already rejected.
+                        if clearance == placement.clearance &&
+                            placement.inline_limit.is_some_and(|limit| candidate > limit)
+                        {
+                            continue;
+                        }
+                        placement.clearance = clearance;
+                        placement.inline_limit = Some(candidate);
+                        if previous != Some(candidate) {
+                            *inline = Some(candidate);
+                            break;
+                        }
+                    }
+                }
+            }
             if size.dimensions != dimensions {
                 changed.insert(container.node);
                 size.dimensions = dimensions;

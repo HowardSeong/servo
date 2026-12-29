@@ -1786,9 +1786,27 @@ impl IndependentFormattingContext {
                     _ => cache.min_block_size,
                 },
             } + pbm.padding_border_sums;
+            // A new query result may shrink the block. Resume at the band
+            // that supplied that query width, never at an earlier float.
+            let query_node = self
+                .base
+                .base_fragment_info
+                .tag
+                .filter(|tag| {
+                    tag.pseudo_element_chain.is_empty() &&
+                        style.get_box().get_container_type().intersects(
+                            style::values::computed::ContainerType::INLINE_SIZE,
+                        ) &&
+                        style.writing_mode.is_horizontal() ==
+                            containing_block_writing_mode.is_horizontal()
+                })
+                .map(|tag| tag.node);
+            let resume = query_node.map_or(Au::zero(), |node| {
+                layout_context.query_placements.begin(node)
+            });
             let mut placement = PlacementAmongFloats::new(
                 &sequential_layout_state.floats,
-                ceiling,
+                ceiling + resume,
                 minimum_size_of_block,
                 &pbm,
             );
@@ -1849,6 +1867,13 @@ impl IndependentFormattingContext {
                 // Now we know the block size of this attempted layout of a box with block
                 // size of auto. Try to fit it into our precalculated placement among the
                 // floats. If it fits, then we can stop trying layout candidates.
+                if let Some(node) = query_node {
+                    layout_context.query_placements.record(
+                        node,
+                        placement_rect.start_corner.block - ceiling,
+                        inline_size,
+                    );
+                }
                 if placement.try_to_expand_for_auto_block_size(
                     content_size.block + pbm.padding_border_sums.block,
                     &placement_rect.size,

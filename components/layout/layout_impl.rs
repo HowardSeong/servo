@@ -1385,6 +1385,7 @@ impl LayoutThread {
         }
 
         let layout_context = LayoutContext {
+            query_placements: Default::default(),
             style_context: self.build_shared_style_context(
                 guards,
                 &snapshot_map,
@@ -1554,7 +1555,7 @@ impl LayoutThread {
         // synchronous CSSOM geometry queries. Bound pathological cycles.
         let mut phases = run_pass(original_dirty_root, device_has_changed);
         for _ in 0..32 {
-            let changed = self.query_containers.refresh();
+            let changed = self.query_containers.refresh(&layout_context.query_placements);
             if changed.is_empty() || !Self::invalidate_query_containers(root_element, changed) {
                 break;
             }

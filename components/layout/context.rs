@@ -34,6 +34,9 @@ use webrender_api::units::{DeviceIntSize, DeviceSize};
 pub(crate) type CachedImageOrError = Result<CachedImage, ResolveImageError>;
 
 pub(crate) struct LayoutContext<'a> {
+    /// Candidate widths and forward progress last only for this reflow.
+    pub query_placements: crate::container_queries::QueryPlacements,
+
     /// Bits shared by the layout and style system.
     pub style_context: SharedStyleContext<'a>,
 
