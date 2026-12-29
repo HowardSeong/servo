@@ -47,6 +47,7 @@ pub fn set(preferences: Preferences) {
     }
 
     // Map between Stylo preference names and Servo preference names.
+    stylo_static_prefs::set_pref!("layout.css.zoom.enabled", preferences.layout_css_zoom_enabled);
     stylo_static_prefs::set_pref!("layout.threads", preferences.layout_threads as i32);
     stylo_static_prefs::set_pref!(
         "layout.css.anchor-positioning.enabled",
@@ -367,6 +368,7 @@ pub struct Preferences {
     pub layout_css_contain_enabled: bool,
     pub layout_css_container_queries_enabled: bool,
     pub layout_css_subgrid_enabled: bool,
+    pub layout_css_zoom_enabled: bool,
     pub layout_css_ellipse_corners_enabled: bool,
     // feature: Variable fonts | #38800 | Web/CSS/Guides/Fonts/Variable_fonts
     pub layout_css_font_variations_enabled: bool,
@@ -633,6 +635,7 @@ impl Preferences {
             layout_css_contain_enabled: true,
             layout_css_container_queries_enabled: true,
             layout_css_subgrid_enabled: false,
+            layout_css_zoom_enabled: false,
             layout_css_ellipse_corners_enabled: false,
             layout_css_font_variations_enabled: false,
             layout_css_webkit_text_fill_color_enabled: false,

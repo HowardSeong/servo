@@ -336,8 +336,8 @@ pub fn process_resolved_style_request(
             // There could be a fragment, but it's only interesting for `min-width` and `min-height`,
             // so just pass None.
             LineHeight::Normal => computed_style(None),
-            LineHeight::Number(value) => (font_size * value.0).to_css_string(),
-            LineHeight::Length(value) => value.0.to_css_string(),
+            LineHeight::Number(value) => (font_size * style.effective_zoom.unzoom(value.0)).to_css_string(),
+            LineHeight::Length(value) => (value.0 * style.effective_zoom.unzoom(1.)).to_css_string(),
         };
     }
 
@@ -409,8 +409,17 @@ pub fn process_resolved_style_request(
         //
         // However, all browsers ignore that for margin and padding properties, and resolve to a length
         // even if the property doesn't apply: https://github.com/w3c/csswg-drafts/issues/10391
-        let content_rect =
-            LazyCell::new(|| fragment.base().map(|base| base.rect()).unwrap_or_default());
+        // CSSOM resolves width/height against the box selected by box-sizing.
+        // Read the used border rectangle so padding floors and auto sizes are
+        // handled by layout, just as for the content rectangle.
+        let sizing_rect = LazyCell::new(|| {
+            if *style.get_box_sizing() == style::computed_values::box_sizing::T::BorderBox &&
+                let Some(box_fragment) = fragment.retrieve_box_fragment()
+            {
+                return box_fragment.border_rect();
+            }
+            fragment.base().map(|base| base.rect()).unwrap_or_default()
+        });
         let margins = LazyCell::new(|| {
             fragment
                 .retrieve_box_fragment()
@@ -423,12 +432,12 @@ pub fn process_resolved_style_request(
                 .map(|fragment| fragment.padding())
                 .unwrap_or_default()
         });
-        match longhand_id {
+        let used = match longhand_id {
             LonghandId::Width if resolved_size_should_be_used_value(fragment) => {
-                content_rect.size.width
+                sizing_rect.size.width
             },
             LonghandId::Height if resolved_size_should_be_used_value(fragment) => {
-                content_rect.size.height
+                sizing_rect.size.height
             },
             LonghandId::MarginBottom => margins.bottom,
             LonghandId::MarginTop => margins.top,
@@ -439,8 +448,8 @@ pub fn process_resolved_style_request(
             LonghandId::PaddingLeft => padding.left,
             LonghandId::PaddingRight => padding.right,
             _ => return computed_style(Some(fragment)),
-        }
-        .to_css_string()
+        };
+        Au::from_f32_px(style.effective_zoom.unzoom(used.to_f32_px())).to_css_string()
     };
 
     node.fragments_for_pseudo(*pseudo)
