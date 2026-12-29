@@ -407,6 +407,17 @@ impl Element {
         self.style_data.borrow_mut().take();
     }
 
+    // Structural selectors can change matching on descendants as well as
+    // the sibling itself, even when the sibling's computed style is unchanged.
+    fn restyle_structural_subtree(&self, no_gc: &NoGC) {
+        self.node.dirty(no_gc, NodeDamage::Other);
+        if self.node.is_connected() {
+            self.node.owner_document_unrooted(no_gc)
+                .ensure_pending_restyle(self)
+                .hint.insert(RestyleHint::restyle_subtree());
+        }
+    }
+
     pub(crate) fn restyle(&self, no_gc: &NoGC, damage: NodeDamage) {
         let doc = self.node.owner_document_unrooted(no_gc);
         let mut restyle = doc.ensure_pending_restyle(self);
@@ -5668,21 +5679,22 @@ impl VirtualMethods for Element {
         let flags = self.get_selector_flags();
         if flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR) {
             // All children of this node need to be restyled when any child changes.
-            self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
+            self.restyle_structural_subtree(cx.no_gc());
         } else {
             if flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS) &&
                 let Some(next_child) = mutation.next_child()
             {
                 for child in next_child.inclusively_following_siblings_unrooted(cx.no_gc()) {
-                    if child.is::<Element>() {
-                        child.dirty(cx.no_gc(), NodeDamage::Other);
+                    if let Some(element) = child.downcast::<Element>() {
+                        element.restyle_structural_subtree(cx.no_gc());
                     }
                 }
             }
             if flags.intersects(ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR) &&
-                let Some(child) = mutation.modified_edge_element(cx.no_gc())
+                let Some(child) = mutation.modified_edge_element(cx.no_gc()) &&
+                let Some(element) = child.downcast::<Element>()
             {
-                child.dirty(cx.no_gc(), NodeDamage::Other);
+                element.restyle_structural_subtree(cx.no_gc());
             }
         }
     }
