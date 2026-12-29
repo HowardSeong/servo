@@ -120,6 +120,8 @@ use crate::dom::raredata::NodeRareData;
 use crate::dom::servoparser::xml_serialization::serialize_xml;
 use crate::dom::servoparser::serialize_html_fragment;
 use crate::dom::shadowroot::shadowroot::{IsUserAgentWidget, ShadowRoot};
+use crate::dom::svg::svgelement::SVGElement;
+use crate::dom::svg::svgsvgelement::SVGSVGElement;
 use crate::dom::text::Text;
 use crate::dom::traversal::LightDomNoGcTraversal;
 use crate::dom::types::{
@@ -1208,9 +1210,19 @@ impl Node {
             .box_area_query(cx, self, BoxAreaType::Content, false)
     }
 
+    pub(crate) fn outer_svg_viewport(&self) -> Option<DomRoot<SVGSVGElement>> {
+        if !self.is::<SVGElement>() {
+            return None;
+        }
+        self.ancestors()
+            .filter_map(DomRoot::downcast::<SVGSVGElement>)
+            .last()
+    }
+
     pub(crate) fn border_box(&self, cx: &mut JSContext) -> Option<Rect<Au, CSSPixel>> {
         self.owner_window()
             .box_area_query(cx, self, BoxAreaType::Border, false)
+            .or_else(|| self.outer_svg_viewport()?.graphics_client_rect(cx, self))
     }
 
     pub(crate) fn border_box_without_reflow(&self) -> Option<Rect<Au, CSSPixel>> {
@@ -1229,8 +1241,16 @@ impl Node {
     }
 
     pub(crate) fn border_boxes(&self, cx: &mut JSContext) -> CSSPixelRectVec {
-        self.owner_window()
-            .box_areas_query(cx, self, BoxAreaType::Border)
+        let mut rects = self
+            .owner_window()
+            .box_areas_query(cx, self, BoxAreaType::Border);
+        if rects.is_empty()
+            && let Some(svg) = self.outer_svg_viewport()
+            && let Some(rect) = svg.graphics_client_rect(cx, self)
+        {
+            rects.push(rect);
+        }
+        rects
     }
 
     pub(crate) fn client_rect(&self, cx: &mut JSContext) -> Rect<i32, CSSPixel> {

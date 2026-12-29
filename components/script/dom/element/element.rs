@@ -1187,7 +1187,16 @@ impl Element {
 
         // Step 1: For each ancestor element or viewport that establishes a scrolling box `scrolling
         // box`, in order of innermost to outermost scrolling box, run these substeps:
-        let mut parent_scrolling_box = self.scrolling_box(cx, ScrollContainerQueryFlags::empty());
+        let viewport = self.upcast::<Node>().outer_svg_viewport();
+        if let Some(svg) = &viewport
+            && svg.graphics_client_rect(cx, self.upcast()).is_none()
+        {
+            return;
+        }
+        let anchor = viewport
+            .as_ref()
+            .map_or(self, |svg| svg.upcast::<Element>());
+        let mut parent_scrolling_box = anchor.scrolling_box(cx, ScrollContainerQueryFlags::empty());
         let mut original = get_target_rect(cx);
         let mut visible_target = original;
         while let Some(scrolling_box) = parent_scrolling_box {
