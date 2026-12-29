@@ -1044,6 +1044,30 @@ impl taffy::LayoutGridContainer for TaffyContainerContext<'_> {
             wrapper.subgrid = self.subgrid;
         }
         wrapper.placed = self.placed.get(id).and_then(Option::as_ref);
+        // An out-of-range line can temporarily widen the placement grid.
+        // Once definite placements are clipped, let fully automatic items
+        // wrap within the real tracks on the flow axis.
+        if let Some(grid) = wrapper.subgrid &&
+            wrapper.placed.is_some() &&
+            !grid.has_clamped_tracks()
+        {
+            let position = wrapper.style.get_position();
+            let automatic = match taffy::GridContainerStyle::grid_auto_flow(
+                &self.get_grid_container_style(DUMMY_NODE_ID),
+            ) {
+                taffy::GridAutoFlow::Row | taffy::GridAutoFlow::RowDense => {
+                    grid.columns.is_some() && grid.rows.is_none() &&
+                        position.grid_column_start.is_auto() && position.grid_column_end.is_auto()
+                },
+                taffy::GridAutoFlow::Column | taffy::GridAutoFlow::ColumnDense => {
+                    grid.rows.is_some() && grid.columns.is_none() &&
+                        position.grid_row_start.is_auto() && position.grid_row_end.is_auto()
+                },
+            };
+            if automatic {
+                wrapper.placed = None;
+            }
+        }
         if let (Some(grid), Some(area)) = (self.subgrid, wrapper.placed) {
             wrapper.span_correction = grid.span_correction(area);
         }
