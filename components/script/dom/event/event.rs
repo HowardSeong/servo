@@ -32,6 +32,7 @@ use crate::dom::bindings::codegen::Bindings::PerformanceBinding::DOMHighResTimeS
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{
     ShadowRootMethods, ShadowRootMode,
 };
+use crate::dom::bindings::codegen::Bindings::UIEventBinding::UIEventMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::Castable;
@@ -44,12 +45,16 @@ use crate::dom::element::Element;
 use crate::dom::eventtarget::{EventListeners, EventTarget, ListenerPhase};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::form_controls::htmlinputelement::InputActivationState;
+use crate::dom::html::form_controls::input_type::InputType;
 use crate::dom::html::htmlslotelement::HTMLSlotElement;
 use crate::dom::mouseevent::MouseEvent;
 use crate::dom::node::virtualmethods::vtable_for;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::shadowroot::shadowroot::ShadowRoot;
-use crate::dom::types::{KeyboardEvent, PointerEvent, UserActivation};
+use crate::dom::types::{
+    HTMLAnchorElement, HTMLInputElement, HTMLSelectElement, KeyboardEvent, PointerEvent, UIEvent,
+    UserActivation,
+};
 use crate::dom::window::Window;
 use crate::tasks::task::TaskOnce;
 
@@ -725,13 +730,23 @@ impl Event {
             // TODO
         }
 
+        // Blink exposes the legacy DOMActivate default action after click
+        // propagation. Dispatch on the original element, keeping the click's
+        // final shadow-adjusted target visible to nested listeners.
+        let mut activate = !self.DefaultPrevented();
+        if activate && self.type_() == atom!("click") && self.is::<MouseEvent>() &&
+            let Some(element) = original_target.downcast::<Element>()
+        {
+            activate = self.fire_legacy_activation(cx, element);
+        }
+
         // Step 12. If activationTarget is non-null:
         if let Some(activation_target) = activation_target {
             // NOTE: The activation target may have been disabled by an event handler
             if let Some(activatable) = activation_target.as_maybe_activatable() {
                 // Step 12.1. If event’s canceled flag is unset, then run activationTarget’s
                 // activation behavior with event.
-                if !self.DefaultPrevented() {
+                if activate {
                     activatable.activation_behavior(cx, self, &target);
                 }
                 // Step 12.2. Otherwise, if activationTarget has legacy-canceled-activation behavior, then run
@@ -744,6 +759,33 @@ impl Event {
 
         // Step 13. Return false if event’s canceled flag is set; otherwise true.
         !self.DefaultPrevented()
+    }
+
+    fn fire_legacy_activation(&self, cx: &mut JSContext, element: &Element) -> bool {
+        // Controls that consume the click directly run their own default action.
+        if element.is::<HTMLSelectElement>() ||
+            (element.is::<HTMLAnchorElement>() && element.has_attribute(&html5ever::local_name!("href"))) ||
+            element.downcast::<HTMLInputElement>().is_some_and(|input| {
+                matches!(&*input.input_type(), InputType::Checkbox(_) | InputType::Radio(_))
+            })
+        {
+            return true;
+        }
+        let document = element.upcast::<Node>().owner_document();
+        let window = document.window();
+        let activation = UIEvent::new(
+            cx,
+            window,
+            Atom::from("DOMActivate"),
+            self.Bubbles().into(),
+            EventCancelable::Cancelable,
+            Some(window),
+            self.downcast::<UIEvent>().unwrap().Detail(),
+            0,
+        );
+        let event = activation.upcast::<Event>();
+        event.set_composed(self.Composed());
+        event.fire(cx, element.upcast())
     }
 
     #[inline]
