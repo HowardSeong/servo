@@ -9,6 +9,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use style::dom::OpaqueNode;
 use style::properties::ComputedValues;
 use style::values::computed::ContainerType;
+use style::values::specified::Contain;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 
 use crate::cell::WeakRefCell;
@@ -38,6 +39,23 @@ pub(crate) struct QueryContainers(Mutex<Vec<Container>>);
 pub(crate) fn allows_size_containment(style: &ComputedValues) -> bool {
     let display = style.get_box().get_display();
     display.inside() != DisplayInside::Table && display.outside() != DisplayOutside::InternalTable
+}
+
+/// Combine explicit size containment with the axes implied by container-type.
+/// Do not modify computed style or the source dimensions used by object-fit.
+pub(crate) fn size_containment(style: &ComputedValues) -> Contain {
+    let box_style = style.get_box();
+    let mut axes = *box_style.get_contain() & Contain::SIZE;
+    let kind = box_style.get_container_type();
+    if kind.contains(ContainerType::SIZE) {
+        axes = Contain::SIZE;
+    } else if kind.is_size_container_type() {
+        axes |= Contain::INLINE_SIZE;
+    }
+    if !axes.is_empty() && !allows_size_containment(style) {
+        return Contain::empty();
+    }
+    axes
 }
 
 // The height measured with stale descendant styles may reject a float band

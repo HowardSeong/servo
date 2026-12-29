@@ -709,6 +709,10 @@ impl ReplacedContents {
             // See <https://phabricator.services.mozilla.com/D118245>
             return None;
         }
+        if !crate::container_queries::size_containment(style).is_empty() {
+            // Containment suppresses the natural ratio, not an authored ratio.
+            return style.preferred_aspect_ratio(None, padding_border_sums, target_writing_mode);
+        }
         if self.is_broken_image() {
             // This isn't specified, but when an image is broken, we should prefer to the aspect
             // ratio from the style, rather than the aspect ratio from the broken image icon.
@@ -787,7 +791,15 @@ impl ReplacedContents {
             LogicalAxis::Block,
             preferred_aspect_ratio,
             &|| SizeConstraint::Definite(inline_size),
-            &|| self.fallback_block_size(target_writing_mode),
+            &|| {
+                if crate::container_queries::size_containment(&base.style)
+                    .contains(style::values::specified::Contain::BLOCK_SIZE)
+                {
+                    Au(0)
+                } else {
+                    self.fallback_block_size(target_writing_mode)
+                }
+            },
         );
         let size = LogicalVec2 {
             inline: inline_size,
@@ -807,6 +819,31 @@ impl ReplacedContents {
         }
     }
 
+    pub(crate) fn contained_inline_sizes(
+        &self,
+        constraint_space: &ConstraintSpace,
+    ) -> InlineContentSizesResult {
+        self.inline_sizes_with_fallback(constraint_space, &|| Au(0))
+    }
+
+    fn inline_sizes_with_fallback(
+        &self,
+        constraint_space: &ConstraintSpace,
+        fallback: &dyn Fn() -> Au,
+    ) -> InlineContentSizesResult {
+        debug_assert!(!constraint_space.has_quirky_block_size.0);
+        let inline_content_size = self.content_size(
+            LogicalAxis::Inline,
+            constraint_space.preferred_aspect_ratio,
+            &|| constraint_space.maybe_quirky_block_size,
+            fallback,
+        );
+        InlineContentSizesResult {
+            sizes: inline_content_size.into(),
+            depends_on_block_constraints: constraint_space.preferred_aspect_ratio.is_some(),
+        }
+    }
+
     /// Set whether or not this [`ReplacedContents`] is selected. Returns `true` if anything
     /// changed.
     pub(crate) fn set_selection(&self, selected: bool) -> bool {
@@ -823,17 +860,9 @@ impl ComputeInlineContentSizes for ReplacedContents {
         _: &LayoutContext,
         constraint_space: &ConstraintSpace,
     ) -> InlineContentSizesResult {
-        debug_assert!(!constraint_space.has_quirky_block_size.0);
-        let inline_content_size = self.content_size(
-            LogicalAxis::Inline,
-            constraint_space.preferred_aspect_ratio,
-            &|| constraint_space.maybe_quirky_block_size,
-            &|| self.fallback_inline_size(constraint_space.containing_block_writing_mode),
-        );
-        InlineContentSizesResult {
-            sizes: inline_content_size.into(),
-            depends_on_block_constraints: constraint_space.preferred_aspect_ratio.is_some(),
-        }
+        self.inline_sizes_with_fallback(constraint_space, &|| {
+            self.fallback_inline_size(constraint_space.containing_block_writing_mode)
+        })
     }
 }
 

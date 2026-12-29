@@ -312,12 +312,12 @@ impl IndependentFormattingContext {
     ) -> InlineContentSizesResult {
         // Size containment measures the principal box as if it were empty.
         // Outer sizing still applies explicit dimensions, padding and borders.
-        let box_style = self.style().get_box();
-        if (box_style.get_container_type().is_size_container_type() ||
-            box_style.get_contain().contains(style::values::specified::Contain::INLINE_SIZE))
-            && crate::container_queries::allows_size_containment(self.style())
-            && !self.is_replaced()
+        if crate::container_queries::size_containment(self.style())
+            .contains(style::values::specified::Contain::INLINE_SIZE)
         {
+            if let IndependentFormattingContextContents::Replaced(contents, _) = &self.contents {
+                return contents.contained_inline_sizes(constraint_space);
+            }
             return InlineContentSizesResult {
                 sizes: Au(0).into(),
                 depends_on_block_constraints: false,
@@ -366,7 +366,14 @@ impl IndependentFormattingContext {
             IndependentFormattingContextContents::Replaced(contents, _) => {
                 // For replaced elements with no ratio, the returned value doesn't matter.
                 let ratio = preferred_aspect_ratio?;
-                let natural_sizes = contents.logical_natural_sizes(target_writing_mode);
+                let mut natural_sizes = contents.logical_natural_sizes(target_writing_mode);
+                let axes = crate::container_queries::size_containment(self.style());
+                if axes.contains(style::values::specified::Contain::INLINE_SIZE) {
+                    natural_sizes.inline = Some(Au(0));
+                }
+                if axes.contains(style::values::specified::Contain::BLOCK_SIZE) {
+                    natural_sizes.block = Some(Au(0));
+                }
                 let (block_size, depends_on_inline_stretch_size) =
                     match (natural_sizes.block, natural_sizes.inline) {
                         (Some(block_size), None) => (block_size, false),
@@ -593,11 +600,9 @@ impl IndependentFormattingContext {
         );
         // Descendants still paint and overflow, but cannot enlarge the auto
         // block size of a two-axis size container.
-        let box_style = self.style().get_box();
-        if (box_style.get_container_type().contains(style::values::computed::ContainerType::SIZE) ||
-            box_style.get_contain().contains(style::values::specified::Contain::BLOCK_SIZE))
-            && crate::container_queries::allows_size_containment(self.style())
-            && !self.is_replaced()
+        if !self.is_replaced() &&
+            crate::container_queries::size_containment(self.style())
+                .contains(style::values::specified::Contain::BLOCK_SIZE)
         {
             result.content_block_size = Au(0);
         }

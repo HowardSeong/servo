@@ -1854,6 +1854,7 @@ impl<'a> TableLayout<'a> {
             row_fragment_layout.fragments.reserve(self.table.size.width);
             for column_index in column_indices {
                 self.do_final_cell_layout(
+                    layout_context,
                     row_index,
                     column_index,
                     &table_and_track_dimensions,
@@ -1989,6 +1990,7 @@ impl<'a> TableLayout<'a> {
     #[expect(clippy::too_many_arguments)]
     fn do_final_cell_layout(
         &mut self,
+        layout_context: &LayoutContext,
         row_index: usize,
         column_index: usize,
         dimensions: &TableAndTrackDimensions,
@@ -2042,6 +2044,7 @@ impl<'a> TableLayout<'a> {
         let row_relative_cell_content_rect =
             row_relative_cell_rect.deflate(&(layout.padding + layout.border));
         let mut fragment = cell.create_fragment(
+            layout_context,
             layout,
             row_relative_cell_content_rect,
             row_baseline,
@@ -2870,6 +2873,7 @@ impl TableSlotCell {
     #[expect(clippy::too_many_arguments)]
     fn create_fragment(
         &self,
+        layout_context: &LayoutContext,
         mut layout: CellLayout,
         cell_content_rect: LogicalRect<Au>,
         cell_baseline: Au,
@@ -2917,27 +2921,11 @@ impl TableSlotCell {
             false, /* is_line_box */
         );
 
-        // Adjust the static position of all absolute children based on the
-        // final content rect of this fragment. Note that we are not shifting by the position of the
-        // Anonymous fragment we use to shift content to the baseline.
-        //
-        // TODO(mrobinson): This is correct for absolutes that are direct children of the table
-        // cell, but wrong for absolute fragments that are more deeply nested in the hierarchy of
-        // fragments.
-        layout
-            .positioning_context
-            .adjust_static_position_of_hoisted_fragments(
-                &cell_content_rect,
-                containing_block.style.writing_mode,
-                PositioningContextLength::zero(),
-            );
-        positioning_context.append(layout.positioning_context);
-
         let specific_layout_info = (table_style.get_inherited_table().border_collapse ==
             BorderCollapse::Collapse)
             .then_some(SpecificLayoutInfo::TableCellWithCollapsedBorders);
 
-        BoxFragment::new(
+        let mut fragment = BoxFragment::new(
             base_fragment_info,
             cell_style.clone(),
             FragmentChildren(vec![FragmentAndLogicalRect::new(
@@ -2959,7 +2947,29 @@ impl TableSlotCell {
             layout.layout.baselines,
             table_style.writing_mode,
             self.context.is_block_container(),
-        )
+        );
+        // Resolve descendants belonging to this cell against its final padding
+        // box. Only the boxes still destined for ancestors use row coordinates.
+        layout
+            .positioning_context
+            .layout_collected_children(layout_context, &mut fragment);
+        // Adjust the static position of all absolute children based on the
+        // final content rect of this fragment. Note that we are not shifting by the position of the
+        // Anonymous fragment we use to shift content to the baseline.
+        //
+        // TODO(mrobinson): This is correct for absolutes that are direct children of the table
+        // cell, but wrong for absolute fragments that are more deeply nested in the hierarchy of
+        // fragments.
+        layout
+            .positioning_context
+            .adjust_static_position_of_hoisted_fragments(
+                &cell_content_rect,
+                containing_block.style.writing_mode,
+                PositioningContextLength::zero(),
+            );
+        positioning_context.append(layout.positioning_context);
+
+        fragment
     }
 }
 
