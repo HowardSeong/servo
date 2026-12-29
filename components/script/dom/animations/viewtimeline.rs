@@ -80,6 +80,22 @@ impl ViewGeometry {
         }
     }
 
+    pub(crate) fn keyframe_intervals(
+        &self,
+        start: f64,
+        end: f64,
+    ) -> Option<style::animation::KeyframeIntervals> {
+        use TimelineRangeName::*;
+        if end <= start {
+            return Option::None;
+        }
+        let names = [Cover, Contain, Entry, Exit, EntryCrossing, ExitCrossing, Scroll];
+        Some(style::animation::KeyframeIntervals(names.map(|name| {
+            let (first, last) = self.interval(name);
+            (name, (first - start) / (end - start), (last - start) / (end - start))
+        })))
+    }
+
     pub(crate) fn bounds(&self, range: &AttachmentRange) -> (f64, f64) {
         let resolve = |name, lp: &computed::LengthPercentage| {
             let (start, end) = self.interval(name);

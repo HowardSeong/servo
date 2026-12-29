@@ -183,6 +183,7 @@ impl AnimationManager {
             let Some(owner) = node.downcast::<crate::dom::element::Element>() else {
                 continue;
             };
+            let mut intervals = None;
             let position = match &timeline {
                 AnimationTimeline::Timeline(name) if name.value.is_none() => Some(0.),
                 _ => {
@@ -195,6 +196,7 @@ impl AnimationManager {
                                 return None;
                             }
                             let (start, end) = view.bounds(&range);
+                            intervals = view.keyframe_intervals(start, end);
                             Some(crate::dom::scrolltimeline::range_progress(
                                 view.offset - view.start,
                                 start,
@@ -220,7 +222,8 @@ impl AnimationManager {
                 else {
                     continue;
                 };
-                if animation.scroll_progress == position {
+                let offsets_changed = animation.set_keyframe_intervals(intervals);
+                if !offsets_changed && animation.scroll_progress == position {
                     continue;
                 }
                 animation.scroll_progress = position;

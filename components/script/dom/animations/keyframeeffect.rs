@@ -241,8 +241,11 @@ impl KeyframeEffect {
                     })
                     .collect();
                 Keyframe {
-                    offset: Some(offset),
-                    named_offset: None,
+                    offset: frame.range_name.is_none().then_some(offset),
+                    named_offset: frame.range_name.map(|name| NamedOffset {
+                        name,
+                        fraction: frame.offset,
+                    }),
                     computed_offset: offset,
                     easing_function: if transition {
                         "linear".into()
