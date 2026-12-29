@@ -1,0 +1,35 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>getSVGDocument checks the loaded document type and origin</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/embedded-content-other.html#svg-0">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const [type, sandbox, expected] of [
+  ["image/svg+xml", false, true],
+  ["application/xml", false, false],
+  ["text/html", false, false],
+  ["image/svg+xml", true, false],
+]) {
+  promise_test(async t => {
+    const frame = document.createElement("iframe");
+    const url = URL.createObjectURL(new Blob(['<svg xmlns="http://www.w3.org/2000/svg"/>'], {type}));
+    t.add_cleanup(() => {
+      frame.remove();
+      URL.revokeObjectURL(url);
+    });
+    if (sandbox) frame.setAttribute("sandbox", "");
+    const loaded = new Promise(resolve => frame.onload = resolve);
+    frame.src = url;
+    document.body.append(frame);
+    await loaded;
+    if (sandbox) {
+      assert_equals(frame.contentDocument, null);
+    } else {
+      assert_equals(frame.contentDocument.contentType, type);
+    }
+    assert_equals(frame.getSVGDocument(), expected ? frame.contentDocument : null);
+  }, type + (sandbox ? " with sandboxed origin" : " with same origin"));
+}
+</script>

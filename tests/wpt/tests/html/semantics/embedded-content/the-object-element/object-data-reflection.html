@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Object URL and name reflection on detached elements</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/#dom-object-data">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+test(() => {
+  const object = document.createElement("object");
+  assert_equals(object.data, "");
+  object.setAttribute("data", "./asset.svg");
+  assert_equals(object.data, new URL("asset.svg", document.baseURI).href);
+  object.data = "../other.svg";
+  assert_equals(object.getAttribute("data"), "../other.svg");
+  assert_equals(object.data, new URL("../other.svg", document.baseURI).href);
+  object.removeAttribute("data");
+  assert_equals(object.data, "");
+}, "The data property resolves URLs while preserving the raw content attribute");
+
+test(() => {
+  const object = document.createElement("object");
+  object.name = "first";
+  assert_equals(object.getAttribute("name"), "first");
+  object.setAttribute("name", "second");
+  assert_equals(object.name, "second");
+}, "The name property reflects the content attribute");
+</script>

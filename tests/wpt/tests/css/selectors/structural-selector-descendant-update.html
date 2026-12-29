@@ -1,0 +1,31 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Structural selectors on ancestors after sibling insertion and removal</title>
+<link rel="help" href="https://drafts.csswg.org/selectors-4/#structural-pseudos">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+for (const [selector, position] of [
+  ["div:nth-last-of-type(2)", "append"],
+  ["div:last-child", "append"],
+  ["div + div", "prepend"],
+]) {
+  test(t => {
+    const style = document.createElement("style");
+    style.textContent = "#host " + selector + " > b { margin-top: 12px }";
+    const host = document.createElement("section");
+    host.id = "host";
+    host.innerHTML = "<div><b></b></div>";
+    document.body.append(style, host);
+    t.add_cleanup(() => { style.remove(); host.remove(); });
+    const target = host.querySelector("b");
+    const extra = document.createElement("div");
+    const before = getComputedStyle(target).marginTop;
+    host[position](extra);
+    assert_not_equals(getComputedStyle(target).marginTop, before);
+    extra.remove();
+    assert_equals(getComputedStyle(target).marginTop, before);
+  }, selector + " invalidates descendant styles");
+}
+</script>
