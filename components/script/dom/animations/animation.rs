@@ -14,6 +14,7 @@ use crate::dom::bindings::root::Dom;
 use crate::dom::document::AnimationFrameCallback;
 use crate::dom::keyframeeffect::KeyframeEffect;
 use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+use crate::dom::scrolltimeline::ScrollTimeline;
 use crate::realms::enter_auto_realm;
 use crate::runtime::job_queue::MicrotaskRunnable;
 use dom_struct::dom_struct;
@@ -69,6 +70,8 @@ pub(crate) struct Animation {
     order: Cell<u64>,
     css_owner: MutNullableDom<crate::dom::element::Element>,
     css_id: Cell<Option<u64>>,
+    ignore_css_timeline: Cell<bool>,
+    scroll_position: Cell<Option<f64>>,
     css_controlled: Cell<bool>,
     last_interval_end: Cell<f64>,
     // Script sampling and overriding animation-play-state are independent.
@@ -90,6 +93,8 @@ impl Animation {
         Self {
             css_owner: Default::default(),
             css_id: Cell::new(None),
+            ignore_css_timeline: Cell::new(false),
+            scroll_position: Cell::new(None),
             css_controlled: Cell::new(false),
             last_interval_end: Cell::new(0.),
             ignore_css_play_state: Cell::new(false),
@@ -172,10 +177,26 @@ impl Animation {
         }
     }
 
-    fn timeline_time(&self) -> Option<f64> {
+    fn uses_scroll_clock(&self) -> bool {
         self.timeline
             .get()
-            .map(|timeline| timeline.current_time_in_seconds() * 1000.)
+            .is_some_and(|t| t.is::<ScrollTimeline>())
+    }
+
+    fn sample_clock(&self, cx: &mut JSContext) {
+        if let Some(timeline) = self.timeline.get()
+            && let Some(scroll) = timeline.downcast::<ScrollTimeline>()
+        {
+            self.scroll_position.set(scroll.position(cx));
+        }
+    }
+
+    fn timeline_time(&self) -> Option<f64> {
+        let timeline = self.timeline.get()?;
+        if timeline.is::<ScrollTimeline>() {
+            return Some(self.scroll_position.get()? * self.end_time());
+        }
+        Some(timeline.current_time_in_seconds() * 1000.)
     }
 
     pub(crate) fn local_time(&self) -> Option<f64> {
@@ -243,10 +264,14 @@ impl Animation {
         if self.pending_frame.take().is_none() {
             return;
         }
+        self.sample_clock(cx);
         self.commit_rate();
         let transition_start = self.pending_transition_start.take();
         if self.pending_play.get() && self.rate() != 0. {
-            if let (Some(now), Some(time)) = (self.timeline_time(), self.hold_time.get()) {
+            if self.uses_scroll_clock() && self.hold_time.get().is_none() {
+                // A new scroll-driven animation starts at the origin of its range.
+                self.start_time.set(Some(if self.rate() < 0. { self.end_time() } else { 0. }));
+            } else if let (Some(now), Some(time)) = (self.timeline_time(), self.hold_time.get()) {
                 // Stylo already sampled the transition from its style-change time.
                 // Resolve the promise on this frame without restarting its clock.
                 let start = transition_start
@@ -295,8 +320,12 @@ impl Animation {
     }
     pub(crate) fn tick(&self, cx: &mut JSContext) {
         self.tick_frame.set(None);
+        self.sample_clock(cx);
         // Clamp natural playback at the boundary, leaving explicit seeks intact.
-        if self.play_state() == AnimationPlayState::Finished && !self.has_pending_action() {
+        if !self.uses_scroll_clock()
+            && self.play_state() == AnimationPlayState::Finished
+            && !self.has_pending_action()
+        {
             self.hold_time.set(Some(if self.rate() < 0. {
                 0.
             } else {
@@ -359,7 +388,7 @@ impl Animation {
                 }
             }
         }
-        let running = !done
+        let running = (!done || self.uses_scroll_clock())
             && self.start_time.get().is_some()
             && self.timeline.get().is_some()
             && self.rate() != 0.;
@@ -595,10 +624,28 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animation-animation-effect-timeline-timeline>
     fn SetTimeline(&self, cx: &mut JSContext, timeline: Option<&AnimationTimeline>) {
+        self.ignore_css_timeline.set(true);
         self.take_css_control();
-        // > Setting this attribute updates the object’s timeline using the procedure
-        // > to set the timeline of an animation.
+        let from_scroll = self.uses_scroll_clock();
+        let previous = self.local_time();
         self.set_the_timeline(timeline);
+        if self.uses_scroll_clock() {
+            self.sample_clock(cx);
+            if self.start_time.get().is_some() {
+                self.start_time.set(Some(0.));
+                self.hold_time.set(None);
+            }
+        } else if from_scroll {
+            if let (Some(now), Some(time)) = (self.timeline_time(), previous)
+                && self.rate() != 0.
+            {
+                self.start_time.set(Some(now - time / self.rate()));
+                self.hold_time.set(None);
+            } else {
+                self.start_time.set(None);
+                self.hold_time.set(previous);
+            }
+        }
         self.resample(cx);
     }
 
@@ -764,12 +811,15 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         if self.needs_free_order.replace(false) {
             self.order.set(Self::next_order());
         }
-        self.hold_time
-            .set(Some(time.unwrap_or(if rate < 0. && end.is_finite() {
+        if self.uses_scroll_clock() && time.is_none() {
+            self.hold_time.set(None);
+        } else {
+            self.hold_time.set(Some(time.unwrap_or(if rate < 0. && end.is_finite() {
                 end
             } else {
                 0.
             })));
+        }
         self.start_time.set(None);
         self.take_css_control();
         self.queue_action(true);

@@ -21,6 +21,7 @@ use style_traits::ToCss;
 struct CssEffect {
     id: u64,
     name: DOMString,
+    timeline: style::values::computed::AnimationTimeline,
     transition: bool,
     composition: style::values::computed::AnimationComposition,
     pseudo: Option<PseudoElement>,
@@ -56,6 +57,7 @@ fn snapshot(owner: &Element) -> Vec<CssEffect> {
             effects.push(CssEffect {
                 id: transition.script_id,
                 name: property.property_id().to_css_string().into(),
+                timeline: style::values::computed::AnimationTimeline::Auto,
                 transition: true,
                 composition: style::values::computed::AnimationComposition::Replace,
                 pseudo,
@@ -81,6 +83,7 @@ fn snapshot(owner: &Element) -> Vec<CssEffect> {
             effects.push(CssEffect {
                 id: animation.script_id,
                 name: animation.name.to_string().into(),
+                timeline: animation.timeline.clone(),
                 transition: false,
                 composition: animation.composition,
                 pseudo,
@@ -130,6 +133,9 @@ impl Animation {
             return;
         }
         let document = owner.upcast::<Node>().owner_doc();
+        if effects.iter().any(|css| !css.timeline.is_auto()) {
+            document.animation_manager().sample_scroll_timelines(cx);
+        }
         let window = document.window();
         let mut active = Vec::new();
         for (index, css) in effects.into_iter().enumerate() {
@@ -152,6 +158,37 @@ impl Animation {
                 };
             animation.css_index.set(index);
             let paused = css.paused.is_some();
+            if !animation.ignore_css_timeline.get() {
+                if !css.timeline.is_auto() {
+                    if let Some((source, axis)) =
+                        crate::dom::scrolltimeline::resolve(cx, owner, &css.timeline)
+                    {
+                        if !animation.timeline.get().is_some_and(|current| {
+                            current
+                                .downcast::<ScrollTimeline>()
+                                .is_some_and(|t| t.matches(&source, axis))
+                        }) {
+                            let timeline =
+                                ScrollTimeline::new(cx, window, None, Some(&source), axis);
+                            animation.set_the_timeline(Some(timeline.upcast()));
+                            animation.start_time.set(Some(0.));
+                            animation.hold_time.set(None);
+                        }
+                        animation.sample_clock(cx);
+                    } else {
+                        animation.set_the_timeline(None);
+                        animation.start_time.set(None);
+                        animation.hold_time.set(Some(0.));
+                    }
+                } else if animation.uses_scroll_clock() || animation.timeline.get().is_none() {
+                    let time = animation.local_time().unwrap_or(0.);
+                    animation.set_the_timeline(Some(document.Timeline().upcast()));
+                    animation
+                        .start_time
+                        .set(animation.timeline_time().map(|now| now - time));
+                    animation.hold_time.set(None);
+                }
+            }
             let changed = animation.last_css_paused.replace(paused) != paused;
             if animation.css_controlled.get() && changed && !animation.ignore_css_play_state.get() {
                 animation.hold_time.set(animation.local_time());
@@ -168,7 +205,13 @@ impl Animation {
                     {
                         effect.set_transition_easing(&first.easing);
                     }
-                    frames.set_css_frames(owner, css.pseudo, css.frames, css.transition, css.composition);
+                    frames.set_css_frames(
+                        owner,
+                        css.pseudo,
+                        css.frames,
+                        css.transition,
+                        css.composition,
+                    );
                 }
                 effect.set_css_timing(
                     css.delay,
@@ -177,7 +220,9 @@ impl Animation {
                     css.fill,
                     css.direction,
                 );
-                if let Some(time) = css.paused {
+                if !css.timeline.is_auto() && !paused {
+                    // The scroll source supplies the clock even before the next frame.
+                } else if let Some(time) = css.paused {
                     if animation.start_time.get().is_some()
                         || (animation.has_pending_action() && animation.pending_play.get())
                     {
@@ -190,7 +235,9 @@ impl Animation {
                 {
                     animation.hold_time.set(Some(0.));
                     if css.transition {
-                        animation.pending_transition_start.set(Some(css.start * 1000.));
+                        animation
+                            .pending_transition_start
+                            .set(Some(css.start * 1000.));
                     }
                     animation.queue_action(true);
                 } else if is_new {
@@ -213,7 +260,9 @@ impl Animation {
             animation.needs_free_order.set(true);
             // Stylo drops a completed transition from its cascade. Removing
             // that sample must not reset an already settled script object.
-            if animation.is::<CSSTransition>() && animation.play_state() == AnimationPlayState::Finished {
+            if animation.is::<CSSTransition>()
+                && animation.play_state() == AnimationPlayState::Finished
+            {
                 continue;
             }
             animation.cancel_playback(cx);

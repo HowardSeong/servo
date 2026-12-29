@@ -70,6 +70,10 @@ pub fn set(preferences: Preferences) {
         preferences.layout_css_columns_enabled
     );
     stylo_static_prefs::set_pref!(
+        "layout.css.scroll-driven-animations.enabled",
+        preferences.layout_css_scroll_driven_animations_enabled
+    );
+    stylo_static_prefs::set_pref!(
         "layout.css.display-animations.enabled",
         preferences.layout_css_display_animations_enabled
     );
@@ -379,6 +383,7 @@ pub struct Preferences {
     pub layout_css_columns_enabled: bool,
     pub layout_css_contain_enabled: bool,
     pub layout_css_container_queries_enabled: bool,
+    pub layout_css_scroll_driven_animations_enabled: bool,
     pub layout_css_display_animations_enabled: bool,
     pub layout_css_subgrid_enabled: bool,
     pub layout_css_at_scope_enabled: bool,
@@ -649,6 +654,7 @@ impl Preferences {
             layout_css_columns_enabled: false,
             layout_css_contain_enabled: true,
             layout_css_container_queries_enabled: true,
+            layout_css_scroll_driven_animations_enabled: false,
             layout_css_display_animations_enabled: false,
             layout_css_subgrid_enabled: false,
             layout_css_at_scope_enabled: false,

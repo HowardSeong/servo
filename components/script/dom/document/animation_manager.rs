@@ -143,6 +143,65 @@ impl AnimationManager {
         true
     }
 
+    /// Geometry queries may flush layout. Never hold the animation lock across them.
+    pub(crate) fn sample_scroll_timelines(&self, cx: &mut js::context::JSContext) {
+        use crate::dom::scrolltimeline::{progress, resolve};
+        use script_bindings::inheritance::Castable;
+        use style::values::computed::AnimationTimeline;
+        let mut pending = Vec::new();
+        {
+            let sets = self.sets.sets.read();
+            let roots = self.rooted_animation_nodes.borrow();
+            for (key, set) in sets.iter() {
+                for animation in &set.animations {
+                    if animation.timeline.is_auto()
+                        || animation.script_controlled
+                        || animation.state == AnimationState::Canceled
+                    {
+                        continue;
+                    }
+                    if let Some(node) = roots.get(&NoTrace(key.node)) {
+                        pending.push((
+                            key.clone(),
+                            node.as_rooted(),
+                            animation.script_id,
+                            animation.timeline.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+        for (key, node, id, timeline) in pending {
+            let Some(owner) = node.downcast::<crate::dom::element::Element>() else {
+                continue;
+            };
+            let position = match &timeline {
+                AnimationTimeline::Timeline(name) if name.value.is_none() => Some(0.),
+                _ => resolve(cx, owner, &timeline)
+                    .and_then(|(source, axis)| progress(cx, &source, axis)),
+            };
+            {
+                let mut sets = self.sets.sets.write();
+                let Some(set) = sets.get_mut(&key) else {
+                    continue;
+                };
+                let Some(animation) = set
+                    .animations
+                    .iter_mut()
+                    .find(|a| a.script_id == id && a.timeline == timeline && !a.script_controlled)
+                else {
+                    continue;
+                };
+                if animation.scroll_progress == position {
+                    continue;
+                }
+                animation.scroll_progress = position;
+                set.dirty = true;
+            }
+            node.dirty(cx.no_gc(), NodeDamage::Style);
+        }
+    }
+
     pub(crate) fn update_for_new_timeline_value(&self, window: &Window, now: f64) {
         let pipeline_id = window.pipeline_id();
         let mut sets = self.sets.sets.write();
@@ -153,7 +212,7 @@ impl AnimationManager {
             // When necessary, iterate our running animations to the next iteration.
             if now > self.timeline_value_at_last_dirty.get() {
                 for animation in set.animations.iter_mut() {
-                    if animation.iterate_if_necessary(now) {
+                    if animation.timeline.is_auto() && animation.iterate_if_necessary(now) {
                         self.add_animation_event(
                             key,
                             animation,
@@ -403,7 +462,10 @@ impl AnimationManager {
         pipeline_id: PipelineId,
     ) {
         for animation in set.animations.iter_mut() {
-            if animation.state == AnimationState::Pending && animation.started_at <= now {
+            if animation.timeline.is_auto()
+                && animation.state == AnimationState::Pending
+                && animation.started_at <= now
+            {
                 animation.state = AnimationState::Running;
                 self.add_animation_event(
                     key,
@@ -441,6 +503,7 @@ impl AnimationManager {
         for animation in set.animations.iter_mut() {
             if !animation.script_controlled
                 && animation.state == AnimationState::Running
+                && animation.timeline.is_auto()
                 && animation.has_ended(now)
             {
                 animation.state = AnimationState::Finished;
@@ -543,8 +606,8 @@ impl AnimationManager {
                 continue;
             }
 
-            if set.animations.iter().any(|animation| animation.is_new) ||
-                set.transitions.iter().any(|transition| transition.is_new)
+            if set.animations.iter().any(|animation| animation.is_new)
+                || set.transitions.iter().any(|transition| transition.is_new)
             {
                 root_node_and_mark_as_having_animated(&mut rooted_nodes, opaque_node);
             }
