@@ -405,9 +405,10 @@ struct FlexItemBoxInlineContentSizesInfo {
     outer_flex_base_size: Au,
     outer_min_main_size: Au,
     outer_max_main_size: Option<Au>,
+    grow_factor: f32,
     min_flex_factors: DesiredFlexFractionAndGrowOrShrinkFactor,
     max_flex_factors: DesiredFlexFractionAndGrowOrShrinkFactor,
-    min_content_main_size_for_multiline_container: Au,
+    min_content_contribution: Au,
     depends_on_block_constraints: bool,
 }
 
@@ -555,9 +556,10 @@ impl FlexContainer {
             outer_flex_base_size,
             outer_min_main_size,
             outer_max_main_size,
-            min_flex_factors,
+            grow_factor,
+            min_flex_factors: _,
             max_flex_factors,
-            min_content_main_size_for_multiline_container,
+            min_content_contribution,
             depends_on_block_constraints,
         } in item_infos.iter()
         {
@@ -566,31 +568,26 @@ impl FlexContainer {
             // > floored by the min main size.
             // > 5. The flex container’s max-content size is the largest sum (among all the lines) of the
             // > afore-calculated sizes of all items within a single line.
+            let factor = if chosen_max_flex_fraction > 0.0 {
+                *grow_factor
+            } else {
+                max_flex_factors.flex_grow_or_shrink_factor
+            };
             container_max_content_size += (*outer_flex_base_size +
-                Au::from_f32_px(
-                    max_flex_factors.flex_grow_or_shrink_factor * chosen_max_flex_fraction,
-                ))
+                Au::from_f32_px(factor * chosen_max_flex_fraction))
             .clamp_between_extremums(*outer_min_main_size, *outer_max_main_size);
 
-            // > The min-content main size of a single-line flex container is calculated
-            // > identically to the max-content main size, except that the flex items’
-            // > min-content contributions are used instead of their max-content contributions.
-            //
-            // > However, for a multi-line container, the min-content main size is simply the
-            // > largest min-content contribution of all the non-collapsed flex items in the
-            // > flex container. For this purpose, each item’s contribution is capped by the
-            // > item’s flex base size if the item is not growable, floored by the item’s flex
-            // > base size if the item is not shrinkable, and then further clamped by the item’s
-            // > min and max main sizes.
-            if self.config.flex_wrap == FlexWrap::NOWRAP {
-                container_min_content_size += (*outer_flex_base_size +
-                    Au::from_f32_px(
-                        min_flex_factors.flex_grow_or_shrink_factor * chosen_min_flex_fraction,
-                    ))
-                .clamp_between_extremums(*outer_min_main_size, *outer_max_main_size);
+            // A shrinkable item can reach its own minimum contribution
+            // even if another item on the line cannot shrink at all.
+            // Keep the shared flex fraction when the line needs to grow.
+            if self.config.flex_wrap != FlexWrap::NOWRAP {
+                container_min_content_size.max_assign(*min_content_contribution);
+            } else if chosen_min_flex_fraction <= 0.0 {
+                container_min_content_size += *min_content_contribution;
             } else {
-                container_min_content_size
-                    .max_assign(*min_content_main_size_for_multiline_container);
+                container_min_content_size += (*outer_flex_base_size +
+                    Au::from_f32_px(*grow_factor * chosen_min_flex_fraction))
+                .clamp_between_extremums(*outer_min_main_size, *outer_max_main_size);
             }
 
             container_depends_on_block_constraints |= depends_on_block_constraints;
@@ -2549,6 +2546,7 @@ impl FlexItemBox {
         // we compute the base sizes of the items twice. We should consider caching.
         let FlexItem {
             flex_base_size,
+            flex_base_size_is_definite,
             content_min_main_size,
             content_max_main_size,
             pbm_auto_is_zero,
@@ -2582,6 +2580,34 @@ impl FlexItemBox {
                         automatic_cross_size_for_intrinsic_sizing == Size::Stretch,
                         false, /* skippable_for_block_percentage_quirk */
                     );
+                // A definite preferred width is a floor for the intrinsic
+                // contribution when a separate flex basis controls sizing.
+                let position = self.style().get_position();
+                let basis_auto = matches!(
+                    &position.flex_basis,
+                    FlexBasis::Size(value) if Size::<LengthPercentage>::from(value).is_initial()
+                );
+                let mut sizes = sizes;
+                let mut depends_on_block_constraints = depends_on_block_constraints;
+                if !basis_auto &&
+                    !self.independent_formatting_context.is_replaced() &&
+                    matches!(
+                        content_box_sizes_and_pbm.content_box_sizes.inline.preferred,
+                        Size::Numeric(_)
+                    )
+                {
+                    let constraint = ConstraintSpace::new(
+                        SizeConstraint::default(),
+                        self.style(),
+                        preferred_aspect_ratio,
+                        containing_block.style.writing_mode,
+                    );
+                    let intrinsic = self.independent_formatting_context
+                        .inline_content_sizes(layout_context, &constraint);
+                    depends_on_block_constraints |= intrinsic.depends_on_block_constraints;
+                    sizes.min_content.max_assign(intrinsic.sizes.min_content + pbm_auto_is_zero.main);
+                    sizes.max_content.max_assign(intrinsic.sizes.max_content + pbm_auto_is_zero.main);
+                }
                 (sizes, depends_on_block_constraints)
             },
             FlexAxis::Column => {
@@ -2615,32 +2641,29 @@ impl FlexItemBox {
             outer_flex_base_size,
         );
 
-        // > However, for a multi-line container, the min-content main size is simply the
-        // > largest min-content contribution of all the non-collapsed flex items in the
-        // > flex container. For this purpose, each item’s contribution is capped by the
-        // > item’s flex base size if the item is not growable, floored by the item’s flex
-        // > base size if the item is not shrinkable, and then further clamped by the item’s
-        // > min and max main sizes.
-        let mut min_content_main_size_for_multiline_container =
-            content_contribution_sizes.min_content;
+        // Clamp each contribution by flexibility and then by min/max.
+        let mut min_content_contribution = content_contribution_sizes.min_content;
         let style_position = &self.style().get_position();
         if style_position.flex_grow.is_zero() {
-            min_content_main_size_for_multiline_container.min_assign(outer_flex_base_size);
+            min_content_contribution.min_assign(outer_flex_base_size);
         }
-        if style_position.flex_shrink.is_zero() {
-            min_content_main_size_for_multiline_container.max_assign(outer_flex_base_size);
+        // A content-based flex basis (including unresolved percentages)
+        // is not a definite floor. Its max-content fallback could otherwise
+        // prevent the container shrinking enough for its text to wrap.
+        if style_position.flex_shrink.is_zero() && flex_base_size_is_definite {
+            min_content_contribution.max_assign(outer_flex_base_size);
         }
-        min_content_main_size_for_multiline_container =
-            min_content_main_size_for_multiline_container
-                .clamp_between_extremums(outer_min_main_size, outer_max_main_size);
+        min_content_contribution = min_content_contribution
+            .clamp_between_extremums(outer_min_main_size, outer_max_main_size);
 
         FlexItemBoxInlineContentSizesInfo {
             outer_flex_base_size,
             outer_min_main_size,
             outer_max_main_size,
+            grow_factor: style_position.flex_grow.0,
             min_flex_factors,
             max_flex_factors,
-            min_content_main_size_for_multiline_container,
+            min_content_contribution,
             depends_on_block_constraints,
         }
     }
