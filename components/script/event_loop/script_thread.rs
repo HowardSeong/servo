@@ -1947,6 +1947,11 @@ impl ScriptThread {
                     document.wait_until_load_blockers_have_resolved(cx);
                 }
             },
+            ScriptThreadMessage::IFrameIntersection(id, clip) => {
+                if let Some(document) = self.documents.borrow().find_document(id) {
+                    document.set_embedding_clip(clip);
+                }
+            },
             ScriptThreadMessage::IFrameLoadFinished {
                 target: browsing_context_id,
                 parent: parent_id,

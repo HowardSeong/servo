@@ -93,6 +93,9 @@ pub(crate) struct HTMLIFrameElement {
     #[no_trace]
     pipeline_id: Cell<Option<PipelineId>>,
     #[no_trace]
+    #[ignore_malloc_size_of = "Inline coordinates without heap storage"]
+    last_embedding_clip: Cell<Option<(PipelineId, Option<[i32; 4]>)>>,
+    #[no_trace]
     pending_pipeline_id: Cell<Option<PipelineId>>,
     #[no_trace]
     about_blank_pipeline_id: Cell<Option<PipelineId>>,
@@ -785,6 +788,7 @@ impl HTMLIFrameElement {
             browsing_context_id: Cell::new(None),
             webview_id: Cell::new(None),
             pipeline_id: Cell::new(None),
+            last_embedding_clip: Cell::new(None),
             pending_pipeline_id: Cell::new(None),
             about_blank_pipeline_id: Cell::new(None),
             sandbox: Default::default(),
@@ -814,6 +818,18 @@ impl HTMLIFrameElement {
             document,
             proto,
         )
+    }
+
+    pub(crate) fn publish_embedding_clip(&self, clip: Option<[i32; 4]>) {
+        let Some(child) = self.pipeline_id() else {
+            return;
+        };
+        let update = Some((child, clip));
+        if self.last_embedding_clip.replace(update) != update {
+            self.owner_window().send_to_constellation(
+                servo_constellation_traits::ScriptToConstellationMessage::IFrameIntersection(child, clip),
+            );
+        }
     }
 
     #[inline]

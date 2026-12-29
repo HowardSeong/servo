@@ -587,6 +587,33 @@ impl IntersectionObserver {
         }
     }
 
+    /// Forward only the portion of the child viewport inside the parent
+    /// scroll clips, expressed in the child's local coordinate space.
+    pub(crate) fn update_child_clips(cx: &mut JSContext, document: &Document) {
+        let root = ElementOrDocument::Document(DomRoot::from_ref(document));
+        let viewport = if document.window().is_top_level() {
+            Some(f32_rect_to_au_rect(Rect::from_size(document.window().viewport_details().size)))
+        } else {
+            Self::child_viewport(document)
+        };
+        for frame in document.iframes().iter() {
+            let clip = viewport.and_then(|viewport| {
+                let bounds = frame.upcast::<Node>().padding_box_without_reflow()?;
+                let visible = compute_the_intersection(
+                    cx, frame.upcast::<Element>(), &root, viewport, bounds, None,
+                )?;
+                let offset = visible.origin - bounds.origin;
+                Some([offset.x.0, offset.y.0, visible.size.width.0, visible.size.height.0])
+            });
+            frame.publish_embedding_clip(clip);
+        }
+    }
+
+    fn child_viewport(document: &Document) -> Option<Rect<Au, CSSPixel>> {
+        let [x, y, width, height] = document.embedding_clip()?;
+        Some(Rect::new(euclid::Point2D::new(Au(x), Au(y)), Size2D::new(Au(width), Au(height))))
+    }
+
     /// Step 2.2.4-2.2.21 of <https://w3c.github.io/IntersectionObserver/#update-intersection-observations-algo>
     ///
     /// If some conditions require to skips "processing further", we will skips those steps and
@@ -656,8 +683,17 @@ impl IntersectionObserver {
             &root_intersection,
             root_bounds,
             target_rect,
-            &self.scroll_margin.borrow(),
+            Some(&self.scroll_margin.borrow()),
         );
+        self.output_for_rectangles(root_bounds, target_rect, maybe_intersection_rect)
+    }
+
+    fn output_for_rectangles(
+        &self,
+        root_bounds: Rect<Au, CSSPixel>,
+        target_rect: Rect<Au, CSSPixel>,
+        maybe_intersection_rect: Option<Rect<Au, CSSPixel>>,
+    ) -> IntersectionObservationOutput {
         let intersection_rect = maybe_intersection_rect.unwrap_or_default();
 
         // Step 9
@@ -768,13 +804,17 @@ impl IntersectionObserver {
             let intersection_output = if same_origin_domain {
                 self.maybe_compute_intersection_output(cx, target, root_bounds)
             } else {
-                // No remote clipping information is available here. Do not
-                // infer intersection from the child viewport or disclose
-                // the enclosing viewport. Keep the target's own geometry.
-                IntersectionObservationOutput {
-                    target_rect: target.upcast::<Node>().border_box_without_reflow().unwrap_or_default(),
-                    ..IntersectionObservationOutput::default_skipped()
-                }
+                let target_document = target.owner_document();
+                let bounds = target.upcast::<Node>().border_box_without_reflow();
+                let viewport = Self::child_viewport(&target_document);
+                // Never include either observer margin in a remote clip.
+                let visible = match (bounds, viewport) {
+                    (Some(rect), Some(clip)) if self.root.is_none() => compute_the_intersection(
+                        cx, target, &ElementOrDocument::Document(target_document), clip, rect, None,
+                    ),
+                    _ => None,
+                };
+                self.output_for_rectangles(Rect::zero(), bounds.unwrap_or_default(), visible)
             };
 
             // Step 15-17
@@ -1029,7 +1069,7 @@ fn compute_the_intersection(
     root: &ElementOrDocument,
     root_bounds: Rect<Au, CSSPixel>,
     mut intersection_rect: Rect<Au, CSSPixel>,
-    scroll_margin: &IntersectionObserverMargin,
+    scroll_margin: Option<&IntersectionObserverMargin>,
 ) -> Option<Rect<Au, CSSPixel>> {
     // > 1. Let intersectionRect be the result of getting the bounding box for target.
     // We had delegated the computation of this to the caller of the function.
@@ -1100,7 +1140,9 @@ fn compute_the_intersection(
                 .padding_box_without_reflow()
         {
             let container_padding_box =
-                if containing_element.establishes_scroll_container_without_reflow() {
+                if let Some(scroll_margin) = scroll_margin &&
+                    containing_element.establishes_scroll_container_without_reflow()
+                {
                     let margin = IntersectionObserver::resolve_percentages_with_basis(
                         scroll_margin,
                         container_padding_box,

@@ -679,6 +679,9 @@ pub(crate) struct Document {
     has_trustworthy_ancestor_origin: Cell<bool>,
     /// <https://w3c.github.io/IntersectionObserver/#document-intersectionobservertaskqueued>
     intersection_observer_task_queued: Cell<bool>,
+    /// Clipped to this document's viewport, without embedding-page offsets.
+    #[ignore_malloc_size_of = "Inline coordinates without heap storage"]
+    embedding_clip: Cell<Option<[i32; 4]>>,
     /// Active intersection observers that should be processed by this document in
     /// the update intersection observation steps.
     /// <https://w3c.github.io/IntersectionObserver/#run-the-update-intersection-observations-steps>
@@ -3834,6 +3837,16 @@ impl Document {
         true
     }
 
+    pub(crate) fn set_embedding_clip(&self, clip: Option<[i32; 4]>) {
+        if self.embedding_clip.replace(clip) != clip {
+            self.add_rendering_update_reason(RenderingUpdateReason::IntersectionObserverStartedObservingTarget);
+        }
+    }
+
+    pub(crate) fn embedding_clip(&self) -> Option<[i32; 4]> {
+        self.embedding_clip.get()
+    }
+
     /// Add an [`IntersectionObserver`] to the [`Document`], to be processed in the [`Document`]'s event loop.
     /// <https://github.com/w3c/IntersectionObserver/issues/525>
     pub(crate) fn add_intersection_observer(&self, intersection_observer: &IntersectionObserver) {
@@ -3887,12 +3900,17 @@ impl Document {
         cx: &mut JSContext,
         time: CrossProcessInstant,
     ) {
-        if self.intersection_observers.borrow().is_empty() {
+        let has_frames = self.iframes.iter().next().is_some();
+        if !has_frames && self.intersection_observers.borrow().is_empty() {
             return;
         }
         // Ensure that any layout changes are flushed for subsequent queries.
         self.window()
             .reflow_for_non_flushing_update_the_rendering_queries(cx);
+
+        if has_frames {
+            IntersectionObserver::update_child_clips(cx, self);
+        }
 
         // Step 1-2
         for intersection_observer in &*self.intersection_observers.borrow() {
@@ -4602,6 +4620,7 @@ impl Document {
             has_trustworthy_ancestor_origin: Cell::new(has_trustworthy_ancestor_origin),
             intersection_observer_task_queued: Cell::new(false),
             intersection_observers: Default::default(),
+            embedding_clip: Cell::new(None),
             lazy_load_intersection_observer: Default::default(),
             highlighted_dom_node: Default::default(),
             lcp_candidates: DomRefCell::new(Default::default()),

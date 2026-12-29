@@ -2184,6 +2184,17 @@ where
                     pipeline.title = title;
                 }
             },
+            ScriptToConstellationMessage::IFrameIntersection(child_id, clip) => {
+                // Only the embedding document can update its active child.
+                // Ignore queued geometry after a navigation or detachment.
+                if let Some(child) = self.pipelines.get(&child_id) &&
+                    let Some(context) = self.browsing_contexts.get(&child.browsing_context_id) &&
+                    context.parent_pipeline_id == Some(source_pipeline_id) &&
+                    context.pipeline_id == child_id
+                {
+                    let _ = child.event_loop.send(ScriptThreadMessage::IFrameIntersection(child_id, clip));
+                }
+            },
             ScriptToConstellationMessage::IFrameSizes(iframe_sizes) => {
                 self.handle_iframe_size_msg(webview_id, iframe_sizes)
             },

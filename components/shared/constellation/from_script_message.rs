@@ -888,6 +888,9 @@ pub enum ScriptToConstellationMessage {
     TitleChanged(PipelineId, String),
     /// Notify the constellation that the size of some `<iframe>`s has changed.
     IFrameSizes(Vec<IFrameSizeMsg>),
+    /// Visible part of a direct child viewport, in child-local app units
+    /// (x, y, width, height). None means fully clipped.
+    IFrameIntersection(PipelineId, Option<[i32; 4]>),
     /// Request results from the memory reporter.
     ReportMemory(GenericCallback<MemoryReportResult>),
     /// Return the result of the evaluated JavaScript with the given [`JavaScriptEvaluationId`].
