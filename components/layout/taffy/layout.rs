@@ -14,6 +14,7 @@ use style::{Atom, Zero};
 use taffy::style_helpers::{TaffyMaxContent, TaffyMinContent};
 use taffy::{AvailableSpace, MaybeMath, RequestedAxis, RunMode};
 
+use super::subgrid::Subgrid;
 use super::{
     SpecificTaffyGridInfo, TaffyContainer, TaffyItemBox, TaffyItemBoxInner, TaffyStyloStyle,
 };
@@ -72,6 +73,7 @@ fn with_independent_formatting_context<T>(
 /// Layout parameters and intermediate results about a taffy container,
 /// grouped to avoid passing around many parameters
 struct TaffyContainerContext<'a> {
+    subgrid: Option<&'a Subgrid>,
     source_child_nodes: &'a [ArcRefCell<TaffyItemBox>],
     layout_context: &'a LayoutContext<'a>,
     positioning_context: &'a mut PositioningContext,
@@ -82,6 +84,53 @@ struct TaffyContainerContext<'a> {
 
     /// Temporary location for children specific info, which will be moved into child fragments
     child_specific_layout_infos: Vec<Option<SpecificLayoutInfo>>,
+}
+
+impl TaffyContainerContext<'_> {
+    /// Resolve inherited tracks once parent placement and track sizing are complete.
+    /// Parent lines can move without changing the child's total available size,
+    /// so an ordinary size-only formatting context cache is insufficient.
+    fn layout_subgrid(&mut self, child: &mut TaffyItemBox, child_id: usize, item_index: usize) {
+        let TaffyItemBoxInner::InFlowBox(context) = &child.taffy_level_box else {
+            return;
+        };
+        let Some(grid) = context.grid_container() else {
+            return;
+        };
+        let Some(SpecificLayoutInfo::Grid(parent)) = &self.specific_layout_info else {
+            return;
+        };
+        let Some(placement) = parent.info.items.get(item_index) else {
+            return;
+        };
+        let layout = &child.taffy_layout;
+        let Some(tracks) = Subgrid::resolve(
+            &parent.info,
+            placement,
+            layout,
+            &child.style,
+            self.style.writing_mode.is_bidi_ltr(),
+        ) else {
+            return;
+        };
+        let child_box = ContainingBlock {
+            size: ContainingBlockSize::new(
+                Au::from_f32_px(layout.content_box_width()),
+                SizeConstraint::Definite(Au::from_f32_px(layout.content_box_height())),
+            ),
+            style: &child.style,
+        };
+        child.positioning_context = PositioningContext::default();
+        let result = grid.layout(
+            self.layout_context,
+            &mut child.positioning_context,
+            &child_box,
+            &self.content_box_size_override.into(),
+            Some(&tracks),
+        );
+        child.child_fragments = result.fragments;
+        self.child_specific_layout_infos[child_id] = result.specific_layout_info;
+    }
 }
 
 struct ChildIter(std::ops::Range<usize>);
@@ -119,7 +168,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
     type CustomIdent = Atom;
 
     type CoreContainerStyle<'a>
-        = TaffyStyloStyle<&'a ComputedValues>
+        = TaffyStyloStyle<'a, &'a ComputedValues>
     where
         Self: 'a;
 
@@ -167,6 +216,20 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                     ),
                     style: containing_block.style,
                 };
+
+                // A definite subgrid will be laid out with the actual parent lines
+                // below. Avoid a second, standalone descendant layout at every level.
+                if inputs.run_mode == RunMode::PerformLayout
+                    && independent_context.is_grid()
+                    && Subgrid::applies(style)
+                {
+                    if let (Some(width), Some(height)) = (
+                        inputs.known_dimensions.width,
+                        inputs.known_dimensions.height,
+                    ) {
+                        return taffy::LayoutOutput::from_outer_size(taffy::Size { width, height });
+                    }
+                }
 
                 // Adjust known_dimensions from border box to content box
                 let ContentBoxSizesAndPBM {
@@ -342,12 +405,12 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
 
 impl taffy::LayoutGridContainer for TaffyContainerContext<'_> {
     type GridContainerStyle<'a>
-        = TaffyStyloStyle<&'a ComputedValues>
+        = TaffyStyloStyle<'a, &'a ComputedValues>
     where
         Self: 'a;
 
     type GridItemStyle<'a>
-        = TaffyStyloStyle<AtomicRef<'a, ComputedValues>>
+        = TaffyStyloStyle<'a, AtomicRef<'a, ComputedValues>>
     where
         Self: 'a;
 
@@ -355,7 +418,9 @@ impl taffy::LayoutGridContainer for TaffyContainerContext<'_> {
         &self,
         _node_id: taffy::prelude::NodeId,
     ) -> Self::GridContainerStyle<'_> {
-        TaffyStyloStyle::new(self.style, self.fragment_flags)
+        let mut wrapper = TaffyStyloStyle::new(self.style, self.fragment_flags);
+        wrapper.subgrid = self.subgrid;
+        wrapper
     }
 
     fn get_grid_child_style(
@@ -374,9 +439,12 @@ impl taffy::LayoutGridContainer for TaffyContainerContext<'_> {
         _node_id: taffy::NodeId,
         specific_layout_info: taffy::DetailedGridInfo<Atom>,
     ) {
-        self.specific_layout_info = Some(SpecificLayoutInfo::Grid(Box::new(
-            SpecificTaffyGridInfo::from_detailed_grid_layout(specific_layout_info),
-        )));
+        let mut info = SpecificTaffyGridInfo::from_detailed_grid_layout(specific_layout_info);
+        if let Some(grid) = self.subgrid {
+            info.inherited_columns = grid.columns.as_ref().map(|axis| axis.list.values.len());
+            info.inherited_rows = grid.rows.as_ref().map(|axis| axis.list.values.len());
+        }
+        self.specific_layout_info = Some(SpecificLayoutInfo::Grid(Box::new(info)));
     }
 }
 
@@ -417,6 +485,7 @@ impl ComputeInlineContentSizes for TaffyContainer {
         };
 
         let mut grid_context = TaffyContainerContext {
+            subgrid: None,
             layout_context,
             positioning_context: &mut PositioningContext::default(),
             content_box_size_override: containing_block,
@@ -472,8 +541,10 @@ impl TaffyContainer {
         positioning_context: &mut PositioningContext,
         content_box_size_override: &ContainingBlock,
         containing_block: &IndefiniteContainingBlock,
+        subgrid: Option<&Subgrid>,
     ) -> IndependentFormattingContextLayoutResult {
         let mut container_ctx = TaffyContainerContext {
+            subgrid,
             layout_context,
             positioning_context,
             content_box_size_override,
@@ -550,6 +621,8 @@ impl TaffyContainer {
 
         // Convert `taffy::Layout` into Servo `Fragment`s
         // with container_ctx.child_specific_layout_infos will also moved to the corresponding `Fragment`s
+        // Taffy reports placed items in source order, excluding out-of-flow boxes.
+        let mut in_flow_index = 0;
         let fragments_and_rects = self
             .children
             .iter()
@@ -570,6 +643,10 @@ impl TaffyContainer {
                     )
                 }
 
+                if matches!(child.taffy_level_box, TaffyItemBoxInner::InFlowBox(_)) {
+                    container_ctx.layout_subgrid(&mut child, child_id, in_flow_index);
+                    in_flow_index += 1;
+                }
                 let layout = &child.taffy_layout;
 
                 let padding = rect_to_physical_sides(layout.padding.map(Au::from_f32_px));

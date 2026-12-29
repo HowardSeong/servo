@@ -1,0 +1,218 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+//! Project a placed grid item's span onto the final parent tracks.
+use style::properties::ComputedValues;
+use style::values::CustomIdent;
+use style::values::computed::{CSSPixelLength, LengthPercentage};
+use style::values::generics::grid::{
+    GenericGridTemplateComponent, LineNameList, LineNameListValue, RepeatCount, TrackBreadth,
+    TrackList, TrackListValue, TrackSize,
+};
+use style::values::generics::length::GenericLengthPercentageOrNormal;
+use style::{Atom, OwnedSlice};
+use style_traits::ToCss;
+
+#[derive(Default)]
+pub(crate) struct Subgrid {
+    pub columns: Option<Axis>,
+    pub rows: Option<Axis>,
+}
+
+pub(crate) struct Axis {
+    pub list: TrackList<LengthPercentage, i32>,
+    pub gap: f32,
+}
+
+fn local_names(list: &LineNameList<i32>, count: usize) -> Vec<Vec<CustomIdent>> {
+    let mut lines = Vec::with_capacity(count);
+    for value in list.line_names.iter() {
+        if lines.len() >= count {
+            break;
+        }
+        match value {
+            LineNameListValue::LineNames(names) => lines.push(names.to_vec()),
+            LineNameListValue::Repeat(repeat) => {
+                let width = repeat.line_names.len();
+                if width == 0 {
+                    continue;
+                }
+                let times = match repeat.count {
+                    RepeatCount::Number(n) => n.max(0) as usize,
+                    RepeatCount::AutoFill => {
+                        count.saturating_sub(list.expanded_line_names_length) / width
+                    },
+                    RepeatCount::AutoFit => 0,
+                };
+                lines.extend(
+                    repeat
+                        .line_names
+                        .iter()
+                        .cycle()
+                        .take(times.saturating_mul(width).min(count - lines.len()))
+                        .map(|names| names.to_vec()),
+                );
+            },
+        }
+    }
+    lines.resize_with(count, Vec::new);
+    lines
+}
+
+pub(crate) fn serialize(list: &LineNameList<i32>, tracks: usize) -> String {
+    let mut value = String::from("subgrid");
+    for names in local_names(list, tracks + 1) {
+        value.push_str(" [");
+        value.push_str(
+            &names
+                .iter()
+                .map(ToCss::to_css_string)
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        value.push(']');
+    }
+    value
+}
+
+impl Axis {
+    fn project(
+        template: &GenericGridTemplateComponent<LengthPercentage, i32>,
+        parent: &taffy::DetailedGridTracksInfo<Atom>,
+        lines: (u16, u16),
+        edges: (f32, f32),
+        explicit_gap: Option<f32>,
+        reverse: bool,
+    ) -> Option<Self> {
+        let GenericGridTemplateComponent::Subgrid(names) = template else {
+            return None;
+        };
+        let start = usize::from(lines.0.checked_sub(1)?);
+        let end = usize::from(lines.1.checked_sub(1)?);
+        let tracks = parent.positions.get(start..end)?;
+        if tracks.is_empty() {
+            return None;
+        }
+        let count = tracks.len();
+        // The parent positions already include distributed alignment. A local
+        // gutter replaces the space on either side of the same line center.
+        let gutters: Vec<_> = tracks
+            .windows(2)
+            .map(|pair| pair[1].start.max(pair[0].start) - pair[1].end.min(pair[0].end))
+            .collect();
+        let gap = explicit_gap
+            .unwrap_or_else(|| gutters.first().copied().unwrap_or_default())
+            .max(0.);
+        let mut line_names = local_names(names, count + 1);
+        let mut values = Vec::with_capacity(count);
+        for (index, names) in line_names.iter_mut().enumerate() {
+            let parent_line = if reverse { end - index } else { start + index };
+            names.extend(
+                parent
+                    .names_for_line(parent_line)
+                    .iter()
+                    .cloned()
+                    .map(CustomIdent),
+            );
+            if index == count {
+                break;
+            }
+            let offset = if reverse { count - 1 - index } else { index };
+            let track = &tracks[offset];
+            let mut size = track.end - track.start;
+            if offset > 0 {
+                size += (gutters[offset - 1] - gap) / 2.;
+            }
+            if offset + 1 < count {
+                size += (gutters[offset] - gap) / 2.;
+            }
+            if index == 0 {
+                size -= edges.0;
+            }
+            if index + 1 == count {
+                size -= edges.1;
+            }
+            let breadth = LengthPercentage::new_length(CSSPixelLength::new(size.max(0.)));
+            values.push(TrackListValue::TrackSize(TrackSize::Breadth(
+                TrackBreadth::Breadth(breadth),
+            )));
+        }
+        Some(Self {
+            gap,
+            list: TrackList {
+                auto_repeat_index: usize::MAX,
+                values: values.into(),
+                line_names: line_names
+                    .into_iter()
+                    .map(OwnedSlice::from)
+                    .collect::<Vec<_>>()
+                    .into(),
+            },
+        })
+    }
+}
+
+impl Subgrid {
+    pub fn applies(style: &ComputedValues) -> bool {
+        let position = style.get_position();
+        matches!(
+            position.grid_template_columns,
+            GenericGridTemplateComponent::Subgrid(_)
+        ) || matches!(
+            position.grid_template_rows,
+            GenericGridTemplateComponent::Subgrid(_)
+        )
+    }
+
+    pub fn resolve(
+        parent: &taffy::DetailedGridInfo<Atom>,
+        placement: &taffy::DetailedGridItemsInfo,
+        layout: &taffy::Layout,
+        style: &ComputedValues,
+        parent_ltr: bool,
+    ) -> Option<Self> {
+        let position = style.get_position();
+        let ltr = style.writing_mode.is_bidi_ltr();
+        let left = layout.margin.left + layout.padding.left + layout.border.left;
+        let right = layout.margin.right + layout.padding.right + layout.border.right;
+        let top = layout.margin.top + layout.padding.top + layout.border.top;
+        let bottom = layout.margin.bottom + layout.padding.bottom + layout.border.bottom;
+        let columns = Axis::project(
+            &position.grid_template_columns,
+            &parent.columns,
+            (placement.column_start, placement.column_end),
+            if ltr { (left, right) } else { (right, left) },
+            match &position.column_gap {
+                GenericLengthPercentageOrNormal::Normal => None,
+                GenericLengthPercentageOrNormal::LengthPercentage(value) => Some(
+                    value
+                        .0
+                        .resolve(CSSPixelLength::new(layout.content_box_width()))
+                        .px(),
+                ),
+            },
+            ltr != parent_ltr,
+        );
+        let rows = Axis::project(
+            &position.grid_template_rows,
+            &parent.rows,
+            (placement.row_start, placement.row_end),
+            (top, bottom),
+            match &position.row_gap {
+                GenericLengthPercentageOrNormal::Normal => None,
+                GenericLengthPercentageOrNormal::LengthPercentage(value) => Some(
+                    value
+                        .0
+                        .resolve(CSSPixelLength::new(layout.content_box_height()))
+                        .px(),
+                ),
+            },
+            false,
+        );
+        if columns.is_none() && rows.is_none() {
+            return None;
+        }
+        Some(Self { columns, rows })
+    }
+}

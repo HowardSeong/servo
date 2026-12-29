@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 mod layout;
 mod stylo_taffy;
+pub(crate) mod subgrid;
 use std::fmt;
 
 use app_units::Au;
@@ -191,11 +192,17 @@ impl TaffyItemBox {
 #[derive(Clone, Debug, MallocSizeOf)]
 pub(crate) struct SpecificTaffyGridInfo {
     pub info: taffy::DetailedGridInfo<Atom>,
+    pub inherited_columns: Option<usize>,
+    pub inherited_rows: Option<usize>,
 }
 
 impl SpecificTaffyGridInfo {
     fn from_detailed_grid_layout(grid_info: taffy::DetailedGridInfo<Atom>) -> Self {
-        Self { info: grid_info }
+        Self {
+            info: grid_info,
+            inherited_columns: None,
+            inherited_rows: None,
+        }
     }
 
     /// Resolve the grid area of an absolutely positioned grid item, returning a rectangle

@@ -507,8 +507,16 @@ fn resolve_grid_template(
         // > serialized as the subgrid keyword followed by a list representing each of its lines as a
         // > line name set of all the line’s names explicitly defined on the subgrid (not including those
         // > adopted from the parent grid), without using the repeat() notation.
-        // TODO: implement subgrid
-        GenericGridTemplateComponent::Subgrid(_) => None,
+        GenericGridTemplateComponent::Subgrid(names) => {
+            let count = match longhand_id {
+                LonghandId::GridTemplateColumns => grid_info.inherited_columns,
+                _ => grid_info.inherited_rows,
+            };
+            Some(count.map_or_else(
+                || "none".to_owned(),
+                |tracks| crate::taffy::subgrid::serialize(names, tracks),
+            ))
+        },
     }
 }
 

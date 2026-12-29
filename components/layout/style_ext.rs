@@ -766,9 +766,8 @@ impl ComputedValuesExt for ComputedValues {
 
         // Per <https://drafts.csswg.org/css-align/#distribution-block>:
         // Block containers with an `align-content` value that is not `normal` should
-        // form an independent block formatting context. This should really only happen
-        // for block containers, but we do not support subgrid containers yet which is the
-        // only other case.
+        // form an independent block formatting context. Subgrids already establish
+        // their own grid formatting context.
         if self.get_position().align_content.primary() != AlignFlags::NORMAL {
             return true;
         }

@@ -455,11 +455,15 @@ impl IndependentFormattingContext {
     }
 
     #[inline]
+    pub(crate) fn grid_container(&self) -> Option<&TaffyContainer> {
+        match &self.contents {
+            IndependentFormattingContextContents::Grid(grid) => Some(grid),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_grid(&self) -> bool {
-        matches!(
-            &self.contents,
-            IndependentFormattingContextContents::Grid(_)
-        )
+        self.grid_container().is_some()
     }
 
     #[servo_tracing::instrument(
@@ -530,6 +534,7 @@ impl IndependentFormattingContext {
                 positioning_context,
                 containing_block_for_children,
                 containing_block,
+                None,
             ),
             IndependentFormattingContextContents::Table(table) => table.layout(
                 layout_context,

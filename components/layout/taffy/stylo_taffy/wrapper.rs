@@ -18,21 +18,23 @@ use crate::style_ext::ComputedValuesExt;
 
 /// A wrapper struct for anything that Deref's to a [`ComputedValues`], which
 /// implements Taffy's layout traits and can used with Taffy's layout algorithms.
-pub struct TaffyStyloStyle<T: Deref<Target = ComputedValues>> {
+pub struct TaffyStyloStyle<'grid, T: Deref<Target = ComputedValues>> {
     pub style: T,
+    pub subgrid: Option<&'grid crate::taffy::subgrid::Subgrid>,
     pub fragment_flags: FragmentFlags,
 }
 
-impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
+impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<'_, T> {
     pub fn new(style: T, fragment_flags: FragmentFlags) -> Self {
         Self {
             style,
+            subgrid: None,
             fragment_flags,
         }
     }
 }
 
-impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> {
+impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<'_, T> {
     type CustomIdent = Atom;
 
     #[inline]
@@ -243,7 +245,7 @@ impl taffy::GenericRepetition for RepetitionWrapper<'_> {
     }
 }
 
-impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStyloStyle<T> {
+impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStyloStyle<'_, T> {
     type Repetition<'a>
         = RepetitionWrapper<'a>
     where
@@ -275,42 +277,38 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
 
     #[inline]
     fn grid_template_rows(&self) -> Option<Self::TemplateTrackList<'_>> {
-        match &self.style.get_position().grid_template_rows {
-            stylo::GenericGridTemplateComponent::None => None,
-            stylo::GenericGridTemplateComponent::TrackList(list) => {
-                Some(list.values.iter().map(|track| match track {
-                    stylo::TrackListValue::TrackSize(size) => {
-                        taffy::GenericGridTemplateComponent::Single(convert::track_size(size))
-                    },
-                    stylo::TrackListValue::TrackRepeat(repeat) => {
-                        taffy::GenericGridTemplateComponent::Repeat(RepetitionWrapper(repeat))
-                    },
-                }))
+        let list = match &self.style.get_position().grid_template_rows {
+            stylo::GenericGridTemplateComponent::None => return None,
+            stylo::GenericGridTemplateComponent::TrackList(list) => list.as_ref(),
+            stylo::GenericGridTemplateComponent::Subgrid(_) => &self.subgrid?.rows.as_ref()?.list,
+        };
+        Some(list.values.iter().map(|track| match track {
+            stylo::TrackListValue::TrackSize(size) => {
+                taffy::GenericGridTemplateComponent::Single(convert::track_size(size))
             },
-
-            // TODO: Implement subgrid
-            stylo::GenericGridTemplateComponent::Subgrid(_) => None,
-        }
+            stylo::TrackListValue::TrackRepeat(repeat) => {
+                taffy::GenericGridTemplateComponent::Repeat(RepetitionWrapper(repeat))
+            },
+        }))
     }
 
     #[inline]
     fn grid_template_columns(&self) -> Option<Self::TemplateTrackList<'_>> {
-        match &self.style.get_position().grid_template_columns {
-            stylo::GenericGridTemplateComponent::None => None,
-            stylo::GenericGridTemplateComponent::TrackList(list) => {
-                Some(list.values.iter().map(|track| match track {
-                    stylo::TrackListValue::TrackSize(size) => {
-                        taffy::GenericGridTemplateComponent::Single(convert::track_size(size))
-                    },
-                    stylo::TrackListValue::TrackRepeat(repeat) => {
-                        taffy::GenericGridTemplateComponent::Repeat(RepetitionWrapper(repeat))
-                    },
-                }))
+        let list = match &self.style.get_position().grid_template_columns {
+            stylo::GenericGridTemplateComponent::None => return None,
+            stylo::GenericGridTemplateComponent::TrackList(list) => list.as_ref(),
+            stylo::GenericGridTemplateComponent::Subgrid(_) => {
+                &self.subgrid?.columns.as_ref()?.list
             },
-
-            // TODO: Implement subgrid
-            stylo::GenericGridTemplateComponent::Subgrid(_) => None,
-        }
+        };
+        Some(list.values.iter().map(|track| match track {
+            stylo::TrackListValue::TrackSize(size) => {
+                taffy::GenericGridTemplateComponent::Single(convert::track_size(size))
+            },
+            stylo::TrackListValue::TrackRepeat(repeat) => {
+                taffy::GenericGridTemplateComponent::Repeat(RepetitionWrapper(repeat))
+            },
+        }))
     }
 
     #[inline]
@@ -368,8 +366,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
             stylo::GenericGridTemplateComponent::TrackList(list) => {
                 Some(StyloLineNameIter::new(&list.line_names))
             },
-            // TODO: Implement subgrid
-            stylo::GenericGridTemplateComponent::Subgrid(_) => None,
+            stylo::GenericGridTemplateComponent::Subgrid(_) => Some(StyloLineNameIter::new(
+                &self.subgrid?.columns.as_ref()?.list.line_names,
+            )),
         }
     }
 
@@ -379,8 +378,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
             stylo::GenericGridTemplateComponent::TrackList(list) => {
                 Some(StyloLineNameIter::new(&list.line_names))
             },
-            // TODO: Implement subgrid
-            stylo::GenericGridTemplateComponent::Subgrid(_) => None,
+            stylo::GenericGridTemplateComponent::Subgrid(_) => Some(StyloLineNameIter::new(
+                &self.subgrid?.rows.as_ref()?.list.line_names,
+            )),
         }
     }
 
@@ -393,8 +393,20 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
     fn gap(&self) -> taffy::Size<taffy::LengthPercentage> {
         let position_styles = self.style.get_position();
         taffy::Size {
-            width: convert::gap(&position_styles.column_gap),
-            height: convert::gap(&position_styles.row_gap),
+            width: self
+                .subgrid
+                .and_then(|grid| grid.columns.as_ref())
+                .map_or_else(
+                    || convert::gap(&position_styles.column_gap),
+                    |axis| taffy::LengthPercentage::length(axis.gap),
+                ),
+            height: self
+                .subgrid
+                .and_then(|grid| grid.rows.as_ref())
+                .map_or_else(
+                    || convert::gap(&position_styles.row_gap),
+                    |axis| taffy::LengthPercentage::length(axis.gap),
+                ),
         }
     }
 
@@ -419,7 +431,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
     }
 }
 
-impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle<T> {
+impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle<'_, T> {
     #[inline]
     fn grid_row(&self) -> taffy::Line<taffy::GridPlacement<Atom>> {
         let position_styles = self.style.get_position();
