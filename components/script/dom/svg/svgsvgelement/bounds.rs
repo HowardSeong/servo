@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use crate::dom::bindings::codegen::Bindings::ElementBinding::ElementMethods;
+use crate::dom::svg::svggelement::SVGGElement;
 use crate::dom::svg::svgrectelement::SVGRectElement;
 use crate::event_loop::svg_font::SvgFontResolver;
 use app_units::Au;
@@ -104,6 +105,7 @@ impl SVGSVGElement {
         // needs identifiers for anonymous shapes and groups.
         let mut keys = FxHashMap::default();
         let mut replaced = Vec::new();
+        let mut viewports = Vec::new();
         let original = self.upcast::<Node>().traverse_preorder(ShadowIncluding::No);
         for (source, clone) in original.zip(copy.traverse_preorder(ShadowIncluding::No)) {
             let Some(element) = clone.downcast::<Element>() else {
@@ -128,7 +130,11 @@ impl SVGSVGElement {
             if matches!(&**element.local_name(), "image" | "foreignObject") {
                 replaced.push(DomRoot::from_ref(element));
             }
-            keys.entry(id).or_insert(key);
+            if source.is::<SVGSVGElement>() && key != self.upcast::<Node>().to_opaque().0 {
+                viewports.push((clone, key));
+            } else {
+                keys.entry(id).or_insert(key);
+            }
         }
         // Replaced elements occupy their positioning rectangle, independent
         // of the intrinsic image ratio or the foreign document's contents.
@@ -166,6 +172,39 @@ impl SVGSVGElement {
                 .ReplaceChild(cx, shape.upcast(), node)
                 .ok()?;
         }
+        // usvg assigns a nested SVG's id to the clipping group outside
+        // its viewBox, and drops it when overflow is visible. An empty
+        // marker identifies the user-space group without reparenting any
+        // authored children (which would change child selector matching).
+        let mut markers = FxHashMap::default();
+        for (viewport, key) in viewports {
+            // Preserve a group even for an identity mapping with visible
+            // overflow. Flattening would include unrelated sibling bounds.
+            let element = viewport.downcast::<Element>()?;
+            // usvg supplies a separate viewport group when both dimensions
+            // are explicit and clipping is enabled. Its object bounds are
+            // measured before clipping, including any overflow.
+            for name in [local_name!("width"), local_name!("height")] {
+                if !element.has_attribute(&name) {
+                    element.set_attribute(cx, &name, AttrValue::String("100%".into()));
+                }
+            }
+            element.set_attribute(
+                cx,
+                &LocalName::from("overflow"),
+                AttrValue::String("hidden".into()),
+            );
+            let group =
+                SVGGElement::new(cx, LocalName::from("g"), None, &self.owner_document(), None);
+            let id = format!("servo-{}-viewport-{}", self.uuid, markers.len());
+            group.upcast::<Element>().set_attribute(
+                cx,
+                &local_name!("id"),
+                AttrValue::Atom(id.as_str().into()),
+            );
+            viewport.AppendChild(cx, group.upcast()).ok()?;
+            markers.insert(id, key);
+        }
         let xml: String = copy.xml_serialize(TraversalScope::IncludeNode).ok()?.into();
         let tree = self.parse_geometry(&xml)?;
         let coefficients = |t: usvg::Transform| GraphicsTransform {
@@ -178,6 +217,18 @@ impl SVGSVGElement {
             for node in group.children() {
                 if let usvg::Node::Group(child) = node {
                     pending.push(child);
+                }
+                if let Some(key) = markers.get(node.id()) {
+                    transforms.insert(*key, coefficients(group.abs_transform()));
+                    if let Some(bounds) = group.abs_bounding_box()
+                        && let Some(local) = group.bounding_box()
+                    {
+                        rects.insert(
+                            *key,
+                            GraphicsRect::from_bounds(bounds, local, group.stroke_bounding_box()),
+                        );
+                    }
+                    continue;
                 }
                 if let Some(key) = keys.get(node.id()) {
                     transforms.insert(*key, coefficients(node.abs_transform()));
@@ -283,6 +334,19 @@ impl SVGSVGElement {
             }
         }
         if !screen {
+            // getCTM includes the nearest ancestor viewport's own mapping,
+            // but excludes everything above that viewport.
+            if let Some(viewport) = node
+                .ancestors()
+                .find(|ancestor| ancestor.is::<SVGSVGElement>())
+                && viewport.to_opaque().0 != self.upcast::<Node>().to_opaque().0
+            {
+                let parent = viewport.GetParentNode()?;
+                let transform = geometry.transforms.get(&parent.to_opaque().0)?;
+                let [a, b, c, d, e, f] = transform.coefficients.map(f64::from);
+                let outside = Transform3D::new_2d(a, b, c, d, e, f);
+                local = local.then(&outside.inverse()?);
+            }
             return Some(local);
         }
         let mut css = self
