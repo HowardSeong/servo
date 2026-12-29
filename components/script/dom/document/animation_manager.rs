@@ -160,25 +160,33 @@ impl AnimationManager {
                     {
                         continue;
                     }
+                    // A paused effect keeps its last sample even when the named
+                    // source changes. Allow a first sample on a newly attached timeline.
+                    if matches!(animation.state, AnimationState::Paused(_))
+                        && animation.scroll_progress.is_some()
+                    {
+                        continue;
+                    }
                     if let Some(node) = roots.get(&NoTrace(key.node)) {
                         pending.push((
                             key.clone(),
                             node.as_rooted(),
                             animation.script_id,
                             animation.timeline.clone(),
+                            animation.attachment_range.clone(),
                         ));
                     }
                 }
             }
         }
-        for (key, node, id, timeline) in pending {
+        for (key, node, id, timeline, range) in pending {
             let Some(owner) = node.downcast::<crate::dom::element::Element>() else {
                 continue;
             };
             let position = match &timeline {
                 AnimationTimeline::Timeline(name) if name.value.is_none() => Some(0.),
                 _ => resolve(cx, owner, &timeline)
-                    .and_then(|(source, axis)| progress(cx, &source, axis)),
+                    .and_then(|(source, axis)| progress(cx, &source, axis, Some(&range))),
             };
             {
                 let mut sets = self.sets.sets.write();
@@ -188,7 +196,10 @@ impl AnimationManager {
                 let Some(animation) = set
                     .animations
                     .iter_mut()
-                    .find(|a| a.script_id == id && a.timeline == timeline && !a.script_controlled)
+                    .find(|a| {
+                        a.script_id == id && a.timeline == timeline &&
+                        a.attachment_range == range && !a.script_controlled
+                    })
                 else {
                     continue;
                 };

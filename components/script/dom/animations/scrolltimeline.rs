@@ -122,7 +122,12 @@ pub(crate) fn resolve(
     Some((source, axis))
 }
 
-pub(crate) fn progress(cx: &mut JSContext, source: &Element, axis: ScrollAxis) -> Option<f64> {
+pub(crate) fn progress(
+    cx: &mut JSContext,
+    source: &Element,
+    axis: ScrollAxis,
+    attachment: Option<&style::animation::AttachmentRange>,
+) -> Option<f64> {
     let vertical = source.style_without_reflow()?.writing_mode.is_vertical();
     let horizontal = match axis {
         ScrollAxis::X => true,
@@ -141,7 +146,15 @@ pub(crate) fn progress(cx: &mut JSContext, source: &Element, axis: ScrollAxis) -
             source.ScrollHeight(cx) - source.ClientHeight(cx),
         )
     };
-    (range > 0).then(|| (offset.abs() / f64::from(range)).clamp(0., 1.))
+    if range <= 0 {
+        return None;
+    }
+    let extent = f64::from(range);
+    let offset = offset.abs().min(extent);
+    Some(match attachment {
+        Some(attachment) => attachment.progress(offset, extent),
+        None => offset / extent,
+    })
 }
 
 impl ScrollTimeline {
@@ -168,8 +181,12 @@ impl ScrollTimeline {
         self.axis == axis && self.source.as_deref() == Some(source)
     }
 
-    pub(crate) fn position(&self, cx: &mut JSContext) -> Option<f64> {
-        progress(cx, self.source.as_deref()?, self.axis)
+    pub(crate) fn position(
+        &self,
+        cx: &mut JSContext,
+        attachment: Option<&style::animation::AttachmentRange>,
+    ) -> Option<f64> {
+        progress(cx, self.source.as_deref()?, self.axis, attachment)
     }
 }
 

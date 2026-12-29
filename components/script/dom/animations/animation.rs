@@ -72,6 +72,9 @@ pub(crate) struct Animation {
     css_id: Cell<Option<u64>>,
     ignore_css_timeline: Cell<bool>,
     scroll_position: Cell<Option<f64>>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "Stylo"]
+    attachment_range: DomRefCell<Option<style::animation::AttachmentRange>>,
     css_controlled: Cell<bool>,
     last_interval_end: Cell<f64>,
     // Script sampling and overriding animation-play-state are independent.
@@ -95,6 +98,7 @@ impl Animation {
             css_id: Cell::new(None),
             ignore_css_timeline: Cell::new(false),
             scroll_position: Cell::new(None),
+            attachment_range: Default::default(),
             css_controlled: Cell::new(false),
             last_interval_end: Cell::new(0.),
             ignore_css_play_state: Cell::new(false),
@@ -187,7 +191,8 @@ impl Animation {
         if let Some(timeline) = self.timeline.get()
             && let Some(scroll) = timeline.downcast::<ScrollTimeline>()
         {
-            self.scroll_position.set(scroll.position(cx));
+            let range = self.attachment_range.borrow().clone();
+            self.scroll_position.set(scroll.position(cx, range.as_ref()));
         }
     }
 

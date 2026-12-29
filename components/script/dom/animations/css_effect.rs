@@ -22,6 +22,7 @@ struct CssEffect {
     id: u64,
     name: DOMString,
     timeline: style::values::computed::AnimationTimeline,
+    attachment_range: Option<style::animation::AttachmentRange>,
     transition: bool,
     composition: style::values::computed::AnimationComposition,
     pseudo: Option<PseudoElement>,
@@ -58,6 +59,7 @@ fn snapshot(owner: &Element) -> Vec<CssEffect> {
                 id: transition.script_id,
                 name: property.property_id().to_css_string().into(),
                 timeline: style::values::computed::AnimationTimeline::Auto,
+                attachment_range: None,
                 transition: true,
                 composition: style::values::computed::AnimationComposition::Replace,
                 pseudo,
@@ -84,11 +86,16 @@ fn snapshot(owner: &Element) -> Vec<CssEffect> {
                 id: animation.script_id,
                 name: animation.name.to_string().into(),
                 timeline: animation.timeline.clone(),
+                attachment_range: Some(animation.attachment_range.clone()),
                 transition: false,
                 composition: animation.composition,
                 pseudo,
                 start: animation.started_at - animation.delay - iteration * animation.duration,
                 paused: match animation.state {
+                    AnimationState::Paused(_) if !animation.timeline.is_auto() => {
+                        let count = if iterations.is_finite() { iterations } else { 1. };
+                        Some(animation.scroll_progress.unwrap_or(0.) * animation.duration * count)
+                    },
                     AnimationState::Paused(progress) => {
                         Some((iteration + progress) * animation.duration + animation.delay)
                     },
@@ -157,6 +164,7 @@ impl Animation {
                     animation
                 };
             animation.css_index.set(index);
+            *animation.attachment_range.borrow_mut() = css.attachment_range;
             let paused = css.paused.is_some();
             if !animation.ignore_css_timeline.get() {
                 if !css.timeline.is_auto() {
@@ -221,7 +229,11 @@ impl Animation {
                     css.direction,
                 );
                 if !css.timeline.is_auto() && !paused {
-                    // The scroll source supplies the clock even before the next frame.
+                    if changed && animation.uses_scroll_clock() {
+                        animation.start_time.set(Some(0.));
+                        animation.hold_time.set(None);
+                        animation.queue_action(true);
+                    }
                 } else if let Some(time) = css.paused {
                     if animation.start_time.get().is_some()
                         || (animation.has_pending_action() && animation.pending_play.get())
