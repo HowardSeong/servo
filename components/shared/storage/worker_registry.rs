@@ -9,8 +9,19 @@ use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{GenericCallback, GenericSender};
 use servo_url::{ImmutableOrigin, ServoUrl};
 
+#[derive(
+    Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, malloc_size_of_derive::MallocSizeOf,
+)]
+pub enum ImportKind {
+    JavaScript,
+    Json,
+    Text,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, malloc_size_of_derive::MallocSizeOf)]
 pub struct ImportedScript {
+    pub kind: ImportKind,
+    pub referrer: Option<ServoUrl>,
     pub request_url: ServoUrl,
     pub response_url: ServoUrl,
     pub bytes: Vec<u8>,

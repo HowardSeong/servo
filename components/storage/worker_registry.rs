@@ -6,11 +6,13 @@ use crate::DataDirectory;
 use rusqlite::{Connection, params};
 use servo_url::{ImmutableOrigin, ServoUrl};
 use std::sync::mpsc;
-use storage_traits::worker_registry::{InstalledScript, Operation, Registry};
+use storage_traits::worker_registry::{
+    ImportKind, ImportedScript, InstalledScript, Operation, Registry,
+};
 
 fn read(db: &Connection, origin: &ImmutableOrigin) -> rusqlite::Result<Vec<InstalledScript>> {
     let mut query = db.prepare(
-        "SELECT scope,url,source,imports,is_module FROM registrations WHERE origin=? ORDER BY rowid",
+        "SELECT scope,url,source,imports,is_module,import_version FROM registrations WHERE origin=? ORDER BY rowid",
     )?;
     let mut rows = query.query([origin.ascii_serialization().as_ref()])?;
     let mut scripts = vec![];
@@ -22,7 +24,30 @@ fn read(db: &Connection, origin: &ImmutableOrigin) -> rusqlite::Result<Vec<Insta
             continue;
         };
         if scope.origin() == *origin && url.origin() == *origin {
-            let Ok(imports) = postcard::from_bytes(row.get_ref(3)?.as_blob()?) else {
+            let data = row.get_ref(3)?.as_blob()?;
+            let imports = match row.get::<_, i64>(5)? {
+                // Older script maps contained only JavaScript and no referring URL.
+                0 => postcard::from_bytes::<Vec<(ServoUrl, ServoUrl, Vec<u8>, bool)>>(data).map(
+                    |items| {
+                        items
+                            .into_iter()
+                            .map(|(request_url, response_url, bytes, muted_errors)| {
+                                ImportedScript {
+                                    request_url,
+                                    response_url,
+                                    bytes,
+                                    muted_errors,
+                                    kind: ImportKind::JavaScript,
+                                    referrer: None,
+                                }
+                            })
+                            .collect()
+                    },
+                ),
+                1 => postcard::from_bytes(data),
+                _ => continue,
+            };
+            let Ok(imports) = imports else {
                 log::error!("Could not read installed script resource map");
                 continue;
             };
@@ -64,6 +89,11 @@ fn open(directory: &DataDirectory) -> Result<Registry, Box<dyn std::error::Error
             "ALTER TABLE registrations ADD COLUMN is_module INTEGER NOT NULL DEFAULT 0",
         )?;
     }
+    if !db.column_exists(None, "registrations", "import_version")? {
+        db.execute_batch(
+            "ALTER TABLE registrations ADD COLUMN import_version INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
     let mut origins = std::collections::HashSet::new();
     {
         let mut statement = db.prepare("SELECT DISTINCT origin FROM registrations")?;
@@ -92,8 +122,8 @@ fn open(directory: &DataDirectory) -> Result<Registry, Box<dyn std::error::Error
                         && origin.is_potentially_trustworthy()
                         && postcard::to_stdvec(&script.imports).is_ok_and(|imports| {
                             db.execute(
-                                "INSERT INTO registrations(origin,scope,url,source,imports,is_module) VALUES (?,?,?,?,?,?)
-                                ON CONFLICT(origin,scope) DO UPDATE SET url=excluded.url,source=excluded.source,imports=excluded.imports,is_module=excluded.is_module",
+                                "INSERT INTO registrations(origin,scope,url,source,imports,is_module,import_version) VALUES (?,?,?,?,?,?,1)
+                                ON CONFLICT(origin,scope) DO UPDATE SET url=excluded.url,source=excluded.source,imports=excluded.imports,is_module=excluded.is_module,import_version=excluded.import_version",
                                 params![key.as_ref(),script.scope.as_str(),script.url.as_str(),script.source,imports,script.is_module],
                             ).is_ok()
                         });

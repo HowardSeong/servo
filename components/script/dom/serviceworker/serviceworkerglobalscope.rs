@@ -328,12 +328,14 @@ impl ServiceWorkerGlobalScope {
             );
             let (response_url, bytes, muted_errors) = self
                 .upcast::<WorkerGlobalScope>()
-                .fetch_worker_import(cx, url)
+                .fetch_worker_import(cx, url, old.kind, old.referrer.clone())
                 .map_err(|_| JobError::TypeError)?;
             let unchanged = bytes == old.bytes;
             self.checked_imports.borrow_mut().push(
                 storage_traits::worker_registry::ImportedScript {
                     request_url: old.request_url.clone(),
+                    kind: old.kind,
+                    referrer: old.referrer.clone(),
                     response_url,
                     bytes,
                     muted_errors,
@@ -595,7 +597,7 @@ impl ServiceWorkerGlobalScope {
                     .map(Referrer::ReferrerUrl)
                     .unwrap_or_else(|| global_scope.get_referrer());
 
-                let request = RequestBuilder::new(
+                let mut request = RequestBuilder::new(
                     None,
                     UrlWithBlobClaim::for_url(script_url.clone())
                         .expect("blob URLs are rejected during registration"),
@@ -612,6 +614,9 @@ impl ServiceWorkerGlobalScope {
                 .policy_container(global_scope.policy_container())
                 .origin(origin);
 
+                request
+                    .headers
+                    .insert("service-worker", http::HeaderValue::from_static("script"));
                 let report_startup = |result| {
                     let _ = startup_sender.send(ServiceWorkerMsg::ScriptEvaluated(
                         startup_scope.clone(),
@@ -843,6 +848,7 @@ impl ServiceWorkerGlobalScope {
 
     pub(crate) fn lookup_import(
         &self,
+        kind: storage_traits::worker_registry::ImportKind,
         url: &ServoUrl,
     ) -> Result<
         Option<storage_traits::worker_registry::ImportedScript>,
@@ -852,12 +858,15 @@ impl ServiceWorkerGlobalScope {
             .imports
             .borrow()
             .iter()
-            .find(|script| script.request_url == *url)
+            .find(|script| script.request_url == *url && script.kind == kind)
         {
             return Ok(Some(script.clone()));
         }
         let mut checked = self.checked_imports.borrow_mut();
-        if let Some(index) = checked.iter().position(|script| script.request_url == *url) {
+        if let Some(index) = checked
+            .iter()
+            .position(|script| script.request_url == *url && script.kind == kind)
+        {
             let script = checked.swap_remove(index);
             self.remember_import(script.clone());
             return Ok(Some(script));

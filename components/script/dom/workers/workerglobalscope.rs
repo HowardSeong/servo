@@ -51,6 +51,7 @@ use servo_base::id::{BrowsingContextId, PipelineId, PipelineNamespace, WebViewId
 use servo_canvas_traits::webgl::WebGLChan;
 use servo_constellation_traits::WorkerGlobalScopeInit;
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
+use storage_traits::worker_registry::ImportKind;
 use style::Atom;
 use timers::TimerScheduler;
 use uuid::Uuid;
@@ -438,23 +439,28 @@ impl WorkerGlobalScope {
         &self,
         cx: &mut JSContext,
         url: net_traits::blob_url_store::UrlWithBlobClaim,
+        kind: ImportKind,
+        referrer: Option<ServoUrl>,
     ) -> Result<(ServoUrl, Vec<u8>, bool), Error> {
         let service_worker =
             self.downcast::<crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope>();
         let request_url = url.url();
         let cached = service_worker
-            .map(|worker| worker.lookup_import(&request_url))
+            .map(|worker| worker.lookup_import(kind, &request_url))
             .transpose()?
             .flatten();
         let (url, bytes, muted_errors) = if let Some(script) = cached {
             (script.response_url, script.bytes, script.muted_errors)
         } else {
-            let (url, bytes, muted_errors) = self.fetch_worker_import(cx, url)?;
+            let (url, bytes, muted_errors) =
+                self.fetch_worker_import(cx, url, kind, referrer.clone())?;
 
             // Record successful fetches before evaluation, including nested imports.
             if let Some(worker) = service_worker {
                 worker.remember_import(storage_traits::worker_registry::ImportedScript {
                     request_url,
+                    kind,
+                    referrer,
                     response_url: url.clone(),
                     bytes: bytes.clone(),
                     muted_errors,
@@ -470,15 +476,34 @@ impl WorkerGlobalScope {
         &self,
         cx: &mut JSContext,
         url: net_traits::blob_url_store::UrlWithBlobClaim,
+        kind: ImportKind,
+        referrer: Option<ServoUrl>,
     ) -> Result<(ServoUrl, Vec<u8>, bool), Error> {
         let global_scope = self.upcast::<GlobalScope>();
-        let request =
-            RequestBuilder::new(global_scope.webview_id(), url, global_scope.get_referrer())
-                .destination(Destination::Script)
-                .parser_metadata(ParserMetadata::NotParserInserted)
-                .with_global_scope(global_scope);
+        let referrer = referrer
+            .map(net_traits::request::Referrer::ReferrerUrl)
+            .unwrap_or_else(|| global_scope.get_referrer());
+        let request = RequestBuilder::new(global_scope.webview_id(), url, referrer)
+            .destination(Destination::Script)
+            .parser_metadata(ParserMetadata::NotParserInserted)
+            .with_global_scope(global_scope);
         let request = if self.worker_type == WorkerType::Module {
+            let mut request = request;
+            let origin = self.worker_url.borrow().origin();
+            if request.url.url().origin() == origin {
+                request.headers.insert(
+                    "origin",
+                    http::HeaderValue::from_str(&origin.ascii_serialization())
+                        .map_err(|_| Error::Network(None))?,
+                );
+            }
             request
+                .destination(match kind {
+                    ImportKind::JavaScript => Destination::ServiceWorker,
+                    ImportKind::Json => Destination::Json,
+                    ImportKind::Text => Destination::Text,
+                })
+                .redirect_mode(net_traits::request::RedirectMode::Error)
                 .mode(net_traits::request::RequestMode::CorsMode)
                 .credentials_mode(CredentialsMode::CredentialsSameOrigin)
         } else {
@@ -504,13 +529,18 @@ impl WorkerGlobalScope {
                     return Err(Error::Network(None));
                 }
 
-                // Step 7: Check if the MIME type is not a JavaScript MIME type
-                let not_a_javascript_mime_type =
-                    !metadata.content_type.is_some_and(|content_type| {
+                let valid_mime = kind == ImportKind::Text
+                    || metadata.content_type.is_some_and(|content_type| {
                         let mime: Mime = content_type.into_inner().into();
-                        SCRIPT_JS_MIMES.contains(&mime.essence_str())
+                        match kind {
+                            ImportKind::Json => {
+                                net_traits::mime_classifier::MimeClassifier::is_json(&mime)
+                            },
+                            ImportKind::JavaScript => SCRIPT_JS_MIMES.contains(&mime.essence_str()),
+                            ImportKind::Text => true,
+                        }
                     });
-                if not_a_javascript_mime_type {
+                if !valid_mime {
                     return Err(Error::Network(None));
                 }
 
@@ -1025,7 +1055,8 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
         }
 
         for url in urls {
-            let (url, bytes, muted_errors) = self.load_worker_import(cx, url)?;
+            let (url, bytes, muted_errors) =
+                self.load_worker_import(cx, url, ImportKind::JavaScript, None)?;
             // Step 8. Let sourceText be the result of UTF-8 decoding bodyBytes.
             let (source, _) = UTF_8.decode_with_bom_removal(&bytes);
 

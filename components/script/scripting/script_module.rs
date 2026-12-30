@@ -1214,27 +1214,48 @@ pub(crate) fn fetch_a_single_module_script(
     if let Some(worker) =
         global.downcast::<crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope>()
     {
-        let script = if matches!(module_type, ModuleType::JavaScript) {
-            worker
-                .upcast::<WorkerGlobalScope>()
-                .load_worker_import(cx, url)
-                .ok()
-                .map(|(url, bytes, _)| {
-                    let mut realm = enter_auto_realm(cx, global);
-                    ModuleTree::create_a_javascript_module_script(
-                        &mut realm.current_realm(),
-                        UTF_8.decode_with_bom_removal(&bytes).0,
+        use storage_traits::worker_registry::ImportKind;
+        let kind = match module_type {
+            ModuleType::JavaScript => ImportKind::JavaScript,
+            ModuleType::JSON => ImportKind::Json,
+            ModuleType::Text => ImportKind::Text,
+            _ => {
+                finish_module_request(cx, global, module_request, None);
+                return;
+            },
+        };
+        let parent = match referrer {
+            Referrer::ReferrerUrl(url) | Referrer::Client(url) => Some(url),
+            Referrer::NoReferrer => None,
+        };
+        let script = worker
+            .upcast::<WorkerGlobalScope>()
+            .load_worker_import(cx, url, kind, parent)
+            .ok()
+            .map(|(url, bytes, _)| {
+                let mut realm = enter_auto_realm(cx, global);
+                let cx = &mut realm.current_realm();
+                let source = UTF_8.decode_with_bom_removal(&bytes).0;
+                match kind {
+                    ImportKind::JavaScript => ModuleTree::create_a_javascript_module_script(
+                        cx,
+                        source,
                         global,
                         &url,
                         options,
                         true,
                         1,
                         introduction_type,
-                    )
-                })
-        } else {
-            None
-        };
+                    ),
+                    ImportKind::Json => ModuleTree::create_a_json_module_script(
+                        cx,
+                        &source,
+                        &url,
+                        introduction_type,
+                    ),
+                    ImportKind::Text => ModuleTree::create_a_text_module_script(cx, &source),
+                }
+            });
         finish_module_request(cx, global, module_request, script);
         return;
     }
