@@ -217,7 +217,7 @@ impl ServiceWorkerContainer {
             source.queue(task!(resolve_service_worker_ready: move |cx| {
                 let container = listener.root();
                 let global = container.global();
-                if !global.finish_waiting_for_active_worker() {
+                if !global.finish_waiting_for_active_worker(info.id) {
                     return;
                 }
                 let promise = container.ready.borrow().as_ref().unwrap().root(cx);

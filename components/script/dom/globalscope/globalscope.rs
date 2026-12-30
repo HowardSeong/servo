@@ -622,7 +622,18 @@ impl GlobalScope {
         container.check_ready();
     }
 
-    pub(crate) fn finish_waiting_for_active_worker(&self) -> bool {
+    pub(crate) fn finish_waiting_for_active_worker(
+        &self,
+        registration_id: ServiceWorkerRegistrationId,
+    ) -> bool {
+        // The manager can publish an active worker before its state-change
+        // task has moved the local worker from waiting to active. That task
+        // rechecks readiness, so keep the promise pending until then.
+        if self.registration_map.borrow().get(&registration_id)
+            .is_some_and(|registration| !registration.is_active())
+        {
+            return false;
+        }
         self.pending_worker_ready.take().is_some()
     }
 
