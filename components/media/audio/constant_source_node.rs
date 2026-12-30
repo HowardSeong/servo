@@ -104,3 +104,30 @@ impl AudioNodeEngine for ConstantSourceNode {
     }
     make_message_handler!(AudioScheduledSourceNode: handle_source_node_message);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scheduled_interval_excludes_neighboring_quanta() {
+        let mut source = ConstantSourceNode::new(Default::default(), Default::default());
+        assert!(source.start(Tick(128)));
+        assert!(source.stop(Tick(256)));
+        for frame in [0, 128, 256] {
+            let block = source.process(
+                Chunk::default(),
+                &BlockInfo {
+                    frame: Tick(frame),
+                    sample_rate: 8000.,
+                    time: frame as f64 / 8000.,
+                },
+            );
+            if frame == 128 {
+                assert!(block.blocks[0].data_chan(0).iter().all(|&value| value == 1.));
+            } else {
+                assert!(block.blocks[0].is_silence());
+            }
+        }
+    }
+}
