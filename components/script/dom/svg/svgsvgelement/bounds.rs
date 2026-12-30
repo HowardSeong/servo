@@ -726,6 +726,91 @@ impl SVGSVGElement {
         })
     }
 
+    /// A replaced inline SVG has one layout box, but individual painted
+    /// descendants are pointer targets. Resolve them in reverse paint order.
+    pub(crate) fn graphics_hits(
+        &self,
+        cx: &mut JSContext,
+        x: f32,
+        y: f32,
+        first_only: bool,
+    ) -> Vec<DomRoot<Node>> {
+        use euclid::default::Transform3D;
+        use style::values::computed::PointerEvents;
+
+        let mut hits = Vec::new();
+        if self.ensure_geometry(cx, true).is_none() {
+            return hits;
+        }
+        let Some(viewport) = self.owner_window()
+            .content_transform_after_reflow(self.upcast())
+            .and_then(|transform| transform.inverse())
+            .and_then(|inverse| inverse.transform_point2d(Point2D::new(x, y)))
+        else {
+            return hits;
+        };
+        let cache = self.graphics_bounds.borrow();
+        let Some(geometry) = cache.as_ref() else {
+            return hits;
+        };
+        let root = self.upcast::<Node>();
+        let Some(last) = root.descending_last_children().last() else {
+            return hits;
+        };
+        let preceding = last.preceding_nodes(root);
+        for node in std::iter::once(last).chain(preceding) {
+            let key = node.to_opaque().0;
+            // Discard distant paths before matrix inversion and raster sampling.
+            if let Some(path) = geometry.paths.get(&key) {
+                if let Some(bounds) = path.abs_stroke_bounding_box() &&
+                    (viewport.x < bounds.left() || viewport.x > bounds.right() ||
+                        viewport.y < bounds.top() || viewport.y > bounds.bottom())
+                {
+                    continue;
+                }
+            } else if !geometry.text_ranges.contains_key(&key) {
+                continue;
+            }
+            let Some(transform) = geometry.transforms.get(&key) else {
+                continue;
+            };
+            let [a, b, c, d, e, f] = transform.coefficients;
+            let Some(point) = Transform3D::new_2d(a, b, c, d, e, f)
+                .inverse()
+                .and_then(|inverse| inverse.transform_point2d(viewport))
+            else {
+                continue;
+            };
+            if let Some([left, top, width, height]) = geometry.rects.get(&key).and_then(|r| r.clip) &&
+                (point.x < left || point.y < top || point.x >= left + width || point.y >= top + height)
+            {
+                continue;
+            }
+            if node.downcast::<Element>()
+                .and_then(Element::style_without_reflow)
+                .is_some_and(|style| style.get_inherited_ui().pointer_events == PointerEvents::None)
+            {
+                continue;
+            }
+            let inside = if let Some(path) = geometry.paths.get(&key) {
+                GraphicsBounds::path_contains(path, point.x, point.y)
+            } else if let Some(&(start, end)) = geometry.text_ranges.get(&key) {
+                geometry.text_units[start..end].iter().any(|unit| {
+                    unit.cell.and_then(|cell| cell.caret_end(point.x.into(), point.y.into())).is_some()
+                })
+            } else {
+                false
+            };
+            if inside {
+                hits.push(node);
+                if first_only {
+                    break;
+                }
+            }
+        }
+        hits
+    }
+
     pub(crate) fn caret_position_at(
         &self,
         cx: &mut JSContext,

@@ -31,7 +31,7 @@ use crate::dom::css::stylesheetlist::StyleSheetListOwner;
 use crate::dom::customelementregistry::CustomElementRegistry;
 use crate::dom::element::Element;
 use crate::dom::node::{self, Node};
-use crate::dom::types::{CSSStyleSheet, EventTarget, ShadowRoot};
+use crate::dom::types::{CSSStyleSheet, EventTarget, SVGSVGElement, ShadowRoot};
 use crate::dom::window::Window;
 
 /// Stylesheet could be constructed by a CSSOM object CSSStylesheet or parsed
@@ -163,7 +163,6 @@ impl DocumentOrShadowRoot {
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-document-elementfrompoint>
-    #[expect(unsafe_code)]
     pub(crate) fn element_from_point(
         &self,
         cx: &mut JSContext,
@@ -185,20 +184,12 @@ impl DocumentOrShadowRoot {
             return None;
         }
 
-        let flags = HitTestFlags::empty();
-        let result = self
-            .window
-            .elements_from_point_query(cx, flags, LayoutPoint::new(x, y));
-        let Some(result) = result.items.first() else {
+        let Some(hit) = self.window.hit_test_from_point_in_viewport(
+            cx, HitTestFlags::empty(), euclid::Point2D::new(x, y),
+        ) else {
             return document_element;
         };
-
-        // SAFETY: This is safe because `Self::query_elements_from_point` has ensured that
-        // layout has run and any OpaqueNodes that no longer refer to real nodes are gone.
-        let address = UntrustedNodeAddress(result.node.0 as *const c_void);
-        let node = unsafe { node::from_untrusted_node_address(address) };
-
-        self.retarget_hit_test_result(this, &node)
+        self.retarget_hit_test_result(this, &hit.node)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-document-elementsfrompoint>
@@ -235,17 +226,22 @@ impl DocumentOrShadowRoot {
             .window
             .elements_from_point_query(cx, flags, LayoutPoint::new(x, y));
 
-        let mut elements: Vec<_> = result
-            .items
-            .iter()
-            .flat_map(|result| {
-                // SAFETY: This is safe because `Self::query_elements_from_point` has ensured that
-                // layout has run and any OpaqueNodes that no longer refer to real nodes are gone.
-                let address = UntrustedNodeAddress(result.node.0 as *const c_void);
-                let node = unsafe { node::from_untrusted_node_address(address) };
-                self.retarget_hit_test_result(this, &node)
-            })
-            .collect();
+        // Root all layout hits before querying SVG geometry, which may run
+        // layout while preparing the measurement tree.
+        let nodes: Vec<_> = result.items.iter().map(|result| {
+            // SAFETY: elements_from_point_query flushed layout before returning these nodes.
+            let address = UntrustedNodeAddress(result.node.0 as *const c_void);
+            unsafe { node::from_untrusted_node_address(address) }
+        }).collect();
+        let mut elements = Vec::new();
+        for node in nodes {
+            if let Some(svg) = node.downcast::<SVGSVGElement>() {
+                for target in svg.graphics_hits(cx, x, y, false) {
+                    elements.extend(self.retarget_hit_test_result(this, &target));
+                }
+            }
+            elements.extend(self.retarget_hit_test_result(this, &node));
+        }
 
         // Now remove consecutive duplicates. This isn't in the specification, but it
         // follows browser behavior. See https://github.com/w3c/csswg-drafts/issues/556.

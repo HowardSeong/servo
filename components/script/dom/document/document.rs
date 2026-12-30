@@ -7840,7 +7840,8 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         )?;
         let (mut node, mut offset) = hit
             .node
-            .downcast::<SVGSVGElement>()
+            .outer_svg_viewport()
+            .or_else(|| DomRoot::downcast::<SVGSVGElement>(hit.node.clone()))
             .and_then(|svg| svg.caret_position_at(cx, *x, *y))
             .or_else(|| {
                 hit.dom_position_for_selection

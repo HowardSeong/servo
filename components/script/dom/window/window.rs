@@ -3737,12 +3737,18 @@ impl Window {
             let address = UntrustedNodeAddress(node.0 as *const c_void);
             unsafe { from_untrusted_node_address(address) }
         };
-        let node = from_opaque_node(item.node);
+        let mut node = from_opaque_node(item.node);
+        let dom_position_for_selection = result.dom_position_for_selection.map(|(node, offset)| {
+            RootedSelectionBoundary::new_with_utf32_offset(from_opaque_node(node), offset)
+        });
+        if let Some(svg) = node.downcast::<SVGSVGElement>() &&
+            let Some(target) = svg.graphics_hits(cx, point_in_frame.x, point_in_frame.y, true).pop()
+        {
+            node = target;
+        }
         Some(HitTestResult {
             node,
-            dom_position_for_selection: result.dom_position_for_selection.map(|(node, offset)| {
-                RootedSelectionBoundary::new_with_utf32_offset(from_opaque_node(node), offset)
-            }),
+            dom_position_for_selection,
             named_cursor: item.named_cursor,
             custom_cursors: item.custom_cursors,
             point_in_node: item.point_in_target,
