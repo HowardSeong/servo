@@ -354,6 +354,8 @@ pub enum ServiceWorkerMsg {
     },
     /// <https://w3c.github.io/ServiceWorker/#algorithms>
     HandleAlgorithm(ServiceWorkerAlgorithm),
+    /// The initial script has been fetched, validated and evaluated.
+    ScriptEvaluated(ServoUrl, ServiceWorkerId, Result<(), JobError>),
     FinishInstall(ServiceWorkerId),
     SetNetworkOnlineState(bool),
     ServiceWorkerUpdateFound(ServiceWorkerRegistrationId),

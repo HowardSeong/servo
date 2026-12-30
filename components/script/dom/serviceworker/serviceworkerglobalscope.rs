@@ -18,12 +18,14 @@ use js::context::{JSContext, RawJSContext};
 use js::jsapi::JS_AddInterruptCallback;
 use js::jsval::UndefinedValue;
 use js::realm::CurrentRealm;
-use net_traits::CustomResponseRequest;
+use mime::Mime;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::image_cache::ImageCache;
 use net_traits::request::{
-    CredentialsMode, Destination, InsecureRequestsPolicy, ParserMetadata, Referrer, RequestBuilder,
+    CredentialsMode, Destination, InsecureRequestsPolicy, ParserMetadata, RedirectMode, Referrer,
+    RequestBuilder,
 };
+use net_traits::{CustomResponseRequest, Metadata, NetworkError};
 use rand::random;
 use script_bindings::interfaces::HasOrigin;
 use servo_base::generic_channel::{GenericReceiver, GenericSend, GenericSender, RoutedReceiver};
@@ -33,7 +35,7 @@ use servo_base::id::{
 };
 use servo_config::pref;
 use servo_constellation_traits::{
-    ScopeThings, ServiceWorkerMsg, WorkerGlobalScopeInit, WorkerScriptLoadOrigin,
+    JobError, ScopeThings, ServiceWorkerMsg, WorkerGlobalScopeInit, WorkerScriptLoadOrigin,
 };
 use servo_url::{MutableOrigin, ServoUrl};
 use style::thread_state::{self, ThreadState};
@@ -68,6 +70,7 @@ use crate::dom::workerglobalscope::{
     WorkerDebuggerGlobalScope, WorkerDevtoolsControlMsg, WorkerGlobalScope,
 };
 use crate::dom::{CookieStore, EventBubbles, EventCancelable};
+use crate::dom::htmlscriptelement::SCRIPT_JS_MIMES;
 use crate::fetch::fetch::{CspViolationsProcessor, load_whole_resource};
 use crate::messaging::{CommonScriptMsg, ScriptEventLoopSender};
 use crate::realms::enter_auto_realm;
@@ -158,6 +161,35 @@ pub(crate) enum MixedMessage {
     Devtools(DevtoolScriptControlMsg),
     Control(ServiceWorkerControlMsg),
     Timer,
+}
+
+fn validate_worker_script(metadata: &Metadata, scope: &ServoUrl) -> Result<(), JobError> {
+    if !metadata.status.is_success() {
+        return Err(JobError::TypeError);
+    }
+    if !metadata.content_type.as_ref().is_some_and(|content_type| {
+        let mime: Mime = content_type.clone().into_inner().into();
+        SCRIPT_JS_MIMES.contains(&mime.essence_str())
+    }) {
+        return Err(JobError::SecurityError);
+    }
+    let script = &metadata.final_url;
+    let allowed = match metadata
+        .headers
+        .as_ref()
+        .and_then(|headers| headers.get("service-worker-allowed"))
+    {
+        Some(value) => value.to_str().map_err(|_| JobError::SecurityError)?,
+        None => "./",
+    };
+    let maximum = script.join(allowed).map_err(|_| JobError::SecurityError)?;
+    if script.origin() != scope.origin()
+        || maximum.origin() != script.origin()
+        || !scope.path().starts_with(maximum.path())
+    {
+        return Err(JobError::SecurityError);
+    }
+    Ok(())
 }
 
 struct ServiceWorkerCspProcessor {}
@@ -385,7 +417,8 @@ impl ServiceWorkerGlobalScope {
             ..
         } = scope_things;
 
-        let serialized_worker_url = script_url.to_string();
+        let startup_sender = swmanager_sender.clone();
+        let startup_scope = scope_url.clone();
         let origin = scope_url.origin();
         thread::Builder::new()
             .name(format!("SW:{}", script_url.debug_compact()))
@@ -492,6 +525,7 @@ impl ServiceWorkerGlobalScope {
                     referrer,
                 )
                 .destination(Destination::ServiceWorker)
+                .redirect_mode(RedirectMode::Error)
                 .credentials_mode(CredentialsMode::Include)
                 .parser_metadata(ParserMetadata::NotParserInserted)
                 .use_url_credentials(true)
@@ -501,19 +535,36 @@ impl ServiceWorkerGlobalScope {
                 .policy_container(global_scope.policy_container())
                 .origin(origin);
 
-                let (url, source) = match load_whole_resource(
+                let report_startup = |result| {
+                    let _ = startup_sender.send(ServiceWorkerMsg::ScriptEvaluated(
+                        startup_scope.clone(),
+                        worker_id,
+                        result,
+                    ));
+                };
+                let loaded = load_whole_resource(
                     request,
                     &resource_threads_sender,
                     service_worker_global_scope.upcast(),
                     &ServiceWorkerCspProcessor {},
                     cx,
-                ) {
-                    Err(_) => {
-                        error!("error loading script {}", serialized_worker_url);
+                )
+                .map_err(|error| match error {
+                    NetworkError::RedirectError => JobError::SecurityError,
+                    _ => JobError::TypeError,
+                })
+                .and_then(|(metadata, bytes, _)| {
+                    validate_worker_script(&metadata, &startup_scope)?;
+                    Ok((metadata.final_url, bytes))
+                });
+                let (url, source) = match loaded {
+                    Ok(script) => script,
+                    Err(error) => {
+                        report_startup(Err(error));
+                        global_scope.tear_down();
                         worker_global_scope.clear_js_runtime();
                         return;
                     },
-                    Ok((metadata, bytes, _)) => (metadata.final_url, bytes),
                 };
 
                 unsafe {
@@ -521,7 +572,7 @@ impl ServiceWorkerGlobalScope {
                     JS_AddInterruptCallback(cx.raw_cx(), Some(interrupt_callback));
                 }
 
-                {
+                let evaluated = {
                     // TODO: use AutoWorkerReset as in dedicated worker?
                     let mut realm = enter_auto_realm(cx, worker_global_scope);
                     let mut realm = realm.current_realm();
@@ -536,13 +587,20 @@ impl ServiceWorkerGlobalScope {
                         Some(IntroductionType::WORKER),
                         1,
                     );
-                    _ = global_scope.run_a_classic_script(
+                    global_scope.run_a_classic_script(
                         &mut realm,
                         script,
                         RethrowErrors::No,
                         None, // return_value
-                    );
+                    )
+                };
+                if evaluated.is_err() {
+                    report_startup(Err(JobError::TypeError));
+                    global_scope.tear_down();
+                    worker_global_scope.clear_js_runtime();
+                    return;
                 }
+                report_startup(Ok(()));
 
                 let reporter_name = format!("service-worker-reporter-{}", random::<u64>());
                 global_scope.mem_profiler_chan().run_with_memory_reporting(

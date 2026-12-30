@@ -34,6 +34,13 @@ use crate::dom::serviceworkerregistration::longest_prefix_match;
 use crate::event_loop::svg_font::SvgFontResolver;
 use crate::runtime::script_runtime::ThreadSafeJSContext;
 
+struct PendingRegistration {
+    job: Job,
+    worker: ServiceWorker,
+    registration: ServiceWorkerRegistration,
+    queued: Vec<Job>,
+}
+
 enum Message {
     FromResource(CustomResponseMediator),
     FromConstellation(Box<ServiceWorkerMsg>),
@@ -323,6 +330,8 @@ impl ServiceWorkerRegistration {
 pub struct ServiceWorkerManager {
     /// <https://w3c.github.io/ServiceWorker/#dfn-scope-to-registration-map>
     registrations: HashMap<ServoUrl, ServiceWorkerRegistration>,
+    // Never expose an unvalidated worker through scope matching.
+    pending: HashMap<ServoUrl, PendingRegistration>,
     // own sender to send messages here
     own_sender: GenericSender<ServiceWorkerMsg>,
     /// Sender of messages to the constellation.
@@ -354,6 +363,7 @@ impl ServiceWorkerManager {
 
         ServiceWorkerManager {
             registrations: HashMap::new(),
+            pending: HashMap::new(),
             own_sender,
             constellation_sender,
             own_port: from_constellation_receiver,
@@ -458,6 +468,9 @@ impl ServiceWorkerManager {
                 {
                     worker.forward_dom_message(msg);
                 }
+            },
+            ServiceWorkerMsg::ScriptEvaluated(scope, id, result) => {
+                self.finish_startup(scope, id, result);
             },
             ServiceWorkerMsg::FinishInstall(worker_id) => {
                 // Find the relevant worker in the registration map.
@@ -573,6 +586,11 @@ impl ServiceWorkerManager {
 
     /// <https://w3c.github.io/ServiceWorker/#unregister>
     fn handle_unregister_job(&mut self, job: Job) {
+        if let Some(pending) = self.pending.get_mut(&job.scope_url) {
+            pending.queued.push(job);
+            return;
+        }
+
         // Step 1: Let registration be the result of running Get Registration given job’s storage key and job’s scope url.
         if self.registrations.remove(&job.scope_url).is_none() {
             // Step 2: If registration is null, then:
@@ -671,6 +689,11 @@ impl ServiceWorkerManager {
 
     /// <https://w3c.github.io/ServiceWorker/#register-algorithm>
     fn handle_register_job(&mut self, mut job: Job) {
+        if let Some(pending) = self.pending.get_mut(&job.scope_url) {
+            pending.queued.push(job);
+            return;
+        }
+
         // Step 1: If the result of running potentially trustworthy origin with the origin of job’s script url as the argument is Not Trusted, then:
         if !job.script_url.origin().is_potentially_trustworthy() {
             // Step 1.1: Invoke Reject Job Promise with job and "SecurityError" DOMException.
@@ -1001,8 +1024,59 @@ impl ServiceWorkerManager {
                         )));
                 return;
             };
-        // Step 17: Else, invoke Install algorithm with job, worker, and registration as its arguments.
-        self.install(job, new_worker);
+        // Keep processing other scopes while the worker loads its main script.
+        let registration = self.registrations.remove(&job.scope_url).unwrap();
+        self.pending.insert(
+            job.scope_url.clone(),
+            PendingRegistration {
+                job,
+                worker: new_worker,
+                registration,
+                queued: Vec::new(),
+            },
+        );
+    }
+
+    fn finish_startup(
+        &mut self,
+        scope: ServoUrl,
+        id: ServiceWorkerId,
+        result: Result<(), JobError>,
+    ) {
+        if !self
+            .pending
+            .get(&scope)
+            .is_some_and(|pending| pending.worker.id == id)
+        {
+            return;
+        }
+        let PendingRegistration {
+            job,
+            worker,
+            registration,
+            queued,
+        } = self.pending.remove(&scope).unwrap();
+        match result {
+            Ok(()) => {
+                self.registrations.insert(scope, registration);
+                self.install(job, worker);
+            },
+            Err(error) => {
+                drop(registration);
+                let _ =
+                    job.client
+                        .send(ServiceWorkerAlgorithmResult::Job(JobResult::RejectPromise(
+                            error,
+                        )));
+            },
+        }
+        for next in queued {
+            if next.job_type == JobType::Unregister {
+                self.handle_unregister_job(next);
+            } else {
+                self.handle_register_job(next);
+            }
+        }
     }
 }
 
