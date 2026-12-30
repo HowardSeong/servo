@@ -54,4 +54,13 @@ interface mixin ARIAMixin {
   [CEReactions] attribute DOMString? ariaValueMin;
   [CEReactions] attribute DOMString? ariaValueNow;
   [CEReactions] attribute DOMString? ariaValueText;
+  [CEReactions] attribute Element? ariaActiveDescendantElement;
+  // FrozenArray<Element>? is converted and cached by the implementation.
+  [CEReactions, SetterThrows] attribute any ariaControlsElements;
+  [CEReactions, SetterThrows] attribute any ariaDescribedByElements;
+  [CEReactions, SetterThrows] attribute any ariaDetailsElements;
+  [CEReactions, SetterThrows] attribute any ariaErrorMessageElements;
+  [CEReactions, SetterThrows] attribute any ariaFlowToElements;
+  [CEReactions, SetterThrows] attribute any ariaLabelledByElements;
+  [CEReactions, SetterThrows] attribute any ariaOwnsElements;
 };

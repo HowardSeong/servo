@@ -164,4 +164,16 @@ pub(crate) struct ElementRareData {
     /// > element or null. It is initially null.
     pub(crate) explicitly_set_attr_elements:
         HashMapTracedValues<LocalName, WeakRef<Element>, FxBuildHasher>,
+    pub(crate) explicit_element_lists:
+        HashMapTracedValues<LocalName, Vec<WeakRef<Element>>, FxBuildHasher>,
+    pub(crate) reflected_element_lists:
+        HashMapTracedValues<LocalName, Box<ReflectedList>, FxBuildHasher>,
+}
+
+/// Keep the JS array identity until the ordered list of targets changes.
+#[derive(JSTraceable, MallocSizeOf)]
+pub(crate) struct ReflectedList {
+    pub(crate) targets: Vec<WeakRef<Element>>,
+    #[ignore_malloc_size_of = "Traced JavaScript array"]
+    pub(crate) array: Box<js::jsapi::Heap<js::jsval::JSVal>>,
 }

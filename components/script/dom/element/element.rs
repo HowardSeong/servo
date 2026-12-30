@@ -3699,50 +3699,13 @@ impl Element {
         cx: &mut JSContext,
         attr: &LocalName,
     ) -> Option<DomRoot<Element>> {
-        // Step 1. Let element be the result of running reflectedTarget's get the element.
-        // Step 2. Let contentAttributeValue be the result of running reflectedTarget's get the content attribute.
-        let content_attribute_value = self.get_attribute_string_value(attr);
-
-        // Step 3. If reflectedTarget's explicitly set attr-element is not null:
-        if let Some(explicitly_set_attr_element) = self.explicitly_set_attr_element(attr) {
-            // Step 3.1. If reflectedTarget's explicitly set attr-element is a descendant of any of
-            // element's shadow-including ancestors, then return reflectedTarget's explicitly set
-            // attr-element.
-            let explicitly_set_attr_element_node = explicitly_set_attr_element.upcast::<Node>();
-            if self
-                .upcast::<Node>()
-                .inclusive_ancestors(ShadowIncluding::Yes)
-                .skip(1)
-                .any(|ancestor| {
-                    ancestor.is_ancestor_of(cx.no_gc(), explicitly_set_attr_element_node)
-                })
-            {
-                return Some(explicitly_set_attr_element);
-            }
-
-            // Step 3.2. Return null.
-            return None;
-        }
-        // Step 4. Otherwise, if contentAttributeValue is not null, return the first element
-        // candidate, in tree order, that meets the following criteria:
-        // - candidate's root is the same as element's root;
-        // - candidate's ID is contentAttributeValue; and
-        // FIXME: - candidate implements T.
-        // If no such element exists, then return null.
-        else if let Some(content_attribute_value) = content_attribute_value {
-            let value = Atom::from(content_attribute_value);
-            return self
-                .upcast::<Node>()
-                .GetRootNode(&GetRootNodeOptions::empty())
-                .traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::No)
-                .find_map(|element| {
-                    let element = UnrootedDom::downcast::<Element>(element)?;
-                    (element.get_id().as_ref() == Some(&value)).then(|| element.as_rooted())
-                });
+        // An explicit target takes precedence, even outside the permitted scope.
+        if let Some(target) = self.explicitly_set_attr_element(attr) {
+            return self.can_reference_element(cx.no_gc(), &target).then_some(target);
         }
 
-        // 5. Return null.
-        None
+        let content = self.get_attribute_string_ref(attr)?;
+        self.reference_by_id(cx, content.value().as_ref())
     }
 
     /// <https://html.spec.whatwg.org/multipage/#reflecting-content-attributes-in-idl-attributes:element>
@@ -3775,6 +3738,21 @@ impl Element {
             .explicitly_set_attr_elements
             .insert(attr.clone(), WeakRef::new(value));
     }
+}
+
+#[path = "aria_references.rs"]
+mod aria_references;
+
+macro_rules! reflect_element_list {
+    ($getter:ident, $setter:ident, $attr:literal) => {
+        fn $getter(&self, cx: &mut JSContext, out: js::rust::MutableHandleValue) {
+            self.get_reflected_list(cx, &LocalName::from($attr), out);
+        }
+
+        fn $setter(&self, cx: &mut JSContext, value: js::gc::HandleValue) -> Fallible<()> {
+            self.set_reflected_list(cx, &LocalName::from($attr), value)
+        }
+    };
 }
 
 impl ElementMethods<crate::DomTypeHolder> for Element {
@@ -5757,6 +5735,22 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         self.set_nullable_string_attribute(cx, &local_name!("aria-valuenow"), value);
     }
 
+    fn GetAriaActiveDescendantElement(&self, cx: &mut JSContext) -> Option<DomRoot<Element>> {
+        self.get_attr_associated_element(cx, &LocalName::from("aria-activedescendant"))
+    }
+
+    fn SetAriaActiveDescendantElement(&self, cx: &mut JSContext, value: Option<&Element>) {
+        self.set_attr_associated_element(cx, &LocalName::from("aria-activedescendant"), value)
+    }
+
+    reflect_element_list!(AriaControlsElements, SetAriaControlsElements, "aria-controls");
+    reflect_element_list!(AriaDescribedByElements, SetAriaDescribedByElements, "aria-describedby");
+    reflect_element_list!(AriaDetailsElements, SetAriaDetailsElements, "aria-details");
+    reflect_element_list!(AriaErrorMessageElements, SetAriaErrorMessageElements, "aria-errormessage");
+    reflect_element_list!(AriaFlowToElements, SetAriaFlowToElements, "aria-flowto");
+    reflect_element_list!(AriaLabelledByElements, SetAriaLabelledByElements, "aria-labelledby");
+    reflect_element_list!(AriaOwnsElements, SetAriaOwnsElements, "aria-owns");
+
     fn GetAriaValueText(&self) -> Option<DOMString> {
         self.get_nullable_string_attribute(&local_name!("aria-valuetext"))
     }
@@ -5940,6 +5934,7 @@ impl VirtualMethods for Element {
             rare_data
                 .explicitly_set_attr_elements
                 .remove(attr.local_name());
+            rare_data.explicit_element_lists.remove(attr.local_name());
         }
 
         let node = self.upcast::<Node>();
