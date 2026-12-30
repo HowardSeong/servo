@@ -8,6 +8,7 @@ use js::gc::MutableHandleValue;
 use js::jsapi::Heap;
 use js::jsval::{JSVal, UndefinedValue};
 use js::rust::HandleValue;
+use profile_traits::generic_callback::GenericCallback;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::IDBIndexBinding::IDBIndexMethods;
 use script_bindings::codegen::GenericBindings::IDBTransactionBinding::IDBTransactionMode;
@@ -15,8 +16,10 @@ use script_bindings::domstring::TracedDOMString;
 use script_bindings::error::{Error, ErrorResult, Fallible};
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::str::DOMString;
+use servo_base::generic_channel::{GenericSend, SendError};
 use storage_traits::indexeddb::{
-    AsyncOperation, AsyncReadOnlyOperation, IndexedDBKeyRange, IndexedDBKeyType, IndexedDBRecord,
+    AsyncOperation, AsyncReadOnlyOperation, AsyncSchemaOperation, BackendResult,
+    CreateObjectResult, IndexedDBKeyRange, IndexedDBKeyType, IndexedDBRecord, IndexedDBThreadMsg,
 };
 
 use crate::dom::bindings::codegen::Bindings::IDBCursorBinding::IDBCursorDirection;
@@ -31,6 +34,7 @@ use crate::dom::indexeddb::idbcursorwithvalue::IDBCursorWithValue;
 use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
 use crate::dom::indexeddb::idbrequest::{IDBRequest, IdbResult, RecordQuery};
 use crate::dom::indexeddb::key::{ExtractionResult, convert_value_to_key_range, extract_key};
+use crate::realms::enter_auto_realm;
 
 #[derive(Clone, Copy)]
 enum ReadKind {
@@ -134,6 +138,100 @@ impl IDBIndex {
         )
     }
 
+    /// Snapshot names before later script can rename or delete the handles.
+    pub(crate) fn populate(&self) -> ErrorResult {
+        let trusted = Trusted::new(self);
+        let transaction = self.object_store.transaction();
+        let store_name = self.object_store.get_name().to_string();
+        let index_name = self.Name().to_string();
+        let tasks = self
+            .global()
+            .task_manager()
+            .database_access_task_source()
+            .to_sendable();
+        let callback = GenericCallback::new(move |records: Result<BackendResult<Vec<IndexedDBRecord>>, SendError>| {
+            let trusted = trusted.clone();
+            let store_name = store_name.clone();
+            let index_name = index_name.clone();
+            tasks.queue(task!(populate_index: move |cx| {
+                let index = trusted.root();
+                let transaction = index.object_store.transaction();
+                if transaction.is_aborting() {
+                    return;
+                }
+                let mut realm = enter_auto_realm(cx, &*index);
+                let result = records.ok().and_then(Result::ok).ok_or(Error::Operation(None))
+                    .and_then(|values| index.install_entries(&mut realm, store_name, index_name, values));
+                if result.is_err() {
+                    transaction.finish_index(&mut realm, result);
+                }
+            }));
+        }).map_err(|_| Error::Operation(None))?;
+        transaction
+            .send_operation(IndexedDBThreadMsg::AsyncSchemaOperation {
+                origin: self.global().origin().immutable().clone(),
+                database_name: transaction.get_db_name().to_string(),
+                store_name: self.object_store.get_name().to_string(),
+                operation: AsyncSchemaOperation::ReadIndexRecords { callback },
+                transaction_serial_number: transaction.get_serial_number(),
+            })
+            .map_err(|_| Error::Operation(None))
+    }
+
+    fn install_entries(
+        &self,
+        cx: &mut JSContext,
+        store_name: String,
+        index_name: String,
+        records: Vec<IndexedDBRecord>,
+    ) -> ErrorResult {
+        let global = self.global();
+        let mut entries = Vec::with_capacity(records.len());
+        for record in records {
+            rooted!(&in(cx) let mut value = UndefinedValue());
+            let data = super::decode_record(&record.value).map_err(|_| Error::Data(None))?;
+            structuredclone::read(cx, &global, data, value.handle_mut())?;
+            entries.push((record.primary_key, self.extract_keys(cx, value.handle())?));
+        }
+        let transaction = self.object_store.transaction();
+        let target = Trusted::new(&*transaction);
+        let tasks = global
+            .task_manager()
+            .database_access_task_source()
+            .to_sendable();
+        let callback = GenericCallback::new(
+            move |reply: Result<BackendResult<CreateObjectResult>, SendError>| {
+                let target = target.clone();
+                tasks.queue(task!(index_ready: move |cx| {
+                    let result = match reply {
+                        Ok(Ok(CreateObjectResult::Created)) => Ok(()),
+                        Ok(Ok(CreateObjectResult::AlreadyExists)) => Err(Error::Constraint(None)),
+                        _ => Err(Error::Operation(None)),
+                    };
+                    target.root().finish_index(cx, result);
+                }));
+            },
+        )
+        .map_err(|_| Error::Operation(None))?;
+        global
+            .storage_threads()
+            .send(IndexedDBThreadMsg::AsyncSchemaOperation {
+                origin: global.origin().immutable().clone(),
+                database_name: transaction.get_db_name().to_string(),
+                store_name,
+                transaction_serial_number: transaction.get_serial_number(),
+                operation: AsyncSchemaOperation::CreateIndex {
+                    callback,
+                    index_name,
+                    key_path: self.key_path.clone().into(),
+                    unique: self.unique,
+                    multi_entry: self.multi_entry,
+                    entries,
+                },
+            })
+            .map_err(|_| Error::Operation(None))
+    }
+
     pub(crate) fn extract_keys(
         &self,
         cx: &mut JSContext,
@@ -225,10 +323,14 @@ impl IDBIndex {
         DomRoot::from_ref(&self.object_store)
     }
 
+    pub(crate) fn restore_name(&self, name: &TracedDOMString) {
+        *self.name.borrow_mut() = name.clone();
+    }
+
     pub(crate) fn verify_not_deleted(&self) -> ErrorResult {
         let stored_name = self.name.borrow().clone().root();
         let transaction = self.object_store.transaction();
-        if !self.object_store.has_index(&stored_name) ||
+        if !self.object_store.owns_index(&stored_name, self) ||
             !transaction
                 .get_db()
                 .object_store_exists(&self.object_store.get_name())
@@ -384,7 +486,7 @@ impl IDBIndexMethods<crate::DomTypeHolder> for IDBIndex {
 
         // Step 6: If index or index’s object store has been deleted, throw an "InvalidStateError" DOMException.
         let mut stored_name = self.name.borrow_mut();
-        if !self.object_store.has_index(&stored_name) ||
+        if !self.object_store.owns_index(&stored_name, self) ||
             !transaction
                 .get_db()
                 .object_store_exists(&self.object_store.get_name())

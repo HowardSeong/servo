@@ -266,32 +266,91 @@ impl SqliteEngine {
                 params![store_id, name],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            let sql = if unique {
-                "INSERT INTO unique_index_data (index_id, value, object_store_id, object_data_key)
+            if !Self::insert_index_keys(
+                &transaction,
+                store_id,
+                index_id,
+                unique,
+                &primary_key,
+                keys,
+            )? {
+                return Ok(PutItemResult::CannotOverwrite);
+            }
+        }
+        transaction.commit()?;
+        Ok(result)
+    }
+
+    fn insert_index_keys(
+        connection: &Connection,
+        store_id: i32,
+        index_id: i64,
+        unique: bool,
+        primary_key: &[u8],
+        keys: Vec<IndexedDBKeyType>,
+    ) -> Result<bool, Error> {
+        let sql = if unique {
+            "INSERT INTO unique_index_data (index_id, value, object_store_id, object_data_key)
                  VALUES (?, ?, ?, ?) ON CONFLICT(index_id, value) DO NOTHING"
             } else {
                 "INSERT INTO index_data (index_id, value, object_store_id, object_data_key)
                  VALUES (?, ?, ?, ?)"
-            };
-            let mut insert = transaction.prepare_cached(sql)?;
-            for key in keys {
-                if insert.execute(params![
-                    index_id,
-                    encoding::serialize(&key),
-                    store_id,
-                    primary_key
-                ])? == 0
-                {
-                    return Ok(PutItemResult::CannotOverwrite);
-                }
+        };
+        let mut insert = connection.prepare_cached(sql)?;
+        for key in keys {
+            if insert.execute(params![
+                index_id,
+                encoding::serialize(&key),
+                store_id,
+                primary_key
+            ])? == 0
+            {
+                return Ok(false);
             }
-            transaction.execute(
-                "DELETE FROM pending_index_keys WHERE index_id = ? AND object_data_key = ?",
-                params![index_id, primary_key],
-            )?;
+        }
+        connection.execute(
+            "DELETE FROM pending_index_keys WHERE index_id = ? AND object_data_key = ?",
+            params![index_id, primary_key],
+        )?;
+        Ok(true)
+    }
+
+    fn populate_index(
+        connection: &Connection,
+        store: object_store_model::Model,
+        name: String,
+        key_path: KeyPath,
+        unique: bool,
+        multi_entry: bool,
+        entries: Vec<(IndexedDBKeyType, Vec<IndexedDBKeyType>)>,
+    ) -> Result<CreateObjectResult, Error> {
+        let transaction = connection.unchecked_transaction()?;
+        if Self::create_index(
+            &transaction,
+            &store.name,
+            name,
+            key_path,
+            unique,
+            multi_entry,
+        )? == CreateObjectResult::AlreadyExists
+        {
+            return Ok(CreateObjectResult::AlreadyExists);
+        }
+        let index_id = transaction.last_insert_rowid();
+        for (primary_key, keys) in entries {
+            if !Self::insert_index_keys(
+                &transaction,
+                store.id,
+                index_id,
+                unique,
+                &encoding::serialize(&primary_key),
+                keys,
+            )? {
+                return Ok(CreateObjectResult::AlreadyExists);
+            }
         }
         transaction.commit()?;
-        Ok(result)
+        Ok(CreateObjectResult::Created)
     }
 
     fn put_item(
@@ -764,23 +823,21 @@ impl KvsEngine for SqliteEngine {
                                 .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
                         );
                     },
+                    AsyncOperation::Schema(AsyncSchemaOperation::ReadIndexRecords { callback }) => {
+                        let result = Self::get_all_records(&connection, object_store, IndexedDBKeyRange::default(), None)
+                            .and_then(|records| records.into_iter().map(|(key, value)| {
+                                let key = encoding::deserialize(&key).ok_or(Error::InvalidQuery)?;
+                                Ok(IndexedDBRecord { primary_key: key.clone(), key, value })
+                            }).collect())
+                            .map_err(|error| BackendError::DbErr(error.to_string()));
+                        let _ = callback.send(result);
+                    },
                     AsyncOperation::Schema(AsyncSchemaOperation::CreateIndex {
-                        callback,
-                        index_name,
-                        key_path,
-                        unique,
-                        multi_entry
+                        callback, index_name, key_path, unique, multi_entry, entries,
                     }) => {
-                        if let Err(error) = Self::create_index(
-                            &connection,
-                            &request.store_name,
-                            index_name,
-                            key_path,
-                            unique,
-                            multi_entry
-                        ) {
-                            let _ = callback.send(BackendError::DbErr(format!("{error:?}")));
-                        }
+                        let result = Self::populate_index(&connection, object_store, index_name, key_path,
+                            unique, multi_entry, entries).map_err(|error| BackendError::DbErr(error.to_string()));
+                        let _ = callback.send(result);
                     },
                     AsyncOperation::Schema(AsyncSchemaOperation::CreateObjectStore { .. }) => {
                         unreachable!("Should be handled above");

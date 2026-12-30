@@ -491,7 +491,9 @@ impl Event {
                         },
                         _ => false,
                     };
-                if parent.is::<Window>() || root_is_shadow_inclusive_ancestor {
+                // Non-node targets such as IDBRequest have no shadow boundary.
+                // Their ancestors receive the original target during bubbling.
+                if target_root.is_none() || parent.is::<Window>() || root_is_shadow_inclusive_ancestor {
                     // Step 6.9.6.1. If isActivationEvent is true, event’s bubbles attribute is true, activationTarget
                     // is null, and parent has activation behavior, then set activationTarget to parent.
                     if is_activation_event &&

@@ -363,9 +363,14 @@ impl AsyncReadWriteOperation {
 
 #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
 pub enum AsyncSchemaOperation {
-    /// Creates a new index for the database
+    /// Read the store in upgrade request order so script can evaluate key paths.
+    ReadIndexRecords {
+        callback: GenericCallback<BackendResult<Vec<IndexedDBRecord>>>,
+    },
+    /// Create the index and its initial entries atomically.
     CreateIndex {
-        callback: GenericCallback<BackendError>,
+        callback: GenericCallback<BackendResult<CreateObjectResult>>,
+        entries: Vec<(IndexedDBKeyType, Vec<IndexedDBKeyType>)>,
         index_name: String,
         key_path: KeyPath,
         unique: bool,
@@ -402,7 +407,12 @@ pub enum AsyncSchemaOperation {
 impl AsyncSchemaOperation {
     pub fn notify_error(&self, error: BackendError) {
         match self {
-            AsyncSchemaOperation::CreateIndex { .. } |
+            AsyncSchemaOperation::ReadIndexRecords { callback } => {
+                let _ = callback.send(Err(error));
+            },
+            AsyncSchemaOperation::CreateIndex { callback, .. } => {
+                let _ = callback.send(Err(error));
+            },
             AsyncSchemaOperation::RenameIndex { .. } |
             AsyncSchemaOperation::DeleteIndex { .. } => {},
             AsyncSchemaOperation::CreateObjectStore { callback, .. } |

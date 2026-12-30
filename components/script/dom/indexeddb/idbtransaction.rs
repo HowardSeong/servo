@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
@@ -16,8 +16,8 @@ use script_bindings::reflector::reflect_dom_object;
 use servo_base::generic_channel::{GenericSend, GenericSender, SendError};
 use servo_base::id::ScriptEventLoopId;
 use storage_traits::indexeddb::{
-    BackendError, IndexedDBIndex, IndexedDBThreadMsg, IndexedDBTxnMode, KeyPath, SyncOperation,
-    TxnCompleteMsg,
+    AsyncSchemaOperation, BackendError, IndexedDBIndex, IndexedDBThreadMsg, IndexedDBTxnMode,
+    KeyPath, SyncOperation, TxnCompleteMsg,
 };
 use stylo_atoms::Atom;
 
@@ -55,13 +55,19 @@ pub struct IDBTransaction {
     error: MutNullableDom<DOMException>,
 
     store_handles: DomRefCell<HashMap<String, Dom<IDBObjectStore>>>,
+    deleted_stores: DomRefCell<Vec<Dom<IDBObjectStore>>>,
     // https://www.w3.org/TR/IndexedDB-3/#transaction-request-list
-    requests: DomRefCell<Vec<Dom<IDBRequest>>>,
+    requests: DomRefCell<VecDeque<Dom<IDBRequest>>>,
     // https://www.w3.org/TR/IndexedDB-3/#transaction-active-flag
     active: Cell<bool>,
     // https://www.w3.org/TR/IndexedDB-3/#transaction-finish
     finished: Cell<bool>,
     abort_initiated: Cell<bool>,
+    populating_index: Cell<bool>,
+    // Serialized storage messages contain no JS pointers.
+    #[no_trace]
+    #[ignore_malloc_size_of = "storage messages"]
+    deferred_operations: DomRefCell<VecDeque<IndexedDBThreadMsg>>,
     abort_requested: Cell<bool>,
     committing: Cell<bool>,
     commit_started: Cell<bool>,
@@ -106,10 +112,13 @@ impl IDBTransaction {
             error: Default::default(),
 
             store_handles: Default::default(),
+            deleted_stores: Default::default(),
             requests: Default::default(),
             active: Cell::new(true),
             finished: Cell::new(false),
             abort_initiated: Cell::new(false),
+            populating_index: Cell::new(false),
+            deferred_operations: DomRefCell::new(VecDeque::new()),
             abort_requested: Cell::new(false),
             committing: Cell::new(false),
             commit_started: Cell::new(false),
@@ -230,6 +239,53 @@ impl IDBTransaction {
         !self.finished.get() && !self.abort_initiated.get() && !self.committing.get()
     }
 
+    pub(crate) fn is_aborting(&self) -> bool {
+        self.abort_initiated.get()
+    }
+
+    // Existing values are structured clones. Evaluate their key paths in the
+    // owning realm without blocking SQLite or holding a database lock over JS.
+    // Only this transaction waits while the index is being populated.
+    pub(crate) fn send_operation(&self, operation: IndexedDBThreadMsg) -> Result<(), SendError> {
+        if self.populating_index.get() {
+            self.deferred_operations.borrow_mut().push_back(operation);
+            return Ok(());
+        }
+        let populate = matches!(
+            &operation,
+            IndexedDBThreadMsg::AsyncSchemaOperation {
+                operation: AsyncSchemaOperation::ReadIndexRecords { .. },
+                ..
+            }
+        );
+        self.get_idb_thread().send(operation)?;
+        self.populating_index.set(populate);
+        Ok(())
+    }
+
+    pub(crate) fn finish_index(&self, cx: &mut JSContext, result: Fallible<()>) {
+        if self.is_aborting() || self.finished.get() {
+            return;
+        }
+        self.populating_index.set(false);
+        if let Err(error) = result {
+            self.initiate_abort(cx, error);
+            self.request_backend_abort();
+            return;
+        }
+        while !self.populating_index.get() {
+            let Some(operation) = self.deferred_operations.borrow_mut().pop_front() else {
+                break;
+            };
+            if self.send_operation(operation).is_err() {
+                self.initiate_abort(cx, Error::Operation(None));
+                self.request_backend_abort();
+                return;
+            }
+        }
+        self.maybe_commit(cx);
+    }
+
     pub(crate) fn is_inactive(&self) -> bool {
         !self.active.get() &&
             !self.finished.get() &&
@@ -282,6 +338,13 @@ impl IDBTransaction {
             .insert(name.to_string(), Dom::from_ref(store));
     }
 
+    pub(crate) fn mark_store_deleted(&self, name: &DOMString) {
+        if let Some(store) = self.store_handles.borrow_mut().remove(&*name.str()) {
+            store.clear_indexes();
+            self.deleted_stores.borrow_mut().push(store);
+        }
+    }
+
     pub(crate) fn rename_object_store_handle_cache(
         &self,
         old_name: &TracedDOMString,
@@ -302,6 +365,7 @@ impl IDBTransaction {
             .store_handles
             .borrow()
             .values()
+            .chain(self.deleted_stores.borrow().iter())
             .map(|store| DomRoot::from_ref(&**store))
             .collect::<Vec<_>>();
         for store in stores {
@@ -382,7 +446,7 @@ impl IDBTransaction {
         if finished || abort_initiated || commit_started {
             return;
         }
-        if active || pending_request_count != 0 {
+        if active || pending_request_count != 0 || self.populating_index.get() {
             return;
         }
         if next_unhandled_request_id != issued_count {
@@ -409,7 +473,8 @@ impl IDBTransaction {
         if self.finished.get() || self.abort_initiated.get() || self.commit_started.get() {
             return;
         }
-        if self.active.get() || self.pending_request_count.get() != 0 {
+        if self.active.get() || self.pending_request_count.get() != 0 || self.populating_index.get()
+        {
             return;
         }
         self.attempt_commit();
@@ -460,23 +525,21 @@ impl IDBTransaction {
     }
 
     pub fn add_request(&self, request: &IDBRequest) {
-        self.requests.borrow_mut().push(Dom::from_ref(request));
+        self.requests.borrow_mut().push_back(Dom::from_ref(request));
         // Increase the number of outstanding requests so that we can detect when
         // the transaction is allowed to finish.
         self.pending_request_count
             .set(self.pending_request_count.get() + 1);
     }
 
-    pub fn request_finished(&self) {
-        // https://w3c.github.io/IndexedDB/#transaction-lifecycle
-        // finished
-        // Once a transaction has committed or aborted, it enters this state.
-        // No requests can be made against the transaction when it is in this state.
-        if self.pending_request_count.get() == 0 {
-            return;
+    pub fn request_finished(&self, request: &IDBRequest) {
+        // A cursor may enqueue the same request again inside its success handler.
+        // Retire only the completed occurrence, preserving the new queue position.
+        let mut requests = self.requests.borrow_mut();
+        if let Some(position) = requests.iter().position(|item| std::ptr::eq(&**item, request)) {
+            requests.remove(position);
         }
-        let remaining = self.pending_request_count.get() - 1;
-        self.pending_request_count.set(remaining);
+        self.pending_request_count.set(requests.len());
     }
 
     pub(crate) fn initiate_abort(&self, cx: &mut JSContext, error: Error) {
@@ -508,6 +571,7 @@ impl IDBTransaction {
             self.restore_associated_object_store_handles_after_abort(cx);
         }
         self.abort_initiated.set(true);
+        self.deferred_operations.borrow_mut().clear();
         // https://w3c.github.io/IndexedDB/#transaction-concept
         // A transaction has a error which is set if the transaction is aborted.
         // NOTE: Implementors need to keep in mind that the value "null" is considered an error, as it is set from abort()
@@ -574,6 +638,10 @@ impl IDBTransaction {
             .queue(task!(send_abort_notification: move |cx| {
                 let this = this.root();
                 this.active.set(false);
+                let requests: Vec<_> = this.requests.borrow().iter().map(|r| r.as_rooted()).collect();
+                for request in requests {
+                    request.abort_if_pending(cx);
+                }
                 if this.mode == IDBTransactionMode::Versionchange {
                     if let Some(old_version) = this.version_change_old_version.get() {
                         // IndexedDB §5.8 "Aborting an upgrade transaction":
@@ -589,7 +657,7 @@ impl IDBTransaction {
                     cx,
                     &global,
                     Atom::from("abort"),
-                    EventBubbles::DoesNotBubble,
+                    EventBubbles::Bubbles,
                     EventCancelable::NotCancelable,
                 );
                 event.fire(cx, this.upcast());
@@ -797,14 +865,6 @@ impl IDBTransactionMethods<crate::DomTypeHolder> for IDBTransaction {
             parameters.as_ref().map(|(params, _, _)| params),
             IDBObjectStoreAbortState {
                 newly_created_during_transaction: false,
-                rollback_indexes_on_abort: if self.mode == IDBTransactionMode::Versionchange {
-                    parameters
-                        .as_ref()
-                        .map(|(_, indexes, _)| indexes.clone())
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                },
                 key_generator_current_number: parameters
                     .as_ref()
                     .and_then(|(_, _, key_generator_current_number)| *key_generator_current_number),
@@ -823,6 +883,9 @@ impl IDBTransactionMethods<crate::DomTypeHolder> for IDBTransaction {
                     index.key_path.into(),
                 );
             }
+        }
+        if self.mode == IDBTransactionMode::Versionchange {
+            store.snapshot_indexes();
         }
         self.register_object_store_handle(&name, &store);
         Ok(store)

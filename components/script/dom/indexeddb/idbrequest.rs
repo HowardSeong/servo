@@ -167,6 +167,10 @@ impl RequestListener {
             .transaction
             .get()
             .expect("Request unexpectedly has no transaction");
+        if transaction.is_aborting() {
+            // finalize_abort reports pending requests in request-list order.
+            return;
+        }
         // Substep 1: Set the result of request to result.
         request.set_ready_state_done();
 
@@ -315,7 +319,7 @@ impl RequestListener {
                     transaction.request_backend_abort();
                 }
             }
-            transaction.request_finished();
+            transaction.request_finished(&request);
 
             Self::send_request_handled(cx, &transaction, self.request_id);
         } else {
@@ -403,7 +407,7 @@ impl RequestListener {
                 transaction.request_backend_abort();
             }
         }
-        transaction.request_finished();
+        transaction.request_finished(&request);
         Self::send_request_handled(cx, &transaction, request_id);
     }
 }
@@ -475,6 +479,23 @@ impl IDBRequest {
 
     pub fn unset_done_flag(&self) {
         self.ready_state.set(IDBRequestReadyState::Pending);
+    }
+
+    pub(crate) fn abort_if_pending(&self, cx: &mut JSContext) {
+        if self.is_done() {
+            return;
+        }
+        self.set_ready_state_done();
+        self.result.set(UndefinedValue());
+        self.set_error(cx, Some(Error::Abort(None)));
+        Event::new(
+            cx,
+            &self.global(),
+            Atom::from("error"),
+            EventBubbles::Bubbles,
+            EventCancelable::Cancelable,
+        )
+        .fire(cx, self.upcast());
     }
 
     fn is_done(&self) -> bool {
@@ -571,9 +592,7 @@ impl IDBRequest {
         // Start is a backend database task (spec). Script does not model it with a
         // separate queued task, backend scheduling decides when requests begin.
         transaction
-            .global()
-            .storage_threads()
-            .send(IndexedDBThreadMsg::Async(
+            .send_operation(IndexedDBThreadMsg::Async(
                 global.origin().immutable().clone(),
                 String::from(transaction.get_db_name()),
                 String::from(source.get_name()),

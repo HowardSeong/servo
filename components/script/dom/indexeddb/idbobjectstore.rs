@@ -17,7 +17,6 @@ use script_bindings::codegen::GenericUnionTypes::StringOrStringSequence;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::error::ErrorResult;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
-use servo_base::generic_channel::{GenericSend, GenericSender};
 use storage_traits::indexeddb::{
     self, AsyncOperation, AsyncReadOnlyOperation, AsyncReadWriteOperation, AsyncSchemaOperation,
     IndexedDBKeyType, IndexedDBThreadMsg,
@@ -90,8 +89,6 @@ impl From<KeyPath> for indexeddb::KeyPath {
 struct IDBObjectStoreRollbackState {
     newly_created_during_transaction: bool,
     rollback_name: Option<DOMString>,
-    #[no_trace]
-    rollback_indexes: Vec<indexeddb::IndexedDBIndex>,
     key_generator_current_number: Option<i64>,
 }
 
@@ -103,6 +100,7 @@ pub struct IDBObjectStore {
     #[ignore_malloc_size_of = "mozjs"]
     cached_key_path: Heap<JSVal>,
     index_set: DomRefCell<HashMap<TracedDOMString, Dom<IDBIndex>>>,
+    original_indexes: DomRefCell<HashMap<TracedDOMString, Dom<IDBIndex>>>,
     abort_state_on_abort: DomRefCell<Option<IDBObjectStoreRollbackState>>,
     transaction: Dom<IDBTransaction>,
     has_key_generator: bool,
@@ -115,7 +113,6 @@ pub struct IDBObjectStore {
 
 pub(crate) struct IDBObjectStoreAbortState {
     pub(crate) newly_created_during_transaction: bool,
-    pub(crate) rollback_indexes_on_abort: Vec<indexeddb::IndexedDBIndex>,
     pub(crate) key_generator_current_number: Option<i64>,
 }
 
@@ -139,7 +136,6 @@ impl IDBObjectStore {
         let has_key_generator = options.is_some_and(|options| options.autoIncrement);
         let IDBObjectStoreAbortState {
             newly_created_during_transaction,
-            rollback_indexes_on_abort,
             key_generator_current_number,
         } = abort_state;
         let key_generator_current_number = if has_key_generator {
@@ -154,10 +150,10 @@ impl IDBObjectStore {
             key_path,
             cached_key_path: Heap::default(),
             index_set: DomRefCell::new(HashMap::new()),
+            original_indexes: Default::default(),
             abort_state_on_abort: DomRefCell::new(Some(IDBObjectStoreRollbackState {
                 newly_created_during_transaction,
                 rollback_name: None,
-                rollback_indexes: rollback_indexes_on_abort,
                 key_generator_current_number,
             })),
             transaction: Dom::from_ref(transaction),
@@ -209,17 +205,10 @@ impl IDBObjectStore {
 
         // Step 5.2. Set handle’s index set to the set of indexes that reference
         // its object store.
-        self.index_set.safe_borrow_mut(cx.no_gc()).clear();
-        for index in abort_state.rollback_indexes {
-            self.add_index(
-                cx,
-                index.name.clone().into(),
-                &IDBIndexParameters {
-                    multiEntry: index.multi_entry,
-                    unique: index.unique,
-                },
-                index.key_path.clone().into(),
-            );
+        let mut indexes = self.index_set.safe_borrow_mut(cx.no_gc());
+        *indexes = std::mem::take(&mut *self.original_indexes.borrow_mut());
+        for (name, index) in indexes.iter() {
+            index.restore_name(name);
         }
 
         // Restore key generator state for existing object store handles.
@@ -231,10 +220,6 @@ impl IDBObjectStore {
 
     pub(crate) fn transaction(&self) -> DomRoot<IDBTransaction> {
         self.transaction.as_rooted()
-    }
-
-    fn get_idb_thread(&self) -> GenericSender<IndexedDBThreadMsg> {
-        self.global().storage_threads().sender()
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#clone>
@@ -627,6 +612,18 @@ impl IDBObjectStore {
         index
     }
 
+    pub(crate) fn snapshot_indexes(&self) {
+        *self.original_indexes.borrow_mut() = self.index_set.borrow().clone();
+    }
+
+    pub(crate) fn clear_indexes(&self) {
+        self.index_set.borrow_mut().clear();
+    }
+
+    pub(crate) fn owns_index(&self, name: &TracedDOMString, index: &IDBIndex) -> bool {
+        self.index_set.borrow().get(name).is_some_and(|entry| std::ptr::eq(&**entry, index))
+    }
+
     pub(crate) fn has_index(&self, name: &TracedDOMString) -> bool {
         self.index_set.borrow().contains_key(name)
     }
@@ -640,8 +637,8 @@ impl IDBObjectStore {
         };
 
         if self
-            .get_idb_thread()
-            .send(IndexedDBThreadMsg::AsyncSchemaOperation {
+            .transaction
+            .send_operation(IndexedDBThreadMsg::AsyncSchemaOperation {
                 origin: self.global().origin().immutable().clone(),
                 database_name: self.db_name.to_string(),
                 store_name: self.name.borrow().clone().into(),
@@ -982,8 +979,8 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
             new_name: name.to_string(),
         };
         if self
-            .get_idb_thread()
-            .send(IndexedDBThreadMsg::AsyncSchemaOperation {
+            .transaction
+            .send_operation(IndexedDBThreadMsg::AsyncSchemaOperation {
                 origin: self.global().origin().immutable().clone(),
                 database_name: self.db_name.to_string(),
                 store_name: old_name.to_string(),
@@ -1075,32 +1072,11 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         // Step 11. Let index be a new index in store.
         // Set index’s name to name and key path to keyPath. If unique is set, set index’s unique flag.
         // If multiEntry is set, set index’s multiEntry flag.
-        let operation = AsyncSchemaOperation::CreateIndex {
-            callback: self.transaction.create_abort_callback(),
-            index_name: name.to_string(),
-            key_path: key_path.clone().into(),
-            unique: options.unique,
-            multi_entry: options.multiEntry,
-        };
-
-        if self
-            .get_idb_thread()
-            .send(IndexedDBThreadMsg::AsyncSchemaOperation {
-                origin: self.global().origin().immutable().clone(),
-                database_name: self.db_name.to_string(),
-                store_name: self.name.borrow().clone().into(),
-                operation,
-                transaction_serial_number: self.transaction.get_serial_number(),
-            })
-            .is_err()
-        {
-            return Err(Error::Operation(None));
+        let index = self.add_index(cx, name.clone(), options, key_path);
+        if let Err(error) = index.populate() {
+            self.index_set.borrow_mut().remove(&*name);
+            return Err(error);
         }
-
-        // Step 12. Add index to this object store handle's index set.
-        let index = self.add_index(cx, name, options, key_path);
-
-        // Step 13. Return a new index handle associated with index and this object store handle.
         Ok(index)
     }
 
@@ -1127,8 +1103,8 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
             index_name: name.to_string(),
         };
         if self
-            .get_idb_thread()
-            .send(IndexedDBThreadMsg::AsyncSchemaOperation {
+            .transaction
+            .send_operation(IndexedDBThreadMsg::AsyncSchemaOperation {
                 origin: self.global().origin().immutable().clone(),
                 database_name: self.db_name.to_string(),
                 store_name: self.name.borrow().clone().into(),

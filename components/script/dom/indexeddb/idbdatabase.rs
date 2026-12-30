@@ -352,7 +352,6 @@ impl IDBDatabaseMethods<crate::DomTypeHolder> for IDBDatabase {
             Some(options),
             IDBObjectStoreAbortState {
                 newly_created_during_transaction: true,
-                rollback_indexes_on_abort: vec![],
                 key_generator_current_number: if auto_increment { Some(1_i64) } else { None },
             },
             &transaction,
@@ -371,8 +370,8 @@ impl IDBDatabaseMethods<crate::DomTypeHolder> for IDBDatabase {
             auto_increment,
         };
 
-        self.get_idb_thread()
-            .send(IndexedDBThreadMsg::AsyncSchemaOperation {
+        transaction
+            .send_operation(IndexedDBThreadMsg::AsyncSchemaOperation {
                 origin: self.global().origin().immutable().clone(),
                 database_name: self.name.to_string(),
                 store_name: name.to_string(),
@@ -415,14 +414,14 @@ impl IDBDatabaseMethods<crate::DomTypeHolder> for IDBDatabase {
             .retain(|store_name| *store_name != *name);
 
         // Step 6
-        // FIXME:(arihant2math) Remove from index set ...
+        transaction.mark_store_deleted(&name);
 
         // Step 7
         let operation = AsyncSchemaOperation::DeleteObjectStore {
             callback: transaction.create_abort_callback(),
         };
-        self.get_idb_thread()
-            .send(IndexedDBThreadMsg::AsyncSchemaOperation {
+        transaction
+            .send_operation(IndexedDBThreadMsg::AsyncSchemaOperation {
                 origin: self.global().origin().immutable().clone(),
                 database_name: self.name.to_string(),
                 store_name: name.to_string(),
