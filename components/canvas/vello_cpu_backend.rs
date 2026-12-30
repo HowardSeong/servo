@@ -52,6 +52,7 @@ pub(crate) struct VelloCPUDrawTarget {
     ctx: vello_cpu::RenderContext,
     resources: vello_cpu::Resources,
     pixmap: vello_cpu::Pixmap,
+    opaque: bool,
     clips: Vec<(Path, kurbo::Affine)>,
     state: State,
     /// Full-size temporary images referenced by pending Vello commands.
@@ -146,6 +147,12 @@ impl VelloCPUDrawTarget {
         self.ctx.push_blend_layer(composition_operation.convert());
         f(self);
         self.ctx.pop_layer();
+        if self.opaque {
+            // A composite can remove destination alpha. Restore it before the
+            // next operation uses this bitmap as its destination.
+            self.pixmap();
+            self.ensure_drawing();
+        }
     }
 
     fn ignore_clips(&mut self, f: impl FnOnce(&mut Self)) {
@@ -186,11 +193,22 @@ impl VelloCPUDrawTarget {
         }
     }
 
+    fn enforce_opaque_alpha(&mut self) {
+        if self.opaque {
+            // Vello stores premultiplied RGBA. Compositing over opaque
+            // black preserves the RGB bytes and forces alpha to one.
+            for pixel in self.pixmap.data_as_u8_slice_mut().chunks_exact_mut(4) {
+                pixel[3] = 255;
+            }
+        }
+    }
+
     fn pixmap(&mut self) -> &[u8] {
         if self.state == State::Drawing {
             self.ignore_clips(|self_| {
                 self_.ctx.flush();
                 self_.ctx.render(&mut self_.pixmap, &mut self_.resources);
+                self_.enforce_opaque_alpha();
                 self_.ctx.reset_and_shrink();
                 self_.queued_effect_bytes = 0;
                 self_.state = State::Rendered;
@@ -204,22 +222,14 @@ impl VelloCPUDrawTarget {
         Size2D::new(self.ctx.width(), self.ctx.height()).cast()
     }
 
-    fn is_viewport_cleared(&mut self, rect: &Rect<f32>, transform: Transform2D<f64>) -> bool {
-        let transformed_rect = transform.outer_transformed_rect(&rect.cast());
-        if transformed_rect.is_empty() {
+    fn is_viewport_cleared(&self, rect: &Rect<f32>, transform: Transform2D<f64>) -> bool {
+        // A rotated rectangle or nonrectangular clip can have a bounding
+        // box covering the viewport without covering every pixel.
+        if !self.clips.is_empty() || transform.m12 != 0. || transform.m21 != 0. {
             return false;
         }
         let viewport: Rect<f64> = Rect::from_size(self.get_size().cast());
-        let Some(clip) = self.clips.iter().try_fold(viewport, |acc, (path, affine)| {
-            let mut bez = path.0.clone();
-            bez.apply_affine(*affine);
-            acc.intersection(&bez.bounding_box().into())
-        }) else {
-            // clip makes no visible side effects
-            return false;
-        };
-        transformed_rect.cast().contains_rect(&viewport) && // whole viewport is cleared
-            clip.contains_rect(&viewport) // viewport is not clipped
+        transform.outer_transformed_rect(&rect.cast()).contains_rect(&viewport)
     }
 }
 
@@ -250,6 +260,7 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
             ctx,
             resources: vello_cpu::Resources::new(),
             pixmap: vello_cpu::Pixmap::new(size.width, size.height),
+            opaque: false,
             clips: Vec::new(),
             state: State::Rendered,
             queued_effect_bytes: 0,
@@ -267,14 +278,28 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
         }])
     }
 
+    fn reset_bitmap(&mut self, alpha: bool) {
+        self.opaque = !alpha;
+        self.ignore_clips(|target| {
+            target.ctx.reset_and_shrink();
+            target.queued_effect_bytes = 0;
+            target.state = State::Rendered;
+            target.pixmap.data_as_u8_slice_mut().fill(0);
+            target.enforce_opaque_alpha();
+        });
+    }
+
     fn clear_rect(&mut self, rect: &Rect<f32>, transform: Transform2D<f64>) {
         // vello_cpu RenderContext only ever grows,
         // so we need to use every opportunity to shrink it
         if self.is_viewport_cleared(rect, transform) {
-            self.ctx.reset_and_shrink();
-            self.queued_effect_bytes = 0;
-            self.clips.clear(); // no clips are affecting rendering
-            self.state = State::Drawing;
+            if self.opaque {
+                self.reset_bitmap(false);
+            } else {
+                self.ctx.reset_and_shrink();
+                self.queued_effect_bytes = 0;
+                self.state = State::Drawing;
+            }
             return;
         }
         self.ensure_drawing();
@@ -289,6 +314,9 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
             None,
         );
         self.ctx.pop_layer();
+        if self.opaque {
+            self.pixmap();
+        }
     }
 
     fn copy_surface(
@@ -311,10 +339,15 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
             dest.to_u32(),
             self.pixmap.data_as_u8_slice_mut(),
         );
+        self.enforce_opaque_alpha();
     }
 
     fn create_similar_draw_target(&self, size: &Size2D<i32>) -> Self {
-        Self::new(size.cast())
+        let mut target = Self::new(size.cast());
+        if self.opaque {
+            target.reset_bitmap(false);
+        }
+        target
     }
 
     fn draw_surface(

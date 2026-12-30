@@ -641,6 +641,8 @@ pub type CanvasMsg = (CanvasId, CanvasCommand);
 pub enum CanvasCommand {
     /// This is used for resizing (when size is provided) or just clearing the canvas (when size is `None`).
     Recreate(Option<Size2D<u64>>),
+    /// Replace the backing pixels without resetting the drawing state or clips.
+    ResetBitmap { alpha: bool },
     /// Destroy the canvas (its id will be invalidated).
     Destroy,
     SetImageKey(ImageKey),

@@ -99,6 +99,9 @@ impl CanvasRenderingContext2D {
     ) -> Option<CanvasRenderingContext2D> {
         let canvas_state =
             CanvasState::new(global, Size2D::new(size.width as u64, size.height as u64))?;
+        if !settings.alpha {
+            canvas_state.send_canvas_command_immediate(CanvasCommand::ResetBitmap { alpha: false });
+        }
         Some(CanvasRenderingContext2D {
             reflector_: Reflector::new(),
             canvas,
@@ -169,7 +172,7 @@ impl CanvasContext for CanvasRenderingContext2D {
     }
 
     fn reset_bitmap(&self) {
-        self.canvas_state.reset_bitmap()
+        self.canvas_state.reset_bitmap(self.alpha)
     }
 
     fn get_image_data(&self) -> Option<Snapshot> {

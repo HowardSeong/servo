@@ -31,6 +31,8 @@ pub(crate) trait GenericDrawTarget {
         ops: &mut malloc_size_of::MallocSizeOfOps,
     ) -> Option<Vec<CanvasStoreSizesPerType>>;
 
+    fn reset_bitmap(&mut self, alpha: bool);
+
     fn clear_rect(&mut self, rect: &Rect<f32>, transform: Transform2D<f64>);
     fn copy_surface(
         &mut self,

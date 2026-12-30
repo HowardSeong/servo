@@ -174,6 +174,10 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         );
     }
 
+    pub(crate) fn reset_bitmap(&mut self, alpha: bool) {
+        self.draw_target.reset_bitmap(alpha);
+    }
+
     pub(crate) fn clear_rect(&mut self, rect: &Rect<f32>, transform: Transform2D<f64>) {
         self.draw_target.clear_rect(rect, transform);
     }

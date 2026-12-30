@@ -421,15 +421,12 @@ impl CanvasState {
         self.set_origin_clean(true);
     }
 
-    pub(super) fn reset_bitmap(&self) {
+    pub(super) fn reset_bitmap(&self, alpha: bool) {
         if !self.is_paintable() {
             return;
         }
 
-        self.send_canvas_command(CanvasCommand::ClearRect(
-            self.size.get().to_f32().into(),
-            Transform2D::identity(),
-        ));
+        self.send_canvas_command(CanvasCommand::ResetBitmap { alpha });
     }
 
     fn create_drawable_rect(&self, x: f64, y: f64, w: f64, h: f64) -> Option<Rect<f32>> {

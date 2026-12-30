@@ -130,6 +130,9 @@ impl CanvasPaintThread {
     fn process_command(&mut self, message: CanvasCommand, canvas_id: CanvasId) {
         match message {
             CanvasCommand::Recreate(size) => self.canvas(canvas_id).recreate(size),
+            CanvasCommand::ResetBitmap { alpha } => match self.canvas(canvas_id) {
+                Canvas::VelloCPU(data) => data.reset_bitmap(alpha),
+            },
             CanvasCommand::Destroy => {
                 self.canvases.remove(&canvas_id);
             },
