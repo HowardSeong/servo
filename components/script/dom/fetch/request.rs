@@ -18,7 +18,7 @@ use net_traits::fetch::headers::is_forbidden_method;
 use net_traits::request::{
     CacheMode, CredentialsMode, Destination, Origin, RedirectMode, Referrer,
     Request as NetTraitsRequest, RequestBuilder, RequestMode as NetTraitsRequestMode,
-    TraversableForUserPrompts,
+    RequestPriority as NetPriority, TraversableForUserPrompts,
 };
 use net_traits::{FetchMetadata, NetworkError, ReferrerPolicy as MsgReferrerPolicy};
 use script_bindings::cell::DomRefCell;
@@ -32,7 +32,7 @@ use crate::dom::abortsignal::AbortSignal;
 use crate::dom::bindings::codegen::Bindings::HeadersBinding::HeadersMethods;
 use crate::dom::bindings::codegen::Bindings::RequestBinding::{
     ReferrerPolicy, RequestCache, RequestCredentials, RequestDestination, RequestDuplex,
-    RequestInfo, RequestInit, RequestMethods, RequestMode, RequestRedirect,
+    RequestInfo, RequestInit, RequestMethods, RequestMode, RequestPriority, RequestRedirect,
 };
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::reflector::DomGlobal;
@@ -196,6 +196,7 @@ impl Request {
         request.referrer = temporary_request.referrer;
         request.referrer_policy = temporary_request.referrer_policy;
         request.mode = temporary_request.mode;
+        request.priority = temporary_request.priority;
         request.credentials_mode = temporary_request.credentials_mode;
         request.cache_mode = temporary_request.cache_mode;
         request.redirect_mode = temporary_request.redirect_mode;
@@ -215,6 +216,7 @@ impl Request {
             init.keepalive.is_some() ||
             init.method.is_some() ||
             init.mode.is_some() ||
+            init.priority.is_some() ||
             init.redirect.is_some() ||
             init.referrer.is_some() ||
             init.referrerPolicy.is_some() ||
@@ -356,13 +358,14 @@ impl Request {
         if let Some(init_signal) = init.signal.as_ref() {
             signal = init_signal.as_ref().map(Dom::as_rooted);
         }
-        // Step 27. If init["priority"] exists, then:
-        // TODO
-        // Step 27.1. If request’s internal priority is not null,
-        // then update request’s internal priority in an implementation-defined manner.
-        // TODO
-        // Step 27.2. Otherwise, set request’s priority to init["priority"].
-        // TODO
+        // Step 27. Preserve the hint even when the transport has no priority scheduler.
+        if let Some(priority) = init.priority {
+            request.priority = match priority {
+                RequestPriority::High => NetPriority::High,
+                RequestPriority::Low => NetPriority::Low,
+                RequestPriority::Auto => NetPriority::Auto,
+            };
+        }
 
         // Step 28. Set this’s request to request.
         let request = Request::from_net_request(cx, global, proto, request, state);
@@ -614,6 +617,7 @@ impl Request {
         builder.headers = self.Headers(cx).get_headers_list();
         builder.url_list = request.url_list.clone();
         builder.keep_alive = request.keep_alive;
+        builder.priority = request.priority;
         builder.origin = request.origin.clone();
         builder.client = request.client.clone();
         builder.policy_container = request.policy_container.clone();

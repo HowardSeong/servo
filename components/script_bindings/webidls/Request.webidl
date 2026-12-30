@@ -33,6 +33,9 @@ interface Request {
 
 Request includes Body;
 
+// https://fetch.spec.whatwg.org/#request-priority
+enum RequestPriority { "high", "low", "auto" };
+
 // https://fetch.spec.whatwg.org/#requestinit
 dictionary RequestInit {
   ByteString method;
@@ -48,7 +51,7 @@ dictionary RequestInit {
   boolean keepalive;
   AbortSignal? signal;
   RequestDuplex duplex;
-  // RequestPriority priority;
+  RequestPriority priority;
   any window; // can only be set to null
 };
 

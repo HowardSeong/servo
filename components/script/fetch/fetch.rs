@@ -298,6 +298,7 @@ pub(crate) fn request_init_from_request(request: NetTraitsRequest) -> RequestBui
     .initiator(request.initiator)
     .response_tainting(request.response_tainting);
     builder.id = request.id;
+    builder.priority = request.priority;
     builder.reload_navigation = request.reload_navigation;
     builder.history_navigation = request.history_navigation;
     builder

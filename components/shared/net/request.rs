@@ -105,6 +105,14 @@ pub enum CredentialsMode {
     Include,
 }
 
+/// <https://fetch.spec.whatwg.org/#request-priority>
+#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub enum RequestPriority {
+    High,
+    Low,
+    Auto,
+}
+
 /// [Cache mode](https://fetch.spec.whatwg.org/#concept-request-cache-mode)
 #[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
 pub enum CacheMode {
@@ -529,6 +537,7 @@ pub struct RequestBuilder {
 
     /// <https://fetch.spec.whatwg.org/#request-keepalive-flag>
     pub keep_alive: bool,
+    pub priority: RequestPriority,
 
     /// <https://fetch.spec.whatwg.org/#concept-request-credentials-mode>
     pub credentials_mode: CredentialsMode,
@@ -603,6 +612,7 @@ impl RequestBuilder {
             cache_mode: CacheMode::Default,
             use_cors_preflight: false,
             keep_alive: false,
+            priority: RequestPriority::Auto,
             credentials_mode: CredentialsMode::CredentialsSameOrigin,
             use_url_credentials: false,
             user_activation: false,
@@ -825,6 +835,7 @@ impl RequestBuilder {
         request.mode = self.mode;
         request.use_cors_preflight = self.use_cors_preflight;
         request.keep_alive = self.keep_alive;
+        request.priority = self.priority;
         request.credentials_mode = self.credentials_mode;
         request.use_url_credentials = self.use_url_credentials;
         request.cache_mode = self.cache_mode;
@@ -891,13 +902,13 @@ pub struct Request {
     pub target_webview_id: Option<WebViewId>,
     /// <https://fetch.spec.whatwg.org/#request-keepalive-flag>
     pub keep_alive: bool,
+    pub priority: RequestPriority,
     /// <https://fetch.spec.whatwg.org/#request-service-workers-mode>
     pub service_workers_mode: ServiceWorkersMode,
     /// <https://fetch.spec.whatwg.org/#concept-request-initiator>
     pub initiator: Initiator,
     /// <https://fetch.spec.whatwg.org/#concept-request-destination>
     pub destination: Destination,
-    // TODO: priority object
     /// <https://fetch.spec.whatwg.org/#concept-request-origin>
     pub origin: Origin,
     /// <https://fetch.spec.whatwg.org/#concept-request-referrer>
@@ -966,6 +977,7 @@ impl Request {
             replaced_window: None,
             traversable_for_user_prompts: TraversableForUserPrompts::Client,
             keep_alive: false,
+            priority: RequestPriority::Auto,
             service_workers_mode: ServiceWorkersMode::All,
             initiator: Initiator::None,
             destination: Destination::None,
