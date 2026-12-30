@@ -112,6 +112,51 @@ pub(crate) struct MediaRecorder {
 }
 
 impl MediaRecorder {
+    pub(crate) fn supports_type(kind: &str) -> bool {
+        let kind = kind.to_ascii_lowercase();
+        let backend = ServoMedia::get();
+        if kind.is_empty() {
+            return backend.supports_webm_audio_recording()
+                || backend.supports_webm_video_recording();
+        }
+        let (base, parameters) = kind.split_once(';').unwrap_or((&kind, ""));
+        let codecs = if parameters.is_empty() {
+            ""
+        } else {
+            let Some((key, value)) = parameters.split_once('=') else {
+                return false;
+            };
+            if key.trim() != "codecs" {
+                return false;
+            }
+            let value = value.trim();
+            if value.is_empty() {
+                return false;
+            }
+            value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(value)
+        };
+        match base.trim() {
+            "audio/webm" => {
+                matches!(codecs, "" | "opus") && backend.supports_webm_audio_recording()
+            },
+            "video/webm" => {
+                backend.supports_webm_video_recording()
+                    && match codecs {
+                        "" | "vp8" => true,
+                        value if value.starts_with("vp8.") && !value.contains(',') => true,
+                        "vp8,opus" | "vp8, opus" | "opus,vp8" | "opus, vp8" => {
+                            backend.supports_webm_audio_recording()
+                        },
+                        _ => false,
+                    }
+            },
+            _ => false,
+        }
+    }
+
     fn notify(&self, name: &'static str) {
         let receiver = Trusted::new(self);
         self.global()
@@ -316,48 +361,7 @@ impl MediaRecorderMethods<crate::DomTypeHolder> for MediaRecorder {
     }
 
     fn IsTypeSupported(_: &Window, kind: DOMString) -> bool {
-        let kind = kind.to_string().to_ascii_lowercase();
-        let backend = ServoMedia::get();
-        if kind.is_empty() {
-            return backend.supports_webm_audio_recording()
-                || backend.supports_webm_video_recording();
-        }
-        let (base, parameters) = kind.split_once(';').unwrap_or((&kind, ""));
-        let codecs = if parameters.is_empty() {
-            ""
-        } else {
-            let Some((key, value)) = parameters.split_once('=') else {
-                return false;
-            };
-            if key.trim() != "codecs" {
-                return false;
-            }
-            let value = value.trim();
-            if value.is_empty() {
-                return false;
-            }
-            value
-                .strip_prefix('"')
-                .and_then(|v| v.strip_suffix('"'))
-                .unwrap_or(value)
-        };
-        match base.trim() {
-            "audio/webm" => {
-                matches!(codecs, "" | "opus") && backend.supports_webm_audio_recording()
-            },
-            "video/webm" => {
-                backend.supports_webm_video_recording()
-                    && match codecs {
-                        "" | "vp8" => true,
-                        value if value.starts_with("vp8.") && !value.contains(',') => true,
-                        "vp8,opus" | "vp8, opus" | "opus,vp8" | "opus, vp8" => {
-                            backend.supports_webm_audio_recording()
-                        },
-                        _ => false,
-                    }
-            },
-            _ => false,
-        }
+        Self::supports_type(&kind.to_string())
     }
 
     fn Stream(&self) -> DomRoot<MediaStream> {

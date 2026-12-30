@@ -11,6 +11,7 @@ use servo_config::pref;
 
 use crate::dom::bindings::codegen::Bindings::WorkerNavigatorBinding::WorkerNavigatorMethods;
 use crate::dom::bindings::reflector::DomGlobal;
+use crate::dom::mediacapabilities::MediaCapabilities;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::utils::to_frozen_array;
@@ -30,6 +31,7 @@ pub(crate) struct WorkerNavigator {
     reflector_: Reflector,
     locks: MutNullableDom<LockManager>,
     permissions: MutNullableDom<Permissions>,
+    media_capabilities: MutNullableDom<MediaCapabilities>,
     storage: MutNullableDom<StorageManager>,
     #[cfg(feature = "webgpu")]
     gpu: MutNullableDom<GPU>,
@@ -48,6 +50,7 @@ impl WorkerNavigator {
             reflector_: Reflector::new(),
             locks: Default::default(),
             permissions: Default::default(),
+            media_capabilities: Default::default(),
             storage: Default::default(),
             #[cfg(feature = "webgpu")]
             gpu: Default::default(),
@@ -137,6 +140,10 @@ impl WorkerNavigatorMethods<crate::DomTypeHolder> for WorkerNavigator {
     fn Permissions(&self, cx: &mut JSContext) -> DomRoot<Permissions> {
         self.permissions
             .or_init(|| Permissions::new(cx, &self.global()))
+    }
+
+    fn MediaCapabilities(&self, cx:&mut JSContext)->DomRoot<MediaCapabilities>{
+        self.media_capabilities.or_init(||MediaCapabilities::new(cx,&self.global()))
     }
 
     /// <https://storage.spec.whatwg.org/#api>

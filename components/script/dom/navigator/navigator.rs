@@ -37,6 +37,7 @@ use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::Wind
 use crate::dom::bindings::codegen::Bindings::XMLHttpRequestBinding::BodyInit;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::reflector::DomGlobal;
+use crate::dom::mediacapabilities::MediaCapabilities;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::bindings::utils::to_frozen_array;
@@ -128,6 +129,7 @@ pub(crate) struct Navigator {
     service_worker: MutNullableDom<ServiceWorkerContainer>,
     #[cfg(feature = "webxr")]
     xr: MutNullableDom<XRSystem>,
+    media_capabilities: MutNullableDom<MediaCapabilities>,
     mediadevices: MutNullableDom<MediaDevices>,
     geolocation: MutNullableDom<Geolocation>,
     /// <https://www.w3.org/TR/gamepad/#dfn-gamepads>
@@ -185,6 +187,7 @@ impl Navigator {
             service_worker: Default::default(),
             #[cfg(feature = "webxr")]
             xr: Default::default(),
+            media_capabilities: Default::default(),
             mediadevices: Default::default(),
             geolocation: Default::default(),
             #[cfg(feature = "gamepad")]
@@ -563,6 +566,10 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
     fn Clipboard(&self, cx: &mut js::context::JSContext) -> DomRoot<Clipboard> {
         self.clipboard
             .or_init(|| Clipboard::new(cx, &self.global()))
+    }
+
+    fn MediaCapabilities(&self, cx:&mut JSContext)->DomRoot<MediaCapabilities>{
+        self.media_capabilities.or_init(||MediaCapabilities::new(cx,&self.global()))
     }
 
     /// <https://storage.spec.whatwg.org/#api>

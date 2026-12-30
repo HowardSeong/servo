@@ -9,7 +9,7 @@ use servo_media::streams::registry::MediaStreamId;
 use std::cell::Cell;
 
 use crate::dom::bindings::codegen::Bindings::MediaStreamTrackBinding::{
-    MediaStreamTrackMethods, MediaStreamTrackState,
+    MediaStreamTrackMethods, MediaStreamTrackState, MediaTrackSettings,
 };
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
@@ -112,6 +112,23 @@ impl MediaStreamTrackMethods<crate::DomTypeHolder> for MediaStreamTrack {
         } else {
             MediaStreamTrackState::Ended
         }
+    }
+
+    fn GetSettings(&self) -> MediaTrackSettings {
+        let mut settings = MediaTrackSettings::empty();
+        if let Some(canvas) = self.canvas() {
+            let size = canvas.get_size();
+            settings.width = i32::try_from(size.width).ok();
+            settings.height = i32::try_from(size.height).ok();
+            settings.frameRate = Some(script_bindings::num::Finite::new(self.rate()).unwrap());
+            if size.height > 0 {
+                settings.aspectRatio = Some(
+                    script_bindings::num::Finite::new(size.width as f64 / size.height as f64)
+                        .unwrap(),
+                );
+            }
+        }
+        settings
     }
 
     fn Stop(&self) {

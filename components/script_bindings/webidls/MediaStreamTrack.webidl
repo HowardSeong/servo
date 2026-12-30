@@ -21,6 +21,13 @@ interface MediaStreamTrack : EventTarget {
     undefined stop();
     // MediaTrackCapabilities getCapabilities();
     // MediaTrackConstraints getConstraints();
-    // MediaTrackSettings getSettings();
+    MediaTrackSettings getSettings();
     // Promise<void> applyConstraints(optional MediaTrackConstraints constraints);
+};
+
+dictionary MediaTrackSettings {
+    long width;
+    long height;
+    double frameRate;
+    double aspectRatio;
 };
