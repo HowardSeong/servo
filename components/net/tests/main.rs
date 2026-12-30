@@ -121,6 +121,7 @@ fn create_http_state(
         net::http_cache::HttpCacheAssignment::Private
     };
     HttpState {
+        sw_managers: Default::default(),
         hsts_list: RwLock::new(net::hsts::HstsList::default()),
         cookie_jar: RwLock::new(net::cookie_storage::CookieStorage::new(150)),
         auth_cache: RwLock::new(net::resource_thread::AuthCache::default()),

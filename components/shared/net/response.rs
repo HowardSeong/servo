@@ -130,6 +130,7 @@ pub struct ResponseInit {
 /// A [Response](https://fetch.spec.whatwg.org/#concept-response) as defined by the Fetch spec
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct Response {
+    pub controller: Option<crate::ServiceWorkerController>,
     pub response_type: ResponseType,
     pub termination_reason: Option<TerminationReason>,
     url: Option<ServoUrl>,
@@ -199,6 +200,7 @@ impl Response {
             resource_timing: resource_timing.into(),
             range_requested: false,
             request_includes_credentials: true,
+            controller: None,
             redirect_taint: Default::default(),
         }
     }
@@ -266,6 +268,7 @@ impl Response {
             resource_timing: ResourceFetchTiming::new(ResourceTimingType::Error).into(),
             range_requested: false,
             request_includes_credentials: true,
+            controller: None,
             redirect_taint: Default::default(),
         }
     }
@@ -412,6 +415,7 @@ impl Response {
         // TODO: Clean this up by only constructing necessary fields.
         fn init_metadata(response: &Response, url: &ServoUrl) -> Metadata {
             let mut metadata = Metadata::default(url.clone());
+            metadata.controller.clone_from(&response.controller);
             metadata.set_content_type(extract_mime_type_as_mime(&response.headers).as_ref());
             metadata.location_url.clone_from(&response.location_url);
             metadata.headers = Some(Serde(response.headers.clone()));

@@ -18,7 +18,7 @@ use js::context::{JSContext, RawJSContext};
 use js::jsapi::JS_AddInterruptCallback;
 use js::jsval::UndefinedValue;
 use js::realm::CurrentRealm;
-use net_traits::CustomResponseMediator;
+use net_traits::CustomResponseRequest;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::image_cache::ImageCache;
 use net_traits::request::{
@@ -83,7 +83,7 @@ pub(crate) enum ServiceWorkerScriptMsg {
     CommonWorker(CommonScriptMsg),
     ClientMessage(Box<servo_constellation_traits::DOMMessage>),
     /// Message to request a custom response by the service worker
-    Response(CustomResponseMediator),
+    Response(CustomResponseRequest),
     /// Wake-up call from the task queue.
     WakeUp,
     /// Message to set online state on service worker

@@ -365,12 +365,11 @@ impl ServiceWorkerManager {
     }
 
     pub(crate) fn get_matching_scope(&self, load_url: &ServoUrl) -> Option<ServoUrl> {
-        for scope in self.registrations.keys() {
-            if longest_prefix_match(scope, load_url) {
-                return Some(scope.clone());
-            }
-        }
-        None
+        self.registrations
+            .keys()
+            .filter(|scope| longest_prefix_match(scope, load_url))
+            .max_by_key(|scope| scope.as_str().len())
+            .cloned()
     }
 
     fn handle_message(&mut self) {
@@ -390,10 +389,28 @@ impl ServiceWorkerManager {
     }
 
     fn handle_message_from_resource(&mut self, mediator: CustomResponseMediator) -> bool {
-        if serviceworker_enabled() &&
-            let Some(scope) = self.get_matching_scope(&mediator.load_url) &&
-            let Some(registration) = self.registrations.get(&scope) &&
-            let Some(ref worker) = registration.active_worker
+        let mediator = match mediator {
+            CustomResponseMediator::MatchController { load_url, reply } => {
+                let controller = self.get_matching_scope(&load_url).and_then(|scope_url| {
+                    let worker = self.registrations.get(&scope_url)?.active_worker.as_ref()?;
+                    if !serviceworker_enabled() || worker.state != ServiceWorkerState::Activated {
+                        return None;
+                    }
+                    Some(net_traits::ServiceWorkerController {
+                        id: worker.id,
+                        scope_url,
+                        script_url: worker.script_url.clone(),
+                    })
+                });
+                let _ = reply.send(controller);
+                return true;
+            },
+            CustomResponseMediator::Fetch(mediator) => mediator,
+        };
+        if serviceworker_enabled()
+            && let Some(scope) = self.get_matching_scope(&mediator.load_url)
+            && let Some(registration) = self.registrations.get(&scope)
+            && let Some(ref worker) = registration.active_worker
         {
             if worker
                 .send_message(ServiceWorkerScriptMsg::Response(mediator))
@@ -605,55 +622,10 @@ impl ServiceWorkerManager {
         // Step 1: Run the following steps atomically.
         // Note: done using the channel from which this message was received.
 
-        // Step 2: Let clientURLString be serialized clientURL.
-        let client_url_string = client_url.as_str();
-
-        // Step 3: Let matchingScopeString be the empty string.
-        let mut matching_scope_string = String::new();
-
-        // Step 4: Let scopeStringSet be an empty list.
-        let mut scope_string_set = Vec::new();
-
-        // Step 5: For each (entry storage key, entry scope) of registration map’s keys:
-        for (entry_storage_key, entry_scope) in self.registrations.keys().map(|k| (k.origin(), k)) {
-            // Step 5.1. If storage key equals entry storage key, then append entry scope to the end of scopeStringSet.
-            if storage_key == entry_storage_key {
-                scope_string_set.push(entry_scope.as_str());
-            }
-        }
-
-        // Step 6: Set matchingScopeString to the longest value in scopeStringSet which the value of clientURLString starts with, if it exists.
-        for scope in scope_string_set {
-            if client_url_string.starts_with(scope) && scope.len() > matching_scope_string.len() {
-                matching_scope_string = scope.to_owned();
-            }
-        }
-
-        // Step 7: Let matchingScope be null.
-        let mut matching_scope = None;
-
-        // Step 8: If matchingScopeString is not the empty string, then:
-        if !matching_scope_string.is_empty() {
-            // Step 8.1. Set matchingScope to the result of parsing matchingScopeString.
-            let Ok(parsed_matching_scope) = ServoUrl::parse(&matching_scope_string) else {
-                error!("Failed to parse matching scope string as URL.");
-                if result_handler
-                    .send(ServiceWorkerAlgorithmResult::MatchServiceWorkerRegistration(None))
-                    .is_err()
-                {
-                    warn!("Failed to send match registration result to script.");
-                }
-                return;
-            };
-            matching_scope = Some(parsed_matching_scope);
-
-            // Step 8.2: Assert: matchingScope’s origin and clientURL’s origin are same origin.
-            debug_assert_eq!(
-                matching_scope.as_ref().unwrap().origin(),
-                client_url.origin()
-            );
-        }
-
+        // Steps 2–8. Match the longest serialized scope, including its query.
+        let matching_scope = self
+            .get_matching_scope(&client_url)
+            .filter(|scope| scope.origin() == storage_key);
         let Some(matching_scope) = matching_scope else {
             if result_handler
                 .send(ServiceWorkerAlgorithmResult::MatchServiceWorkerRegistration(None))

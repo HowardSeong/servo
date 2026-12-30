@@ -60,6 +60,10 @@ pub(crate) struct ServiceWorkerContainer {
 }
 
 impl ServiceWorkerContainer {
+    pub(crate) fn set_initial_controller(&self, worker: &ServiceWorker) {
+        self.controller.set(Some(worker));
+    }
+
     fn new_inherited() -> ServiceWorkerContainer {
         ServiceWorkerContainer {
             eventtarget: EventTarget::new_inherited(),
@@ -543,7 +547,7 @@ impl ServiceWorkerContainerMethods<crate::DomTypeHolder> for ServiceWorkerContai
 
     /// <https://w3c.github.io/ServiceWorker/#service-worker-container-controller-attribute>
     fn GetController(&self) -> Option<DomRoot<ServiceWorker>> {
-        None
+        self.controller.get()
     }
 
     /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkercontainer-register>

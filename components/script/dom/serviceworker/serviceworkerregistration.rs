@@ -222,20 +222,8 @@ impl ServiceWorkerRegistration {
 }
 
 pub(crate) fn longest_prefix_match(stored_scope: &ServoUrl, potential_match: &ServoUrl) -> bool {
-    if stored_scope.origin() != potential_match.origin() {
-        return false;
-    }
-    let scope_chars = stored_scope.path().chars();
-    let matching_chars = potential_match.path().chars();
-    if scope_chars.count() > matching_chars.count() {
-        return false;
-    }
-
-    stored_scope
-        .path()
-        .chars()
-        .zip(potential_match.path().chars())
-        .all(|(scope, matched)| scope == matched)
+    stored_scope.origin() == potential_match.origin()
+        && potential_match.as_str().starts_with(stored_scope.as_str())
 }
 
 impl ServiceWorkerRegistrationMethods<crate::DomTypeHolder> for ServiceWorkerRegistration {

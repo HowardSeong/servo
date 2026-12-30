@@ -35,7 +35,7 @@ use servo_base::generic_channel::{
     self, CallbackSetter, GenericCallback, GenericOneshotSender, GenericSend, GenericSender,
     SendResult,
 };
-use servo_base::id::{CookieStoreId, HistoryStateId, PipelineId};
+use servo_base::id::{CookieStoreId, HistoryStateId, PipelineId, ServiceWorkerId};
 use servo_url::{ImmutableOrigin, ServoUrl};
 use uuid::Uuid;
 
@@ -120,7 +120,23 @@ impl CustomResponse {
 }
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
-pub struct CustomResponseMediator {
+pub struct ServiceWorkerController {
+    pub id: ServiceWorkerId,
+    pub scope_url: ServoUrl,
+    pub script_url: ServoUrl,
+}
+
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub enum CustomResponseMediator {
+    MatchController {
+        load_url: ServoUrl,
+        reply: GenericCallback<Option<ServiceWorkerController>>,
+    },
+    Fetch(CustomResponseRequest),
+}
+
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct CustomResponseRequest {
     pub response_chan: GenericCallback<Option<CustomResponse>>,
     pub load_url: ServoUrl,
 }
@@ -1261,6 +1277,8 @@ impl CacheResponseMetadata {
 /// Metadata about a loaded resource, such as is obtained from HTTP headers.
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct Metadata {
+    /// Selected when fetching this navigation, before document scripts run.
+    pub controller: Option<ServiceWorkerController>,
     /// Final URL after redirects.
     pub final_url: ServoUrl,
     pub cache_response: Option<Box<CacheResponseMetadata>>,
@@ -1299,6 +1317,7 @@ impl Metadata {
     /// <https://fetch.spec.whatwg.org/#concept-response>
     pub fn default(url: ServoUrl) -> Self {
         Metadata {
+            controller: None,
             final_url: url,
             cache_response: None,
             location_url: None,

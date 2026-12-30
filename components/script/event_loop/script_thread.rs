@@ -3850,6 +3850,31 @@ impl ScriptThread {
         // Step 10. Set window's associated Document to document.
         window.init_document(&document);
 
+        // Bind before invoking any document scripts. A registration created
+        // later by this page must not implicitly claim its current client.
+        if let Some(controller) = metadata.controller.as_ref() {
+            let global = window.upcast::<GlobalScope>();
+            if global.is_secure_context()
+                && *global.origin().immutable() == controller.scope_url.origin()
+                && controller.script_url.origin() == controller.scope_url.origin()
+                && final_url
+                    .as_str()
+                    .starts_with(controller.scope_url.as_str())
+            {
+                let worker = global.get_serviceworker(
+                    cx,
+                    &controller.script_url,
+                    &controller.scope_url,
+                    controller.id,
+                );
+                worker.set_state(ServiceWorkerState::Activated);
+                window
+                    .Navigator(cx)
+                    .ServiceWorker(cx)
+                    .set_initial_controller(&worker);
+            }
+        }
+
         let window_proxy = window.window_proxy();
         if window_proxy.parent().is_some() {
             // https://html.spec.whatwg.org/multipage/#navigating-across-documents:delaying-load-events-mode-2

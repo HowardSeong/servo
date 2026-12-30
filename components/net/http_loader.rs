@@ -71,7 +71,7 @@ use profile_traits::trace_span;
 use rustc_hash::FxHashMap;
 use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
-use servo_base::generic_channel::GenericSharedMemory;
+use servo_base::generic_channel::{GenericCallback, GenericSender, GenericSharedMemory};
 use servo_base::id::HistoryStateId;
 use servo_config::pref;
 use servo_url::origin::Scheme;
@@ -136,6 +136,8 @@ pub enum HttpCacheEntryState {
 }
 
 pub struct HttpState {
+    pub sw_managers:
+        RwLock<FxHashMap<ImmutableOrigin, GenericSender<net_traits::CustomResponseMediator>>>,
     pub hsts_list: RwLock<HstsList>,
     pub cookie_jar: RwLock<CookieStorage>,
     pub http_cache: HttpCache,
@@ -171,6 +173,34 @@ impl HttpState {
                 size: self.cookie_jar.read().size_of(ops),
             },
         ]
+    }
+
+    /// Snapshot the controlling registration for this navigation. Do not
+    /// hold the manager table lock across IPC or wait on the script thread.
+    async fn navigation_controller(
+        &self,
+        request: &Request,
+    ) -> Option<net_traits::ServiceWorkerController> {
+        if request.mode != RequestMode::Navigate || !request.is_navigation_request() {
+            return None;
+        }
+        let load_url = request.current_url();
+        let manager = self.sw_managers.read().get(&load_url.origin())?.clone();
+        let (tx, rx) = oneshot::channel();
+        let mut tx = Some(tx);
+        let reply = GenericCallback::new(move |result| {
+            if let Some(tx) = tx.take() {
+                let _ = tx.send(result.ok().flatten());
+            }
+        })
+        .ok()?;
+        manager
+            .send(net_traits::CustomResponseMediator::MatchController { load_url, reply })
+            .ok()?;
+        tokio::time::timeout(Duration::from_secs(2), rx)
+            .await
+            .ok()?
+            .ok()?
     }
 
     async fn request_authentication(
@@ -952,7 +982,9 @@ pub(crate) async fn http_fetch(
     let mut response: Option<Response> = None;
 
     // Step 3. If request’s service-workers mode is "all", then
+    let mut controller = None;
     if request.service_workers_mode == ServiceWorkersMode::All {
+        controller = context.state.navigation_controller(request).await;
         // Note: Most of these steps can't be implemented and don't make sense to
         // implement until we have and implementation of "handle fetch" that is called
         // below.
@@ -1070,6 +1102,9 @@ pub(crate) async fn http_fetch(
 
     // response is guaranteed to be something by now
     let mut response = response.unwrap();
+
+    // The controller belongs to this navigation, never to a cached response.
+    response.controller = controller;
 
     // Step 5: If either request’s response tainting or response’s type is "opaque",
     // and the cross-origin resource policy check with request’s origin, request’s client,
