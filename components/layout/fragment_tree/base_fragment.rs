@@ -318,6 +318,8 @@ bitflags! {
         const IS_SELECT_ELEMENT = 1 << 16;
         const IS_FIELDSET = 1 << 17;
         const IS_LEGEND = 1 << 18;
+        /// SVG positioning rectangle for embedded CSS boxes.
+        const IS_SVG_FOREIGN_OBJECT = 1 << 19;
     }
 }
 

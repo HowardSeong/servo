@@ -33,6 +33,7 @@ use url::Url;
 use web_atoms::local_name;
 use webrender_api::ImageKey;
 
+mod foreign_object;
 use crate::SharedStyle;
 use crate::containing_block::{ConstraintSpace, ContainingBlock};
 use crate::context::{LayoutContext, LayoutImageCacheResult};
@@ -47,6 +48,7 @@ use crate::sizing::{
     ComputeInlineContentSizes, InlineContentSizesResult, LazySize, SizeConstraint,
 };
 use crate::style_ext::{AspectRatio, Clamp, ComputedValuesExt, LayoutStyle};
+use foreign_object::ForeignObject;
 
 #[derive(Debug, MallocSizeOf)]
 pub(crate) struct ReplacedContents {
@@ -161,6 +163,7 @@ pub(crate) enum ReplacedContentKind {
     SVGElement {
         vector_image: Option<VectorImage>,
         has_viewbox: bool,
+        foreign_objects: Vec<ForeignObject>,
     },
     Audio,
 }
@@ -326,6 +329,7 @@ impl ReplacedContents {
             ReplacedContentKind::SVGElement {
                 vector_image,
                 has_viewbox: svg_data.view_box_ratio.is_some(),
+                foreign_objects: ForeignObject::collect(node, context),
             },
             natural_size,
         )
@@ -659,64 +663,71 @@ impl ReplacedContents {
             ReplacedContentKind::SVGElement {
                 vector_image,
                 has_viewbox,
+                foreign_objects,
             } => {
-                let Some(vector_image) = vector_image else {
-                    return vec![];
-                };
-
-                if !has_viewbox {
-                    rect = PhysicalSize::new(
-                        vector_image
-                            .metadata
-                            .width
-                            .try_into()
-                            .map_or(MAX_AU, Au::from_px),
-                        vector_image
-                            .metadata
-                            .height
-                            .try_into()
-                            .map_or(MAX_AU, Au::from_px),
-                    )
-                    .into();
-                };
-
-                let scale = layout_context.style_context.device_pixel_ratio();
-                let raster_size = Size2D::new(
-                    rect.width().scale_by(scale.0).to_px(),
-                    rect.height().scale_by(scale.0).to_px(),
-                );
-
-                let tag = self.base_fragment_info.tag.unwrap();
-                layout_context
-                    .image_resolver
-                    .rasterize_vector_image(
-                        vector_image.id,
-                        raster_size,
-                        tag.node,
-                        vector_image.svg_id,
-                    )
-                    .and_then(|image| image.id)
-                    .map(|image_key| {
-                        FragmentAndLogicalRect::new(
-                            Fragment::Image(Arc::new(ImageFragment {
-                                base,
-                                style: style.clone().into(),
-                                selected_style: self.selected_style.clone(),
-                                highlight_colors: self.highlight_colors.clone(),
-                                clip,
-                                image_key: Some(image_key),
-                                showing_broken_image_icon: false,
-                                url: None,
-                                load_time: None,
-                                natural_width: self.natural_size.width,
-                                natural_height: self.natural_size.height,
-                                selected: self.selected.clone(),
-                            })),
-                            logical_rect(rect),
+                let mut fragments = Vec::new();
+                if let Some(vector_image) = vector_image {
+                    if !has_viewbox {
+                        rect = PhysicalSize::new(
+                            vector_image
+                                .metadata
+                                .width
+                                .try_into()
+                                .map_or(MAX_AU, Au::from_px),
+                            vector_image
+                                .metadata
+                                .height
+                                .try_into()
+                                .map_or(MAX_AU, Au::from_px),
                         )
-                    })
-                    .into_iter()
-                    .collect()
+                        .into();
+                    };
+
+                    let scale = layout_context.style_context.device_pixel_ratio();
+                    let raster_size = Size2D::new(
+                        rect.width().scale_by(scale.0).to_px(),
+                        rect.height().scale_by(scale.0).to_px(),
+                    );
+
+                    let tag = self.base_fragment_info.tag.unwrap();
+                    fragments.extend(
+                        layout_context
+                            .image_resolver
+                            .rasterize_vector_image(
+                                vector_image.id,
+                                raster_size,
+                                tag.node,
+                                vector_image.svg_id,
+                            )
+                            .and_then(|image| image.id)
+                            .map(|image_key| {
+                                FragmentAndLogicalRect::new(
+                                    Fragment::Image(Arc::new(ImageFragment {
+                                        base,
+                                        style: style.clone().into(),
+                                        selected_style: self.selected_style.clone(),
+                                        highlight_colors: self.highlight_colors.clone(),
+                                        clip,
+                                        image_key: Some(image_key),
+                                        showing_broken_image_icon: false,
+                                        url: None,
+                                        load_time: None,
+                                        natural_width: self.natural_size.width,
+                                        natural_height: self.natural_size.height,
+                                        selected: self.selected.clone(),
+                                    })),
+                                    logical_rect(rect),
+                                )
+                            })
+                            .into_iter(),
+                    );
+                }
+                for object in foreign_objects {
+                    if let Some((fragment, bounds)) = object.layout(layout_context, size) {
+                        fragments.push(FragmentAndLogicalRect::new(fragment, logical_rect(bounds)));
+                    }
+                }
+                fragments
             },
             ReplacedContentKind::Audio => vec![],
         }

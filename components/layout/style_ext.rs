@@ -983,6 +983,12 @@ impl ComputedValuesExt for ComputedValues {
         &self,
         fragment_flags: FragmentFlags,
     ) -> bool {
+        // SVG 2 makes the positioning rectangle the containing block for
+        // all CSS descendants, including fixed-position descendants.
+        if fragment_flags.contains(FragmentFlags::IS_SVG_FOREIGN_OBJECT) {
+            return true;
+        }
+
         // From <https://www.w3.org/TR/css-will-change/#valdef-will-change-custom-ident>:
         // > If any non-initial value of a property would cause the element to generate a
         // > containing block for fixed positioned elements, specifying that property in will-change
