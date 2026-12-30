@@ -1148,7 +1148,7 @@ impl KeyframeEffect {
         };
         let block = progress
             .filter(|_| !self.keyframes.borrow().is_empty())
-            .and_then(|progress| self.sample_properties(cx, &target, progress, order));
+            .and_then(|progress| self.sample_properties(cx, &target, Some(progress), order, false));
         target.set_animation_sample(
             cx.no_gc(),
             order,
@@ -1158,12 +1158,39 @@ impl KeyframeEffect {
         );
     }
 
+    pub(crate) fn commit_styles(&self, cx: &mut JSContext, order: u64) -> Fallible<()> {
+        use crate::dom::node::Node;
+        use crate::dom::types::{HTMLElement, SVGElement};
+        let Some(target) = self.target_element.get() else {
+            return Ok(());
+        };
+        if self.pseudo.borrow().is_some()
+            || !(target.is::<HTMLElement>() || target.is::<SVGElement>())
+        {
+            return Err(Error::NoModificationAllowed(None));
+        }
+        let node = target.upcast::<Node>();
+        if !node.is_connected()
+            || target.style(cx).is_none()
+            || !node.is_being_rendered_or_delegates_rendering(None)
+        {
+            return Err(Error::InvalidState(None));
+        }
+
+        let progress = self.animationeffect.commit_progress();
+        if let Some(block) = self.sample_properties(cx, &target, progress, order, true) {
+            crate::dom::cssstyledeclaration::CSSStyleOwner::commit_animation(cx, &target, &block);
+        }
+        Ok(())
+    }
+
     fn sample_properties(
         &self,
         cx: &mut JSContext,
         target: &Element,
-        progress: f64,
+        progress: Option<f64>,
         order: u64,
+        committing: bool,
     ) -> Option<PropertyDeclarationBlock> {
         use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
         use crate::dom::node::Node;
@@ -1178,7 +1205,8 @@ impl KeyframeEffect {
         use style::values::generics::easing::BeforeFlag;
 
         let range = self.keyframe_range(cx);
-        let needs_underlying = self.Composite() != CompositeOperation::Replace
+        let needs_underlying = committing
+            || self.Composite() != CompositeOperation::Replace
             || self.keyframes.borrow().iter().any(|frame| {
                 matches!(
                     frame.composite,
@@ -1201,6 +1229,17 @@ impl KeyframeEffect {
             target.underlying_animation_style(stylist, &base, parent.as_deref(), order)
         } else {
             base
+        };
+        // Outside the active interval, the value to commit still includes lower
+        // effects. The same underlying style supplies missing keyframe endpoints.
+        let Some(progress) = progress else {
+            let mut block = PropertyDeclarationBlock::new();
+            for id in self.animated_properties(base.writing_mode) {
+                if let Some(value) = AnimationValue::from_computed_values(id.as_borrowed(), &base) {
+                    block.push(value.uncompute(), Importance::Normal);
+                }
+            }
+            return (!block.is_empty()).then_some(block);
         };
         let device = stylist.device();
         let builder =
@@ -1255,6 +1294,9 @@ impl KeyframeEffect {
                 }
             }
         }
+        // Release the stylist before asking layout for a transform reference box.
+        drop(context);
+        drop(layout);
         let mut result = PropertyDeclarationBlock::new();
         for track in tracks {
             let mut points: Vec<_> = track
@@ -1313,7 +1355,7 @@ impl KeyframeEffect {
                         .calculate_output(distance, BeforeFlag::Unset, 1e-7);
                 }
             }
-            let value = from
+            let mut value = from
                 .animate(to, Procedure::Interpolate { progress: distance })
                 .unwrap_or_else(|()| {
                     if distance < 0.5 {
@@ -1322,8 +1364,87 @@ impl KeyframeEffect {
                         to.clone()
                     }
                 });
-            result.push(value.uncompute(), Importance::Normal);
+            if let AnimationValue::Transform(transform) = &mut value {
+                self.resolve_matrix_operations(target, transform);
+            }
+            let declaration = value.uncompute();
+            let declaration = if committing {
+                declaration.to_physical(base.writing_mode)
+            } else {
+                declaration
+            };
+            result.push(declaration, Importance::Normal);
         }
         (!result.is_empty()).then_some(result)
+    }
+
+    /// Stylo defers mismatched transforms that need percentage resolution.
+    /// Resolve just the deferred suffix, preserving matching transform functions.
+    fn resolve_matrix_operations(
+        &self,
+        target: &Element,
+        transform: &mut style::values::computed::transform::Transform,
+    ) {
+        use crate::dom::node::{Node, NodeTraits};
+        use layout_api::BoxAreaType;
+        use style::values::animated::{Animate, Procedure};
+        use style::values::computed::transform::{Matrix3D, TransformOperation};
+        use style::values::generics::transform::TransformOperation::{
+            AccumulateMatrix, InterpolateMatrix,
+        };
+        let mut reference = None;
+        for operation in transform.0.iter_mut() {
+            let (from_list, to_list, procedure) = match operation {
+                InterpolateMatrix {
+                    from_list,
+                    to_list,
+                    progress,
+                } => (
+                    from_list,
+                    to_list,
+                    Procedure::Interpolate {
+                        progress: progress.0 as f64,
+                    },
+                ),
+                AccumulateMatrix {
+                    from_list,
+                    to_list,
+                    count,
+                } => (
+                    from_list,
+                    to_list,
+                    Procedure::Accumulate {
+                        count: *count as u64,
+                    },
+                ),
+                _ => continue,
+            };
+            let rect = reference.get_or_insert_with(|| {
+                let window = target.owner_window();
+                let node = target.upcast::<Node>();
+                let rect = window.box_area_query_without_reflow(node, BoxAreaType::Border, true)?;
+                Some(euclid::default::Rect::new(
+                    euclid::default::Point2D::zero(),
+                    euclid::default::Size2D::new(rect.size.width.into(), rect.size.height.into()),
+                ))
+            });
+            let (Ok((from, from_3d)), Ok((to, to_3d))) = (
+                from_list.to_transform_3d_matrix(rect.as_ref()),
+                to_list.to_transform_3d_matrix(rect.as_ref()),
+            ) else {
+                continue;
+            };
+            let Ok(matrix) = Matrix3D::from(from).animate(&Matrix3D::from(to), procedure) else {
+                continue;
+            };
+            *operation = if !from_3d
+                && !to_3d
+                && let Ok(planar) = matrix.into_2d()
+            {
+                TransformOperation::Matrix(planar)
+            } else {
+                TransformOperation::Matrix3D(matrix)
+            };
+        }
     }
 }

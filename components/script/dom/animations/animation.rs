@@ -942,6 +942,17 @@ impl AnimationMethods<crate::DomTypeHolder> for Animation {
         self.replace_state.get()
     }
 
+    /// <https://drafts.csswg.org/web-animations-1/#dom-animation-commitstyles>
+    fn CommitStyles(&self, cx: &mut JSContext) -> Fallible<()> {
+        if let Some(effect) = self.GetEffect()
+            && let Some(frames) = effect.downcast::<KeyframeEffect>()
+        {
+            self.sample_clock(cx);
+            frames.commit_styles(cx, self.order())?;
+        }
+        Ok(())
+    }
+
     fn Persist(&self, cx: &mut JSContext) {
         self.replace_state.set(AnimationReplaceState::Persisted);
         self.resample(cx);

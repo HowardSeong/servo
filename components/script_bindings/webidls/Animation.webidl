@@ -33,8 +33,8 @@ interface Animation : EventTarget {
   undefined updatePlaybackRate(double playbackRate);
   [Throws] undefined reverse();
   undefined persist();
-  // [CEReactions]
-  // undefined commitStyles();
+  [CEReactions, Throws]
+  undefined commitStyles();
 };
 
 enum AnimationReplaceState { "active", "removed", "persisted" };

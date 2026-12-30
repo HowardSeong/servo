@@ -108,9 +108,9 @@ impl SpecifiedTimingProperties {
         (*self.start_delay + self.active_duration() + *self.end_delay).max(0.)
     }
     // https://drafts.csswg.org/web-animations-1/#calculating-the-active-time
-    fn sample(&self, time: f64, animation: &Animation) -> Option<(f64, Finite<f64>)> {
+    fn sample(&self, time: f64, animation: &Animation, commit: bool) -> Option<(f64, Finite<f64>)> {
         let backwards = animation.effective_rate() < 0.;
-        let inclusive = animation.at_scroll_endpoint();
+        let inclusive = commit || animation.at_scroll_endpoint();
         let duration = self.iteration_duration.computed_value();
         let active = self.active_duration();
         let delay = *self.start_delay;
@@ -288,11 +288,18 @@ impl AnimationEffect {
     }
 
     // Sampling a frame must not allocate the typed JavaScript timing dictionary.
+    pub(crate) fn commit_progress(&self) -> Option<f64> {
+        let animation = self.animation.get()?;
+        self.resolved_timing()
+            .sample(animation.local_time()?, &animation, true)
+            .map(|(_, progress)| *progress)
+    }
+
     pub(crate) fn sample_progress(&self) -> Option<f64> {
         let animation = self.animation.get()?;
         let time = animation.local_time()?;
         self.resolved_timing()
-            .sample(time, &animation)
+            .sample(time, &animation, false)
             .map(|(_, progress)| *progress)
     }
 
@@ -528,7 +535,7 @@ impl AnimationEffectMethods<crate::DomTypeHolder> for AnimationEffect {
             .and_then(|animation| animation.local_time())
             .and_then(Finite::new);
         let sample = local_time.and_then(|time| {
-            specified_timing_properties.sample(*time, self.animation.get().as_deref()?)
+            specified_timing_properties.sample(*time, self.animation.get().as_deref()?, false)
         });
         let end = specified_timing_properties.end_time();
         let active = specified_timing_properties.active_duration();

@@ -77,6 +77,26 @@ pub(crate) enum CSSPropertyDeclarationBlockRef<'a> {
 }
 
 impl CSSStyleOwner {
+    /// Apply all animated longhands in one mutation, preserving unrelated
+    /// declarations and avoiding notifications when the style is unchanged.
+    pub(crate) fn commit_animation(
+        cx: &mut JSContext,
+        target: &Element,
+        sample: &PropertyDeclarationBlock,
+    ) {
+        Self::Element(Dom::from_ref(target)).mutate_associated_block(cx, |block, changed| {
+            *changed = false;
+            for declaration in sample.declarations() {
+                let mut source = SourcePropertyDeclaration::with_one(declaration.clone());
+                let mut updates = Default::default();
+                if block.prepare_for_update(&source, Importance::Normal, &mut updates) {
+                    block.update(source.drain(), Importance::Normal, &mut updates);
+                    *changed = true;
+                }
+            }
+        });
+    }
+
     // Mutate the declaration block associated to this style owner, and
     // optionally indicate if it has changed (assumed to be true).
     fn mutate_associated_block<F, R>(&self, cx: &mut JSContext, f: F) -> R
