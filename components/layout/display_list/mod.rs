@@ -1194,10 +1194,6 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
     ) {
         fragment.base.visit_fragment(self);
 
-        let style = fragment.style();
-        if style.get_inherited_box().visibility != Visibility::Visible {
-            return;
-        }
         Fragment::build_display_list_for_text_fragment(fragment, self, state, &line_box_rect);
     }
 
@@ -1351,6 +1347,9 @@ impl Fragment {
         line_box_rect: &PhysicalRect<Au>,
     ) {
         let parent_style = fragment.style();
+        if parent_style.get_inherited_box().visibility != Visibility::Visible {
+            return;
+        }
         let typographic_mode = parent_style.typographic_mode();
         let metrics = fragment.font.metrics(typographic_mode);
         let rect = fragment.base.rect().translate(state.origin.to_vector());
@@ -1393,7 +1392,6 @@ impl Fragment {
                 Vector2D::new(fragment.font.vertical_baselines().alphabetic, Au::zero());
         };
 
-        let parent_style = fragment.style();
         if parent_style.participates_in_hit_testing(fragment.base.flags) {
             builder.push_hit_test(
                 state,
@@ -1440,7 +1438,6 @@ impl Fragment {
         let glyph_bounds = rect
             .inflate(inflation.x.abs(), inflation.y.abs())
             .to_webrender();
-        let parent_style = fragment.style();
         let common = builder.common_properties(state, glyph_bounds, &parent_style);
 
         // Shadows. According to CSS-BACKGROUNDS, text shadows render in *reverse* order (front to
@@ -1461,19 +1458,21 @@ impl Fragment {
             );
         }
 
-        for decoration in [
-            TextDecorationLine::UNDERLINE,
-            TextDecorationLine::SPELLING_ERROR,
-            TextDecorationLine::GRAMMAR_ERROR,
-            TextDecorationLine::OVERLINE,
-        ] {
-            fragment.build_text_decoration_line(
-                state,
-                builder,
-                &text_run_baseline,
-                metrics,
-                decoration,
-            );
+        if !state.text_decorations.lines().is_empty() {
+            for decoration in [
+                TextDecorationLine::UNDERLINE,
+                TextDecorationLine::SPELLING_ERROR,
+                TextDecorationLine::GRAMMAR_ERROR,
+                TextDecorationLine::OVERLINE,
+            ] {
+                fragment.build_text_decoration_line(
+                    state,
+                    builder,
+                    &text_run_baseline,
+                    metrics,
+                    decoration,
+                );
+            }
         }
 
         // For glyphs, we use `-webkit-text-fill-color` resolved against `color`, rather than `color` directly.
@@ -1576,13 +1575,15 @@ impl Fragment {
             }
         }
 
-        fragment.build_text_decoration_line(
-            state,
-            builder,
-            &text_run_baseline,
-            metrics,
-            TextDecorationLine::LINE_THROUGH,
-        );
+        if !state.text_decorations.lines().is_empty() {
+            fragment.build_text_decoration_line(
+                state,
+                builder,
+                &text_run_baseline,
+                metrics,
+                TextDecorationLine::LINE_THROUGH,
+            );
+        }
 
         if !shadows.0.is_empty() {
             builder.wr().pop_all_shadows();
@@ -2994,10 +2995,6 @@ impl TextFragment {
         font_metrics: &FontMetrics,
         text_decoration_line: TextDecorationLine,
     ) {
-        if state.text_decorations.0.is_empty() {
-            return;
-        }
-
         let style = self.style();
         let font_size = style.get_font().font_size;
         let dppx = builder.device_pixel_ratio.get();
@@ -3024,7 +3021,7 @@ impl TextFragment {
             }
         };
 
-        for text_decoration in state.text_decorations.0.iter() {
+        for text_decoration in state.text_decorations.lines() {
             if !text_decoration.line.contains(text_decoration_line) {
                 continue;
             }

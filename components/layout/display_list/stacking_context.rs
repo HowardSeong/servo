@@ -405,32 +405,34 @@ pub(crate) struct FragmentTextDecoration {
 
 #[derive(Clone, Default, MallocSizeOf, Debug)]
 pub(crate) struct FragmentTextDecorations(
-    #[conditional_malloc_size_of] pub Rc<Vec<FragmentTextDecoration>>,
+    #[conditional_malloc_size_of] Option<Rc<Vec<FragmentTextDecoration>>>,
 );
 
 impl FragmentTextDecorations {
-    pub(crate) fn for_child(&self, child: &BoxFragmentWithStyle) -> Self {
-        // Text decorations are not propagated to atomic inline-level descendants.
-        // From https://drafts.csswg.org/css2/#lining-striking-props:
-        //
-        // > Note that text decorations are not propagated to floating and absolutely
-        // > positioned descendants, nor to the contents of atomic inline-level descendants
-        // > such as inline blocks and inline tables.
-        //
-        // Also do not propagate text decorations to outside list markers or replaced content.
-        let mut propagated_text_decorations = self.clone();
-        if child.is_atomic_inline_level() ||
-            child.base.flags.intersects(
-                FragmentFlags::IS_OUTSIDE_LIST_ITEM_MARKER | FragmentFlags::IS_REPLACED,
-            )
-        {
-            propagated_text_decorations = Default::default();
-        }
+    pub(crate) fn lines(&self) -> &[FragmentTextDecoration] {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
 
+    pub(crate) fn for_child(&self, child: &BoxFragmentWithStyle) -> Self {
         let style = child.style();
         let line = style.get_text_decoration_line();
         if line.is_empty() {
-            return propagated_text_decorations;
+            // The undecorated path needs neither a
+            // reference count nor an allocation, including on inline blocks.
+            if self.0.is_none() {
+                return Self::default();
+            }
+
+            // CSS2 16.3.1: decorations do not propagate into atomic inlines.
+            // Also stop at outside list markers and replaced content.
+            if child.is_atomic_inline_level() ||
+                child.base.flags.intersects(
+                    FragmentFlags::IS_OUTSIDE_LIST_ITEM_MARKER | FragmentFlags::IS_REPLACED,
+                )
+            {
+                return Self::default();
+            }
+            return self.clone();
         }
         let new_text_decoration = FragmentTextDecoration {
             line: *line,
@@ -443,9 +445,9 @@ impl FragmentTextDecorations {
             }),
         };
 
-        let mut new_vector = (*self.0).clone();
+        let mut new_vector = self.lines().to_vec();
         new_vector.push(new_text_decoration);
-        Self(Rc::new(new_vector))
+        Self(Some(Rc::new(new_vector)))
     }
 }
 
