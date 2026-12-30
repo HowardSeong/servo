@@ -211,6 +211,10 @@ impl AudioRenderThread {
         let mut needs_listener = false;
         let mut is_dest = false;
         let node: Box<dyn AudioNodeEngine> = match node_type {
+            AudioNodeInit::AudioWorkletNode(options) => {
+                is_dest = options.output_channels.is_empty();
+                Box::new(crate::audio_worklet_node::AudioWorkletNode::new(options, ch))
+            },
             AudioNodeInit::AnalyserNode(sender) => Box::new(AnalyserNode::new(sender, ch)),
             AudioNodeInit::AudioBufferSourceNode(options) => {
                 Box::new(AudioBufferSourceNode::new(options, ch))

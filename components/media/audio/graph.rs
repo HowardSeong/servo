@@ -462,7 +462,11 @@ impl AudioGraph {
 
                 for (i, mut blocks) in blocks.drain(..).enumerate() {
                     if blocks.is_empty() {
-                        if mode == ChannelCountMode::Explicit {
+                        if curr.node_type() == AudioNodeType::AudioWorkletNode {
+                            // Worklet inputs distinguish disconnection ([]) from a
+                            // connected channel carrying a silent render quantum.
+                            chunk.blocks[i] = Block::empty();
+                        } else if mode == ChannelCountMode::Explicit {
                             // It's silence, but mix it anyway
                             chunk.blocks[i].mix(count, interpretation);
                         }
