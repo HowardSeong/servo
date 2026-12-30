@@ -418,19 +418,20 @@ impl ServiceWorkerManager {
             CustomResponseMediator::Fetch(mediator) => mediator,
         };
         if serviceworker_enabled()
-            && let Some(scope) = self.get_matching_scope(&mediator.load_url)
+            && let Some(scope) = self.get_matching_scope(&mediator.request.url.url())
             && let Some(registration) = self.registrations.get(&scope)
             && let Some(ref worker) = registration.active_worker
+            && worker.id == mediator.controller
+            && worker.state == ServiceWorkerState::Activated
         {
-            if worker
-                .send_message(ServiceWorkerScriptMsg::Response(mediator))
-                .is_err()
+            if let Err(SendError(ServiceWorkerScriptMsg::Response(request))) =
+                worker.send_message(ServiceWorkerScriptMsg::Response(mediator))
             {
-                warn!("Failed to forward response to service worker");
+                let _ = request.response_chan.send(Err(()));
             }
             return true;
         }
-        let _ = mediator.response_chan.send(None);
+        let _ = mediator.response_chan.send(Ok(None));
         true
     }
 

@@ -16,7 +16,7 @@ interface ServiceWorkerGlobalScope : WorkerGlobalScope {
 
   attribute EventHandler oninstall;
   attribute EventHandler onactivate;
-  //attribute EventHandler onfetch;
+  attribute EventHandler onfetch;
 
   // event
   attribute EventHandler onmessage; // event.source of the message events is Client object

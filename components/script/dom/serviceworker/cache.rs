@@ -658,7 +658,7 @@ impl Cache {
         // and a new associated Headers object whose guard is "immutable" to requestList.
         let request_list: Vec<_> = requests
             .into_iter()
-            .map(|request| Request::from_cache(cx, &global, request))
+            .map(|request| Request::from_immutable_request(cx, &global, request))
             .collect();
 
         // Step 5.4.3: Resolve promise with a frozen array created from requestList, in realm.

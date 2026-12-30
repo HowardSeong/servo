@@ -97,20 +97,12 @@ pub struct CustomResponse {
         serialize_with = "::hyper_serde::serialize"
     )]
     pub headers: HeaderMap,
-    #[serde(
-        deserialize_with = "::hyper_serde::deserialize",
-        serialize_with = "::hyper_serde::serialize"
-    )]
-    pub raw_status: (StatusCode, String),
+    pub raw_status: HttpStatus,
     pub body: Vec<u8>,
 }
 
 impl CustomResponse {
-    pub fn new(
-        headers: HeaderMap,
-        raw_status: (StatusCode, String),
-        body: Vec<u8>,
-    ) -> CustomResponse {
+    pub fn new(headers: HeaderMap, raw_status: HttpStatus, body: Vec<u8>) -> CustomResponse {
         CustomResponse {
             headers,
             raw_status,
@@ -137,8 +129,9 @@ pub enum CustomResponseMediator {
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct CustomResponseRequest {
-    pub response_chan: GenericCallback<Option<CustomResponse>>,
-    pub load_url: ServoUrl,
+    pub response_chan: GenericCallback<Result<Option<CustomResponse>, ()>>,
+    pub controller: ServiceWorkerId,
+    pub request: Box<RequestBuilder>,
 }
 
 /// [Policies](https://w3c.github.io/webappsec-referrer-policy/#referrer-policy-states)

@@ -623,7 +623,7 @@ impl Request {
     }
 
     /// <https://w3c.github.io/ServiceWorker/#cache-keys>
-    pub(crate) fn from_cache(
+    pub(crate) fn from_immutable_request(
         cx: &mut JSContext,
         global: &GlobalScope,
         request: RequestBuilder,
