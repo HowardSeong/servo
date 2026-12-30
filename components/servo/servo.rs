@@ -348,25 +348,29 @@ impl ServoInner {
         }
     }
 
+    fn drain_paint_messages(&self) {
+        let paint = self.paint.borrow();
+        let mut messages = Vec::new();
+        while let Ok(message) = paint.receiver().try_recv() {
+            match message {
+                Ok(message) => messages.push(message),
+                Err(error) => {
+                    warn!("Router deserialization error: {error}. Ignoring this PaintMessage.")
+                },
+            }
+        }
+        if !messages.is_empty() {
+            paint.handle_messages(messages);
+        }
+    }
+
     #[servo_tracing::instrument(level = "debug", skip_all)]
     fn spin_event_loop(&self) -> bool {
         if self.shutdown_state.get() == ShutdownState::FinishedShuttingDown {
             return false;
         }
 
-        {
-            let paint = self.paint.borrow();
-            let mut messages = Vec::new();
-            while let Ok(message) = paint.receiver().try_recv() {
-                match message {
-                    Ok(message) => messages.push(message),
-                    Err(error) => {
-                        warn!("Router deserialization error: {error}. Ignoring this PaintMessage.")
-                    },
-                }
-            }
-            paint.handle_messages(messages);
-        }
+        self.drain_paint_messages();
 
         let mut selector = EmbedderMessageSelector::new(
             &self.embedder_receiver,
@@ -634,6 +638,10 @@ impl ServoInner {
                 }
             },
             EmbedderMsg::InputEventsHandled(webview_id, event_outcomes) => {
+                // Script can publish a display list between the initial paint
+                // drain and this acknowledgement on the embedder channel.
+                // Install its scroll tree before applying the default action.
+                self.drain_paint_messages();
                 let webview = self.get_webview_handle(webview_id);
                 for InputEventOutcome {
                     id: input_event_id,
