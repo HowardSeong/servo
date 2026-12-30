@@ -148,9 +148,10 @@ impl Drop for ServiceWorkerRegistration {
 /// <https://w3c.github.io/ServiceWorker/#service-worker-registration-concept>
 struct ServiceWorkerRegistration {
     /// A restored active worker starts only when an event needs it.
-    dormant: Option<(ScopeThings, Vec<u8>)>,
+    dormant: Option<(ScopeThings, InstalledScript)>,
     /// Validated main script, kept until activation settles.
     installing_source: Option<Vec<u8>>,
+    imports: Vec<storage_traits::worker_registry::ImportedScript>,
     /// A unique identifer.
     id: ServiceWorkerRegistrationId,
     /// <https://w3c.github.io/ServiceWorker/#dfn-active-worker>
@@ -185,6 +186,7 @@ impl ServiceWorkerRegistration {
         ServiceWorkerRegistration {
             dormant: None,
             installing_source: None,
+            imports: Vec::new(),
             id: ServiceWorkerRegistrationId::new(),
             active_worker: None,
             waiting_worker: None,
@@ -415,13 +417,14 @@ impl ServiceWorkerManager {
             let mut registration = ServiceWorkerRegistration::new();
             registration.active_worker = Some(ServiceWorker {
                 id: ServiceWorkerId::new(),
-                script_url: record.url,
+                script_url: record.url.clone(),
                 sender: None,
                 is_private: false,
                 state: ServiceWorkerState::Activated,
             });
-            registration.dormant = Some((things, record.source));
-            self.registrations.insert(record.scope, registration);
+            let scope = record.scope.clone();
+            registration.dormant = Some((things, record));
+            self.registrations.insert(scope, registration);
         }
     }
 
@@ -622,8 +625,8 @@ impl ServiceWorkerManager {
             ServiceWorkerMsg::ScriptEvaluated(scope, id, result) => {
                 self.finish_startup(scope, id, result);
             },
-            ServiceWorkerMsg::InstallSettled(scope, id, failed) => {
-                self.install_settled(scope, id, failed);
+            ServiceWorkerMsg::InstallSettled(scope, id, failed, imports) => {
+                self.install_settled(scope, id, failed, imports);
             },
             ServiceWorkerMsg::ActivationSettled(scope, id) => {
                 if let Some(registration) = self.registrations.get_mut(&scope)
@@ -636,6 +639,7 @@ impl ServiceWorkerManager {
                     {
                         let record = InstalledScript {
                             scope: scope.clone(),
+                            imports: std::mem::take(&mut registration.imports),
                             url: worker.script_url.clone(),
                             source,
                         };
@@ -1089,11 +1093,17 @@ impl ServiceWorkerManager {
             .send_message(ServiceWorkerScriptMsg::InstallEvent)
             .is_err()
         {
-            self.install_settled(job.scope_url, new_worker.id, true);
+            self.install_settled(job.scope_url, new_worker.id, true, Vec::new());
         }
     }
 
-    fn install_settled(&mut self, scope: ServoUrl, id: ServiceWorkerId, failed: bool) {
+    fn install_settled(
+        &mut self,
+        scope: ServoUrl,
+        id: ServiceWorkerId,
+        failed: bool,
+        imports: Vec<storage_traits::worker_registry::ImportedScript>,
+    ) {
         let Some(registration) = self.registrations.get_mut(&scope) else {
             return;
         };
@@ -1118,6 +1128,7 @@ impl ServiceWorkerManager {
             return;
         }
 
+        registration.imports = imports;
         // Step 19: Run the Update Worker State algorithm
         // passing registration’s waiting worker and "installed" as the arguments.
         // Note: running here so the worker passed to the registration below is in the right state.
@@ -1294,7 +1305,7 @@ fn update_serviceworker(
     font_context: Arc<FontContext>,
     image_cache: Arc<dyn ImageCache>,
     worker_id: ServiceWorkerId,
-    installed_source: Option<Vec<u8>>,
+    installed_source: Option<InstalledScript>,
 ) -> (
     ServiceWorker,
     JoinHandle<()>,

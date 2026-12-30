@@ -9,11 +9,20 @@ use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{GenericCallback, GenericSender};
 use servo_url::{ImmutableOrigin, ServoUrl};
 
+#[derive(Clone, Debug, Deserialize, Serialize, malloc_size_of_derive::MallocSizeOf)]
+pub struct ImportedScript {
+    pub request_url: ServoUrl,
+    pub response_url: ServoUrl,
+    pub bytes: Vec<u8>,
+    pub muted_errors: bool,
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct InstalledScript {
     pub scope: ServoUrl,
     pub url: ServoUrl,
     pub source: Vec<u8>,
+    pub imports: Vec<ImportedScript>,
 }
 
 #[derive(Deserialize, Serialize)]

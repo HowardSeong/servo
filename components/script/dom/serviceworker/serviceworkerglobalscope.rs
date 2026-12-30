@@ -238,6 +238,11 @@ pub(crate) struct ServiceWorkerGlobalScope {
 
     /// <https://cookiestore.spec.whatwg.org/#globals>
     cookie_store: MutNullableDom<CookieStore>,
+    /// Classic script resource map, keyed by the URL before redirects.
+    #[no_trace]
+    imports:
+        script_bindings::cell::DomRefCell<Vec<storage_traits::worker_registry::ImportedScript>>,
+    imports_frozen: std::cell::Cell<bool>,
     clients: MutNullableDom<super::clients::Clients>,
 }
 
@@ -333,6 +338,8 @@ impl ServiceWorkerGlobalScope {
             registration_id,
             image_cache,
             cookie_store: Default::default(),
+            imports: Default::default(),
+            imports_frozen: Default::default(),
             clients: Default::default(),
         }
     }
@@ -408,7 +415,7 @@ impl ServiceWorkerGlobalScope {
         font_context: Arc<FontContext>,
         image_cache: Arc<dyn ImageCache>,
         worker_id: ServiceWorkerId,
-        installed_source: Option<Vec<u8>>,
+        installed_source: Option<storage_traits::worker_registry::InstalledScript>,
     ) -> JoinHandle<()> {
         let ScopeThings {
             script_url,
@@ -545,8 +552,10 @@ impl ServiceWorkerGlobalScope {
                     ));
                 };
                 let restoring = installed_source.is_some();
-                let loaded = if let Some(bytes) = installed_source {
-                    Ok((script_url, bytes))
+                let loaded = if let Some(record) = installed_source {
+                    *service_worker_global_scope.imports.borrow_mut() = record.imports;
+                    service_worker_global_scope.imports_frozen.set(true);
+                    Ok((script_url, record.source))
                 } else {
                     load_whole_resource(
                         request,
@@ -740,10 +749,41 @@ impl ServiceWorkerGlobalScope {
         event.wait_for_extensions(LifecycleEvent::Activate);
     }
 
+    pub(crate) fn lookup_import(
+        &self,
+        url: &ServoUrl,
+    ) -> Result<
+        Option<storage_traits::worker_registry::ImportedScript>,
+        crate::dom::bindings::error::Error,
+    > {
+        if let Some(script) = self
+            .imports
+            .borrow()
+            .iter()
+            .find(|script| script.request_url == *url)
+        {
+            return Ok(Some(script.clone()));
+        }
+        if self.imports_frozen.get() {
+            return Err(crate::dom::bindings::error::Error::Network(None));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn remember_import(&self, script: storage_traits::worker_registry::ImportedScript) {
+        self.imports.borrow_mut().push(script);
+    }
+
     pub(crate) fn lifecycle_settled(&self, event: LifecycleEvent, failed: bool) {
         let message = match event {
             LifecycleEvent::Install => {
-                ServiceWorkerMsg::InstallSettled(self.scope_url(), self.worker_id, failed)
+                self.imports_frozen.set(true);
+                ServiceWorkerMsg::InstallSettled(
+                    self.scope_url(),
+                    self.worker_id,
+                    failed,
+                    self.imports.borrow().clone(),
+                )
             },
             LifecycleEvent::Activate => {
                 ServiceWorkerMsg::ActivationSettled(self.scope_url(), self.worker_id)

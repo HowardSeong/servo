@@ -9,8 +9,9 @@ use std::sync::mpsc;
 use storage_traits::worker_registry::{InstalledScript, Operation, Registry};
 
 fn read(db: &Connection, origin: &ImmutableOrigin) -> rusqlite::Result<Vec<InstalledScript>> {
-    let mut query =
-        db.prepare("SELECT scope,url,source FROM registrations WHERE origin=? ORDER BY rowid")?;
+    let mut query = db.prepare(
+        "SELECT scope,url,source,imports FROM registrations WHERE origin=? ORDER BY rowid",
+    )?;
     let mut rows = query.query([origin.ascii_serialization().as_ref()])?;
     let mut scripts = vec![];
     while let Some(row) = rows.next()? {
@@ -21,10 +22,15 @@ fn read(db: &Connection, origin: &ImmutableOrigin) -> rusqlite::Result<Vec<Insta
             continue;
         };
         if scope.origin() == *origin && url.origin() == *origin {
+            let Ok(imports) = postcard::from_bytes(row.get_ref(3)?.as_blob()?) else {
+                log::error!("Could not read installed script resource map");
+                continue;
+            };
             scripts.push(InstalledScript {
                 scope,
                 url,
                 source: row.get(2)?,
+                imports,
             });
         }
     }
@@ -40,6 +46,18 @@ fn open(directory: &DataDirectory) -> Result<Registry, Box<dyn std::error::Error
         origin TEXT NOT NULL, scope TEXT NOT NULL, url TEXT NOT NULL, source BLOB NOT NULL,
         PRIMARY KEY(origin,scope))",
     )?;
+    // Older profiles have just the main script. An empty postcard sequence
+    // preserves those registrations without rewriting their code.
+    if db.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('registrations') WHERE name='imports'",
+        [],
+        |row| row.get::<_, i64>(0),
+    )? == 0
+    {
+        db.execute_batch(
+            "ALTER TABLE registrations ADD COLUMN imports BLOB NOT NULL DEFAULT X'00'",
+        )?;
+    }
     let mut origins = std::collections::HashSet::new();
     {
         let mut statement = db.prepare("SELECT DISTINCT origin FROM registrations")?;
@@ -62,11 +80,17 @@ fn open(directory: &DataDirectory) -> Result<Registry, Box<dyn std::error::Error
                     let _ = reply.send(scripts);
                 },
                 Operation::Save(script, reply) => {
-                    let saved = script.url.origin() == origin && script.scope.origin() == origin &&
-                        matches!(script.url.scheme(), "http" | "https") && origin.is_potentially_trustworthy() &&
-                        db.execute("INSERT INTO registrations(origin,scope,url,source) VALUES (?,?,?,?)
-                            ON CONFLICT(origin,scope) DO UPDATE SET url=excluded.url,source=excluded.source",
-                            params![key.as_ref(),script.scope.as_str(),script.url.as_str(),script.source]).is_ok();
+                    let saved = script.url.origin() == origin
+                        && script.scope.origin() == origin
+                        && matches!(script.url.scheme(), "http" | "https")
+                        && origin.is_potentially_trustworthy()
+                        && postcard::to_stdvec(&script.imports).is_ok_and(|imports| {
+                            db.execute(
+                                "INSERT INTO registrations(origin,scope,url,source,imports) VALUES (?,?,?,?,?)
+                                ON CONFLICT(origin,scope) DO UPDATE SET url=excluded.url,source=excluded.source,imports=excluded.imports",
+                                params![key.as_ref(),script.scope.as_str(),script.url.as_str(),script.source,imports],
+                            ).is_ok()
+                        });
                     let _ = reply.send(saved);
                 },
                 Operation::Remove(scope, reply) => {

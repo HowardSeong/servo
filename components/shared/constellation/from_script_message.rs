@@ -393,7 +393,12 @@ pub enum ServiceWorkerMsg {
     HandleAlgorithm(ServiceWorkerAlgorithm),
     /// The initial script has been fetched, validated and evaluated.
     ScriptEvaluated(ServoUrl, ServiceWorkerId, Result<Vec<u8>, JobError>),
-    InstallSettled(ServoUrl, ServiceWorkerId, bool),
+    InstallSettled(
+        ServoUrl,
+        ServiceWorkerId,
+        bool,
+        Vec<storage_traits::worker_registry::ImportedScript>,
+    ),
     ActivationSettled(ServoUrl, ServiceWorkerId),
     FinishInstall(ServiceWorkerId),
     SetNetworkOnlineState(bool),
