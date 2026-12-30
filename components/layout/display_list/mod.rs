@@ -583,7 +583,7 @@ impl DisplayListBuilder<'_> {
                         &fragment.with_style(),
                         stacking_context.containing_block_origin,
                     ).border_rect;
-                    mask = Some(wr::ImageMask { image, rect });
+                    mask = Some((image, rect));
                     stacking_context_flags.insert(StackingContextFlags::FORCED_ISOLATION);
                 }
                 if mask.is_none() && !is_blend_container &&
@@ -633,8 +633,23 @@ impl DisplayListBuilder<'_> {
         };
         let spatial_id = self.spatial_id(stacking_context.scroll_tree_node_id);
 
-        let clip_chain_id = if let Some(mask) = mask {
-            let id = self.wr().define_clip_image_mask(spatial_id, mask, &[], wr::FillRule::Nonzero);
+        let clip_chain_id = if let Some((mask, rect)) = mask {
+            use crate::fragment_tree::SvgMask;
+            let id = match mask {
+                SvgMask::Image(image) => self.wr().define_clip_image_mask(
+                    spatial_id, wr::ImageMask { image, rect }, &[], wr::FillRule::Nonzero,
+                ),
+                SvgMask::RoundRect { bounds: [x,y,w,h], radius: [rx,ry] } => {
+                    let start = rect.min.add_size(&LayoutSize::new(x,y));
+                    let rect = LayoutRect::from_origin_and_size(start, LayoutSize::new(w,h));
+                    let radius = LayoutSize::new(rx,ry);
+                    self.wr().define_clip_rounded_rect(spatial_id, ComplexClipRegion {
+                        rect,
+                        radii: BorderRadius { top_left: radius, top_right: radius, bottom_left: radius, bottom_right: radius },
+                        mode: ClipMode::Clip,
+                    })
+                },
+            };
             Some(self.wr().define_clip_chain(clip_chain_id, [id]))
         } else {
             clip_chain_id

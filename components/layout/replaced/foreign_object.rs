@@ -7,7 +7,7 @@ use crate::PropagatedBoxTreeData;
 use crate::containing_block::ContainingBlockSize;
 use crate::dom_traversal::{NodeAndStyleInfo, NonReplacedContents};
 use crate::flow::{BlockFormattingContext, BlockFormattingContextKind};
-use crate::fragment_tree::{BoxFragment, PhysicalBoxSides};
+use crate::fragment_tree::{BoxFragment, PhysicalBoxSides, SvgMask};
 use crate::positioned::PositioningContext;
 use euclid::default::Transform2D;
 use style::values::computed::basic_shape::{BasicShape, ClipPath, InsetRect};
@@ -17,14 +17,57 @@ use style::values::generics::basic_shape::ShapeGeometryBox;
 use style::values::generics::rect::Rect;
 use style::values::generics::transform::GenericTransform;
 
+#[derive(Clone, Copy, Debug, MallocSizeOf)]
+enum ShapeKind {
+    Rect,
+    Circle,
+    Ellipse,
+}
+
 #[derive(Clone, Debug, MallocSizeOf)]
-struct RectClip {
+struct SvgShape {
+    kind: ShapeKind,
     geometry: ServoArc<ComputedValues>,
     normalized: bool,
 }
 
-impl RectClip {
-    fn collect(root: ServoLayoutNode<'_>) -> std::collections::HashMap<String, Self> {
+impl SvgShape {
+    // Keep luminance, alpha, custom mask regions, filters and nested
+    // effects on the SVG rasterizer. White opaque fills need only coverage.
+    fn is_solid_mask(
+        element: script::layout_dom::ServoLayoutElement<'_>,
+        shape: script::layout_dom::ServoLayoutElement<'_>,
+        path: &ComputedValues,
+        geometry: &ComputedValues,
+    ) -> bool {
+        use style::properties::longhands::visibility::computed_value::T as Visibility;
+        use style::values::computed::color::Color;
+        use style::values::computed::svg::{SVGOpacity, SVGPaintKind, ShapeRendering};
+        let has_effects = |style: &ComputedValues| {
+            *style.get_opacity() != 1.
+                || !style.get_effects().filter.0.is_empty()
+                || style.get_svg().clip_path != ClipPath::None
+        };
+        let has_attr = |node: script::layout_dom::ServoLayoutElement<'_>, name: &str| {
+            node.attribute(&web_atoms::ns!(), &name.into()).is_some()
+        };
+        geometry.get_fill().kind == SVGPaintKind::Color(Color::WHITE)
+            && geometry.get_stroke().kind == SVGPaintKind::None
+            && *geometry.get_fill_opacity() == SVGOpacity::Opacity(1.)
+            && *geometry.get_shape_rendering() == ShapeRendering::Auto
+            && !geometry.get_display().is_none()
+            && *geometry.get_visibility() == Visibility::Visible
+            && !has_effects(geometry)
+            && !has_effects(path)
+            && !["x", "y", "width", "height", "maskUnits"]
+                .iter()
+                .any(|name| has_attr(element, name))
+            && !["filter", "mask", "clip-path"]
+                .iter()
+                .any(|name| has_attr(shape, name) || has_attr(element, name))
+    }
+
+    fn collect(root: ServoLayoutNode<'_>, mask: bool) -> std::collections::HashMap<String, Self> {
         // Descendants of display:none may have no computed style.
         let primary = |node: ServoLayoutNode<'_>| {
             node.as_element()?
@@ -35,6 +78,7 @@ impl RectClip {
                 .get_primary()
                 .cloned()
         };
+        let resource = if mask { "mask" } else { "clipPath" };
         let mut clips = std::collections::HashMap::new();
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
@@ -43,7 +87,7 @@ impl RectClip {
             };
             match &**element.local_name() {
                 "svg" | "defs" | "g" => stack.extend(node.flat_tree_children()),
-                "clipPath" => {
+                tag if tag == resource => {
                     let Some(id) = element.attribute_as_str(&web_atoms::ns!(), &"id".into()) else {
                         continue;
                     };
@@ -53,11 +97,16 @@ impl RectClip {
                     let Some(child) = children.next() else {
                         continue;
                     };
-                    if children.next().is_some()
-                        || &**child.as_element().unwrap().local_name() != "rect"
-                    {
+                    if children.next().is_some() {
                         continue;
                     }
+                    let shape = child.as_element().unwrap();
+                    let kind = match &**shape.local_name() {
+                        "rect" => ShapeKind::Rect,
+                        "circle" => ShapeKind::Circle,
+                        "ellipse" => ShapeKind::Ellipse,
+                        _ => continue,
+                    };
                     let (Some(geometry), Some(path)) = (primary(child), primary(node)) else {
                         continue;
                     };
@@ -65,12 +114,20 @@ impl RectClip {
                     {
                         continue;
                     }
-                    let normalized = element
-                        .attribute_as_str(&web_atoms::ns!(), &"clipPathUnits".into())
+                    if mask && !Self::is_solid_mask(element, shape, &path, &geometry) {
+                        continue;
+                    }
+                    let units = if mask {
+                        "maskContentUnits"
+                    } else {
+                        "clipPathUnits"
+                    };
+                    let normalized = element.attribute_as_str(&web_atoms::ns!(), &units.into())
                         == Some("objectBoundingBox");
                     clips.insert(
                         id.to_owned(),
                         Self {
+                            kind,
                             geometry,
                             normalized,
                         },
@@ -82,10 +139,8 @@ impl RectClip {
         clips
     }
 
-    // Convert SVG coordinates to a CSS inset on the fragment only. Both
-    // painting and hit testing then use the same transformed clip chain.
-    fn resolve(&self, [x, y, width, height]: [f32; 4], [vw, vh]: [f32; 2]) -> ClipPath {
-        use style::values::computed::{Length, LengthPercentage, Size};
+    fn bounds(&self, [x, y, width, height]: [f32; 4], [vw, vh]: [f32; 2]) -> ([f32; 4], [f32; 2]) {
+        use style::values::computed::{Length, Size};
         let (sx, sy, ox, oy, bx, by) = if self.normalized {
             (width, height, 0., 0., 1., 1.)
         } else {
@@ -100,22 +155,48 @@ impl RectClip {
         let top = rect.get_y().resolve(Length::new(by)).px() * sy - oy;
         let w = extent(rect.get_width(), bx);
         let h = extent(rect.get_height(), by);
-        let right = width - left - w * sx;
-        let bottom = height - top - h * sy;
         use style::values::computed::NonNegativeLengthPercentageOrAuto as Radius;
-        use style::values::generics::NonNegative;
-        use style::values::generics::border::{BorderCornerRadius, BorderRadius};
         let radius = |value: &Radius, basis| match value {
             Radius::LengthPercentage(value) => Some(value.0.resolve(Length::new(basis)).px()),
             Radius::Auto => None,
         };
         let rx = radius(rect.get_rx(), bx);
         let ry = radius(rect.get_ry(), by);
+        match self.kind {
+            ShapeKind::Rect => (
+                [left, top, w * sx, h * sy],
+                [
+                    rx.or(ry).unwrap_or(0.).min(w * 0.5) * sx,
+                    ry.or(rx).unwrap_or(0.).min(h * 0.5) * sy,
+                ],
+            ),
+            ShapeKind::Circle | ShapeKind::Ellipse => {
+                let cx = rect.get_cx().resolve(Length::new(bx)).px() * sx - ox;
+                let cy = rect.get_cy().resolve(Length::new(by)).px() * sy - oy;
+                let (rx, ry) = if matches!(self.kind, ShapeKind::Circle) {
+                    let r = rect
+                        .get_r()
+                        .0
+                        .resolve(Length::new(bx.hypot(by) * std::f32::consts::FRAC_1_SQRT_2))
+                        .px();
+                    (r * sx, r * sy)
+                } else {
+                    (rx.or(ry).unwrap_or(0.) * sx, ry.or(rx).unwrap_or(0.) * sy)
+                };
+                ([cx - rx, cy - ry, 2. * rx, 2. * ry], [rx, ry])
+            },
+        }
+    }
+
+    fn resolve(&self, object: [f32; 4], viewport: [f32; 2]) -> ClipPath {
+        use style::values::computed::{Length, LengthPercentage};
+        use style::values::generics::NonNegative;
+        use style::values::generics::border::{BorderCornerRadius, BorderRadius};
+        let ([left, top, w, h], [rx, ry]) = self.bounds(object, viewport);
+        let right = object[2] - left - w;
+        let bottom = object[3] - top - h;
         let px = |v| LengthPercentage::new_length(Length::new(v));
-        let corner = BorderCornerRadius::new(
-            NonNegative(px(rx.or(ry).unwrap_or(0.).min(w * 0.5) * sx)),
-            NonNegative(px(ry.or(rx).unwrap_or(0.).min(h * 0.5) * sy)),
-        );
+        let corner = BorderCornerRadius::new(NonNegative(px(rx)), NonNegative(px(ry)));
         ClipPath::Shape(
             Box::new(BasicShape::Rect(InsetRect {
                 rect: Rect(px(top), px(right), px(bottom), px(left)),
@@ -131,7 +212,8 @@ pub(crate) struct ForeignObject {
     info: BaseFragmentInfo,
     style: ServoArc<ComputedValues>,
     flow: BlockFormattingContext,
-    clip: Option<RectClip>,
+    clip: Option<SvgShape>,
+    coverage: Option<SvgShape>,
     pub(super) mask: Option<VectorImage>,
     matrix: [f32; 6],
     #[ignore_malloc_size_of = "inline viewBox coordinates"]
@@ -154,7 +236,8 @@ impl ForeignObject {
             .and_then(|value| value.parse::<svgtypes::AspectRatio>().ok())
             .unwrap_or_default();
         let mut objects = Vec::new();
-        let clips = std::cell::LazyCell::new(|| RectClip::collect(root));
+        let clips = std::cell::LazyCell::new(|| SvgShape::collect(root, false));
+        let masks = std::cell::LazyCell::new(|| SvgShape::collect(root, true));
         // Preserve document order even when adjacent objects have different group depths.
         let mut stack = Vec::new();
         fn push_children<'dom>(
@@ -209,7 +292,13 @@ impl ForeignObject {
                     .cloned(),
                 _ => None,
             };
+            let coverage = element
+                .attribute_as_str(&web_atoms::ns!(), &"mask".into())
+                .and_then(|value| svgtypes::FuncIRI::from_str(value).ok())
+                .and_then(|id| masks.get(id.0))
+                .cloned();
             objects.push(Self {
+                coverage,
                 clip,
                 mask: None,
                 info,
@@ -325,7 +414,20 @@ impl ForeignObject {
             PhysicalBoxSides::zero(),
             layout.specific_layout_info,
         );
-        if let Some(mask) = &self.mask {
+        let analytic_mask = self.coverage.as_ref().and_then(|shape| {
+            let (bounds, radius) = shape.bounds([x, y, width, height], [w, h]);
+            let [left, top, mw, mh] = bounds;
+            (mw > 0.
+                && mh > 0.
+                && left >= 0.
+                && top >= 0.
+                && left + mw <= width
+                && top + mh <= height)
+                .then_some(SvgMask::RoundRect { bounds, radius })
+        });
+        if let Some(mask) = analytic_mask {
+            fragment.ensure_rare_data().svg_mask = Some(mask);
+        } else if let Some(mask) = &self.mask {
             let scale = context.style_context.device_pixel_ratio();
             let raster_size = Size2D::new(
                 size.width.scale_by(scale.0).to_px(),
@@ -334,7 +436,8 @@ impl ForeignObject {
             fragment.ensure_rare_data().svg_mask = context
                 .image_resolver
                 .rasterize_vector_image(mask.id, raster_size, svg_node, mask.svg_id)
-                .and_then(|image| image.id);
+                .and_then(|image| image.id)
+                .map(SvgMask::Image);
         }
         positioning.layout_collected_children(context, &mut fragment);
         Some((

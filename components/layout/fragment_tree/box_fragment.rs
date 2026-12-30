@@ -78,6 +78,12 @@ pub(crate) struct BlockLevelLayoutInfo {
     pub block_margins_collapsed_with_children: CollapsedBlockMargins,
 }
 
+#[derive(Clone, Copy, MallocSizeOf)]
+pub(crate) enum SvgMask {
+    Image(webrender_api::ImageKey),
+    RoundRect { bounds: [f32; 4], radius: [f32; 2] },
+}
+
 #[derive(Clone, Default, MallocSizeOf)]
 pub(crate) struct BoxFragmentRareData {
     /// The resolved box insets if this box is `position: sticky`. These are calculated
@@ -91,7 +97,7 @@ pub(crate) struct BoxFragmentRareData {
     /// If the associated [`BoxFragment`] establishes a clip via CSS this holds the
     /// [`ClipId`] for the generated clip set during stacking context tree construction.
     pub generated_clip_id: Option<ClipId>,
-    pub svg_mask: Option<webrender_api::ImageKey>,
+    pub svg_mask: Option<SvgMask>,
 
     /// If the associated [`BoxFragment`] establishes a spatial node via CSS this holds the
     /// [`ScrollTreeNodeId`] for the generated node set during stacking context tree construction.
@@ -411,7 +417,7 @@ impl BoxFragment {
         self.ensure_rare_data().resolved_sticky_insets = Some(sticky_insets.into());
     }
 
-    pub(crate) fn svg_mask(&self) -> Option<webrender_api::ImageKey> {
+    pub(crate) fn svg_mask(&self) -> Option<SvgMask> {
         self.rare_data.get()?.borrow().svg_mask
     }
 
