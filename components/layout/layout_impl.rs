@@ -478,12 +478,6 @@ impl Layout for LayoutThread {
         with_layout_state(|| {
             let tree = self.fragment_tree.borrow();
             let tree = tree.as_ref()?;
-            const MAX_DIRECT_QUERIES: u8 = 4;
-            let queries = tree.in_flow_border_box_queries.get();
-            if queries >= MAX_DIRECT_QUERIES {
-                return None;
-            }
-            tree.in_flow_border_box_queries.set(queries + 1);
             let node = unsafe { ServoLayoutNode::new(&node) };
             crate::query::in_flow_border_box(tree, node)
         })
@@ -1387,6 +1381,12 @@ impl LayoutThread {
                 });
         }
 
+        // Even a restyle without a new fragment tree can change whether
+        // an ancestor needs a spatial transform.
+        if let Some(tree) = self.fragment_tree.borrow().as_ref() {
+            tree.clear_query_index();
+        }
+
         let document = unsafe { ServoLayoutNode::new(&reflow_request.document) };
         let document = unsafe { document.dangerous_style_node() }
             .as_document()
@@ -1902,6 +1902,7 @@ impl LayoutThread {
             return false;
         };
 
+        fragment_tree.clear_query_index();
         let mut stacking_context_tree = self.stacking_context_tree.borrow_mut();
 
         // This will be done during `StackingContextTree::new` below

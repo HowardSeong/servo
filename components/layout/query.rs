@@ -110,6 +110,11 @@ pub(crate) fn in_flow_border_box(
         })
     }
 
+    const SCAN_QUERIES: u8 = 4;
+    const SMALL_LIST: usize = 16;
+    let queries = tree.in_flow_border_box_queries.get();
+    let mut index_parent: Option<Arc<BoxFragment>> = None;
+    let mut origins = Vec::new();
     let mut current = single_box(node)?;
     let mut rect = current.border_rect();
     loop {
@@ -125,10 +130,19 @@ pub(crate) fn in_flow_border_box(
                 return None;
             }
         }
+        if queries > SCAN_QUERIES {
+            let rect = tree.indexed_border_rect(&current, rect)?;
+            return transform_au_rectangle(rect, FastLayoutTransform::identity());
+        }
         if current.is_root_element() {
             if !Arc::ptr_eq(&tree.root_box_fragment()?, &current) {
                 return None;
             }
+            if let Some(parent) = index_parent {
+                origins.push(tree.initial_containing_block.origin);
+                tree.index_siblings(&parent, origins);
+            }
+            tree.in_flow_border_box_queries.set(queries + 1);
             rect = rect.translate(tree.initial_containing_block.origin.to_vector());
             return transform_au_rectangle(rect, FastLayoutTransform::identity());
         }
@@ -142,7 +156,14 @@ pub(crate) fn in_flow_border_box(
         // the containing scroll node and adds the physical line origin.
         // Check identity even for inline boxes whose DOM and layout parents
         // can differ, e.g. after anonymous block construction.
-        if !parent.children.last().is_some_and(is_current) {
+        if queries == SCAN_QUERIES && parent.children.len() > SMALL_LIST {
+            // Only index direct children. Validate the entire path before
+            // publishing anything, including the ancestor styles above it.
+            if index_parent.is_some() || !parent.children.iter().any(is_current) {
+                return None;
+            }
+            index_parent = Some(parent.clone());
+        } else if !parent.children.last().is_some_and(is_current) {
             let mut found = false;
             for child in &parent.children {
                 if is_current(child) {
@@ -154,6 +175,9 @@ pub(crate) fn in_flow_border_box(
                     line.base.is_anonymous() &&
                     line.children.iter().any(is_current)
                 {
+                    if index_parent.is_some() {
+                        origins.push(line.base.rect().origin);
+                    }
                     rect = rect.translate(line.base.rect().origin.to_vector());
                     found = true;
                     break;
@@ -162,6 +186,9 @@ pub(crate) fn in_flow_border_box(
             if !found {
                 return None;
             }
+        }
+        if index_parent.is_some() {
+            origins.push(parent.content_rect().origin);
         }
         rect = rect.translate(parent.content_rect().origin.to_vector());
         current = parent;

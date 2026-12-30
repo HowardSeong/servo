@@ -2,18 +2,28 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use app_units::Au;
 use malloc_size_of_derive::MallocSizeOf;
 use paint_api::display_list::AxesScrollSensitivity;
+use rustc_hash::FxHashSet;
 use servo_base::print_tree::PrintTree;
 use style::computed_values::position::T as Position;
 
 use super::{BoxFragment, Fragment};
 use crate::fragment_tree::FragmentFlags;
-use crate::geom::PhysicalRect;
+use crate::geom::{PhysicalPoint, PhysicalRect};
+
+/// Direct box children share the verified path from their parent's content
+/// origin to the root. Preserve translation order for app-unit saturation.
+/// Keys refer to fragments held by this tree, never dereferenced addresses.
+#[derive(MallocSizeOf)]
+struct SiblingIndex {
+    children: FxHashSet<usize>,
+    origins: Vec<PhysicalPoint<Au>>,
+}
 
 #[derive(MallocSizeOf)]
 pub struct FragmentTree {
@@ -27,10 +37,9 @@ pub struct FragmentTree {
     ///   that have the initial containing block.
     pub(crate) root_fragments: Vec<Fragment>,
 
-    /// Bound sibling scans per fragment tree. A few related geometry queries
-    /// can share a reflow without forcing paint preparation, while bulk reads
-    /// still switch to the normal stacking tree in constant time.
+    /// Index at most one wide sibling list between layout updates.
     pub(crate) in_flow_border_box_queries: Cell<u8>,
+    sibling_index: RefCell<Option<SiblingIndex>>,
 
     /// The scrollable overflow rectangle for the entire tree
     /// <https://drafts.csswg.org/css-overflow/#scrollable>
@@ -52,10 +61,43 @@ impl FragmentTree {
         Self {
             root_fragments,
             in_flow_border_box_queries: Cell::new(0),
+            sibling_index: RefCell::default(),
             scrollable_overflow: Cell::default(),
             initial_containing_block,
             viewport_scroll_sensitivity,
         }
+    }
+
+    pub(crate) fn index_siblings(&self, parent: &BoxFragment, origins: Vec<PhysicalPoint<Au>>) {
+        let mut children = FxHashSet::default();
+        children.reserve(parent.children.len());
+        for fragment in &parent.children {
+            if let Fragment::Box(fragment) = fragment {
+                children.insert(Arc::as_ptr(fragment) as usize);
+            }
+        }
+        *self.sibling_index.borrow_mut() = Some(SiblingIndex { children, origins });
+    }
+
+    pub(crate) fn indexed_border_rect(
+        &self,
+        child: &Arc<BoxFragment>,
+        mut rect: PhysicalRect<Au>,
+    ) -> Option<PhysicalRect<Au>> {
+        let index = self.sibling_index.borrow();
+        let index = index.as_ref()?;
+        if !index.children.contains(&(Arc::as_ptr(child) as usize)) {
+            return None;
+        }
+        for origin in &index.origins {
+            rect = rect.translate(origin.to_vector());
+        }
+        Some(rect)
+    }
+
+    pub(crate) fn clear_query_index(&self) {
+        self.sibling_index.take();
+        self.in_flow_border_box_queries.set(0);
     }
 
     /// The root fragment for this fragment tree, if the root element does not have
