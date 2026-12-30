@@ -60,6 +60,22 @@ fn scan<'a>(mut input: &'a str, mut emit: impl FnMut(Token<'a>)) -> Option<()> {
                 | "small"
                 | "strong"
                 | "em"
+                | "b"
+                | "i"
+                | "s"
+                | "u"
+                | "abbr"
+                | "cite"
+                | "code"
+                | "dfn"
+                | "kbd"
+                | "mark"
+                | "q"
+                | "samp"
+                | "sub"
+                | "sup"
+                | "time"
+                | "var"
         ) {
             return None;
         }
