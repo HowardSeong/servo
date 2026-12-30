@@ -308,6 +308,60 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
         self.node.selection_for_text_node()
     }
 
+    fn custom_highlights(
+        &self,
+        context: &SharedStyleContext,
+    ) -> Vec<(RangeAny<Utf32CodeUnits>, Arc<ComputedValues>)> {
+        use servo_base::text::Utf16CodeUnits;
+        if !self.pseudo_element_chain.is_empty() {
+            return vec![];
+        }
+        let spans = self
+            .node
+            .owner_doc_for_layout()
+            .highlight_spans_for_layout();
+        let Some(ranges) = spans.get(&self.node.opaque()) else {
+            return vec![];
+        };
+        let text = self.is_text_node().then(|| self.text_content());
+        let mut ancestors = vec![];
+        let mut node = Some(*self);
+        while let Some(current) = node {
+            if let Some(element) = current.as_element() {
+                ancestors.push(element);
+            }
+            node = unsafe { current.dangerous_flat_tree_parent() };
+        }
+        ranges
+            .iter()
+            .filter_map(|(name, start, end)| {
+                let name = style::Atom::from(name.as_str());
+                let mut inherited = None;
+                for ancestor in ancestors.iter().rev() {
+                    if let Some(style) = context.stylist.highlight_style(
+                        &context.guards,
+                        unsafe { ancestor.dangerous_style_element() },
+                        &name,
+                        &ancestor.style(context),
+                        inherited.as_deref(),
+                    ) {
+                        inherited = Some(style);
+                    }
+                }
+                let style = inherited?;
+                let range = if let Some(ref text) = text {
+                    RangeAny::new(
+                        Some(Utf16CodeUnits(*start).to_utf32_code_units_in(text)),
+                        Some(Utf16CodeUnits(*end).to_utf32_code_units_in(text)),
+                    )
+                } else {
+                    RangeAny::new(None, None)
+                };
+                Some((range, style))
+            })
+            .collect()
+    }
+
     fn text_node_paints_caret(&self) -> bool {
         self.node.text_node_paints_caret()
     }

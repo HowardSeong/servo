@@ -1056,10 +1056,7 @@ def getJSToNativeConversionInfo(
         conversionFunction = "root_from_handlevalue"
         maybeCx = "cx, "
         descriptorType = descriptor.returnType
-        if isMember == "Variadic":
-            conversionFunction = "native_from_handlevalue"
-            descriptorType = descriptor.nativeType
-        elif isArgument:
+        if isArgument and isMember != "Variadic":
             descriptorType = descriptor.argumentType
         elif descriptor.interface.identifier.name == "WindowProxy":
             conversionFunction = "windowproxy_from_handlevalue::<D>"
@@ -1556,12 +1553,9 @@ let {arg} = BorrowedDOMString::from_js_string({arg}_string.handle());
             innerConverter = [instantiateJSToNativeConversionTemplate(template, variadicConversion, declType, "slot")]
 
             arg = f"arg{index}"
-            if argument.type.isGeckoInterface():
-                init = f"rooted_vec!(let mut {arg})"
-                innerConverter.append(CGGeneric(f"{arg}.push(Dom::from_ref(&*slot));"))
-            else:
-                init = f"let mut {arg} = vec![]"
-                innerConverter.append(CGGeneric(f"{arg}.push(slot);"))
+            # Keep each converted interface rooted throughout argument conversion.
+            init = f"let mut {arg} = vec![]"
+            innerConverter.append(CGGeneric(f"{arg}.push(slot);"))
             inner = CGIndenter(CGList(innerConverter, "\n"), 8).define()
 
             sub = "" if index == 0 else f"- {index}"
@@ -9938,7 +9932,14 @@ class CGMaplikeOrSetlikeMethodGenerator(CGGeneric):
                     method=methodName,
                 ),
             )
-        elif methodName in ["has", "delete", "get"]:  # one argument
+        elif methodName == "get":
+            CGGeneric.__init__(self, """
+                let Some(result) = Maplike::get(this, cx, arg0) else {
+                    args.rval().set(UndefinedValue());
+                    return true;
+                };
+            """)
+        elif methodName in ["has", "delete"]:  # one argument
             CGGeneric.__init__(
                 self,
                 fill(
@@ -10041,7 +10042,9 @@ def camel_to_upper_snake(s: str) -> str:
 
 def process_arg(expr: str, arg: IDLArgument | FakeArgument) -> str:
     if arg.type.isGeckoInterface() and not arg.type.unroll().inner.isCallback():
-        if arg.variadic or arg.type.isSequence():
+        if arg.variadic:
+            expr = f"&{expr}.iter().map(|value| &**value).collect::<Vec<_>>()"
+        elif arg.type.isSequence():
             expr += ".as_ref_slice()"
         elif arg.type.nullable() and arg.optional and not arg.defaultValue:
             expr += ".as_ref().map(Option::as_deref)"

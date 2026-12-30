@@ -438,6 +438,7 @@ bitflags! {
         const FontReadyPromiseFulfilled = 1 << 2;
         const AutofocusCandidate = 1 << 3;
         const FocusChanged = 1 << 4;
+        const HighlightsChanged = 1 << 5;
     }
 }
 
@@ -686,6 +687,9 @@ pub(crate) struct Document {
     resize_observers: DomRefCell<Vec<Dom<ResizeObserver>>>,
     /// The set of all fonts loaded by this document.
     /// <https://drafts.csswg.org/css-font-loading/#font-face-source>
+    #[no_trace]
+    highlight_spans: AtomicRefCell<crate::dom::highlightregistry::HighlightSpans>,
+    highlights: MutNullableDom<crate::dom::highlightregistry::HighlightRegistry>,
     fonts: MutNullableDom<FontFaceSet>,
     /// <https://html.spec.whatwg.org/multipage/#visibility-state>
     visibility_state: Cell<DocumentVisibilityState>,
@@ -4515,6 +4519,12 @@ impl<'dom> LayoutDom<'dom, Document> {
         unsafe { self.unsafe_get().selection.to_layout() }
     }
 
+    pub(crate) fn highlight_spans_for_layout(
+        &self,
+    ) -> AtomicRef<'dom, crate::dom::highlightregistry::HighlightSpans> {
+        self.unsafe_get().highlight_spans.borrow()
+    }
+
     pub(crate) fn default_language_for_layout(&self) -> AtomicRef<'dom, Option<String>> {
         self.unsafe_get().default_language.borrow()
     }
@@ -4746,6 +4756,8 @@ impl Document {
             dirty_root: Default::default(),
             declarative_refresh: Default::default(),
             resize_observers: Default::default(),
+            highlights: Default::default(),
+            highlight_spans: Default::default(),
             fonts: Default::default(),
             // TODO: This is intended to workaround the issue where `visibilityState`
             // is always hidden. This should really be hooked with system visibility
@@ -8460,5 +8472,47 @@ impl Iterator for LocalDescendantNavigablesIterator {
             };
         }
         None
+    }
+}
+
+impl Document {
+    pub(crate) fn refresh_highlights(&self, no_gc: &NoGC) {
+        let Some(registry) = self.highlights.get() else {
+            return;
+        };
+        let spans = registry.spans(no_gc, self);
+        let mut current = self.highlight_spans.borrow_mut();
+        if *current == spans && !self.stylesheets_changed_since_last_reflow() {
+            return;
+        }
+        let prior = std::mem::replace(&mut *current, spans);
+        drop(current);
+        let Some(root) = self.GetDocumentElement() else {
+            return;
+        };
+        let current = self.highlight_spans.borrow();
+        for node in root
+            .upcast::<Node>()
+            .traverse_preorder_unrooted(no_gc, ShadowIncluding::Yes)
+        {
+            let key = node.to_opaque();
+            if current.contains_key(&key) || prior.contains_key(&key) {
+                node.dirty(no_gc, NodeDamage::Other);
+            }
+        }
+    }
+
+    pub(crate) fn invalidate_highlight_ranges(&self) {
+        if self.highlights.get().is_some_and(|r| r.contains_ranges()) {
+            self.add_rendering_update_reason(RenderingUpdateReason::HighlightsChanged);
+        }
+    }
+
+    pub(crate) fn highlights(
+        &self,
+        cx: &mut JSContext,
+    ) -> DomRoot<crate::dom::highlightregistry::HighlightRegistry> {
+        self.highlights
+            .or_init(|| crate::dom::highlightregistry::HighlightRegistry::new(cx, &self.global()))
     }
 }

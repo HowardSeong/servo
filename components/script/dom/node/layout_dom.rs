@@ -378,7 +378,7 @@ impl<'dom> LayoutDom<'dom, Node> {
                 .get_rare_data()
                 .borrow_for_layout()
                 .as_ref()
-                .and_then(|rare_data| rare_data.implemented_pseudo_element)
+                .and_then(|rare_data| rare_data.implemented_pseudo_element.clone())
         }
     }
 

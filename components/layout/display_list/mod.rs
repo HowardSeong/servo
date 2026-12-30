@@ -1127,6 +1127,10 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             Fragment::build_display_list_for_broken_image_border(self, &containing_block, &common);
         }
 
+        for color in &fragment.highlight_colors {
+            self.wr().push_rect(&common, containing_block.to_webrender(), rgba(*color));
+        }
+
         if fragment.selected.load(Ordering::Relaxed) {
             // If there is no selected style, just fall back to using the unfocused selection color,
             // which is strictly better than not drawing a selection highlight.
@@ -1381,6 +1385,7 @@ impl Fragment {
             })
             .unwrap_or_default();
 
+        let highlights = Self::paint_highlight_backgrounds(fragment, builder, state, line_box_rect);
         Self::build_display_list_for_text_selection(fragment, builder, state, line_box_rect);
 
         let Some(shaped_text_slice) = shaped_text_slice else {
@@ -1443,14 +1448,61 @@ impl Fragment {
         let glyph_fill_color =
             parent_style.resolve_color(parent_style.get__webkit_text_fill_color());
 
-        builder.webrender_display_list_builder.push_text(
-            &common,
-            glyph_bounds,
-            &builder.glyph_buffer,
-            fragment.font_key,
-            rgba(glyph_fill_color),
-            None,
-        );
+        let mut draw = |clip_rect, color| {
+            builder.webrender_display_list_builder.push_text(
+                &CommonItemProperties {
+                    clip_rect,
+                    ..common
+                },
+                glyph_bounds,
+                &builder.glyph_buffer,
+                fragment.font_key,
+                rgba(color),
+                None,
+            );
+        };
+        if highlights.is_empty() {
+            draw(glyph_bounds, glyph_fill_color);
+        } else {
+            // Split only the paint clips. Keep the original shaped glyphs, including
+            // ligatures, and never overpaint translucent text with a second copy.
+            let horizontal = orientation == TypesetOrientation::Horizontal;
+            let limits = |rect: LayoutRect| {
+                if horizontal {
+                    (rect.min.x, rect.max.x)
+                } else {
+                    (rect.min.y, rect.max.y)
+                }
+            };
+            let (min, max) = limits(glyph_bounds);
+            let mut edges = vec![min, max];
+            for &(rect, _) in &highlights {
+                let (start, end) = limits(rect);
+                edges.extend([start.clamp(min, max), end.clamp(min, max)]);
+            }
+            edges.sort_unstable_by(f32::total_cmp);
+            edges.dedup();
+            for pair in edges.windows(2) {
+                let (start, end) = (pair[0], pair[1]);
+                let mut clip = glyph_bounds;
+                if horizontal {
+                    clip.min.x = start;
+                    clip.max.x = end;
+                } else {
+                    clip.min.y = start;
+                    clip.max.y = end;
+                }
+                let color = highlights
+                    .iter()
+                    .rev()
+                    .find_map(|&(rect, color)| {
+                        let (left, right) = limits(rect);
+                        (left <= start && end <= right).then_some(color)
+                    })
+                    .unwrap_or(glyph_fill_color);
+                draw(clip, color);
+            }
+        }
 
         if builder
             .paint_timing_handler
@@ -1526,6 +1578,40 @@ impl Fragment {
                 do_aa: true,
             }),
         );
+    }
+
+    fn paint_highlight_backgrounds(
+        fragment: &TextFragment,
+        builder: &mut DisplayListBuilder<'_>,
+        state: &TraversalState,
+        line_box_rect: &PhysicalRect<Au>,
+    ) -> Vec<(LayoutRect, AbsoluteColor)> {
+        let mut layers = Vec::new();
+        if fragment.shaped_text_slice.is_none() {
+            return layers;
+        }
+        for (range, style) in &fragment.run_data.highlights {
+            let range = fragment.run_data.map_dom_range_to_transformed_range(*range);
+            let start = range.start.max(fragment.character_range_in_dom_node.start);
+            let end = range.end.min(fragment.character_range_in_dom_node.end);
+            if start >= end {
+                continue;
+            }
+            let rect = fragment.text_selection_rectangle(
+                state,
+                fragment.inline_advance_of_selection_offset(start),
+                fragment.inline_advance_of_selection_offset(end),
+                line_box_rect,
+            );
+            let common = builder.common_properties(state, rect, style);
+            let color = style.resolve_color(&style.get_background().background_color);
+            builder.wr().push_rect(&common, rect, rgba(color));
+            layers.push((
+                rect,
+                style.resolve_color(style.get__webkit_text_fill_color()),
+            ));
+        }
+        layers
     }
 
     fn build_display_list_for_text_selection(

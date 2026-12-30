@@ -15,20 +15,31 @@ use style::selector_parser::PseudoElement;
 /// [`PseudoElementChain`]s.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, MallocSizeOf, PartialEq)]
 pub struct PseudoElementChain {
-    pub primary: Option<PseudoElement>,
-    pub secondary: Option<PseudoElement>,
+    primary: Option<u8>,
+    secondary: Option<u8>,
 }
 
 impl PseudoElementChain {
+    // Pseudo-elements with arguments are painted on existing content.
+    // Only canonical box-generating pseudos are stored in layout chains.
+    pub fn primary(&self) -> Option<PseudoElement> {
+        self.primary.map(|i| PseudoElement::from_index(i as usize))
+    }
+
+    pub fn secondary(&self) -> Option<PseudoElement> {
+        self.secondary
+            .map(|i| PseudoElement::from_index(i as usize))
+    }
+
     pub fn unnested(pseudo_element: PseudoElement) -> Self {
         Self {
-            primary: Some(pseudo_element),
+            primary: Some(pseudo_element.index() as u8),
             secondary: None,
         }
     }
 
     pub fn innermost(&self) -> Option<PseudoElement> {
-        self.secondary.or(self.primary)
+        self.secondary().or_else(|| self.primary())
     }
 
     /// Return a possibly nested [`PseudoElementChain`]. Currently only `::before` and
@@ -36,10 +47,10 @@ impl PseudoElementChain {
     /// not `::before` or `::after` a single element chain is returned for the given
     /// [`PseudoElement`].
     pub fn with_pseudo(&self, pseudo_element: PseudoElement) -> Self {
-        match self.primary {
+        match self.primary() {
             Some(primary) if primary.is_before_or_after() => Self {
                 primary: self.primary,
-                secondary: Some(pseudo_element),
+                secondary: Some(pseudo_element.index() as u8),
             },
             _ => {
                 assert!(self.secondary.is_none());
@@ -49,7 +60,7 @@ impl PseudoElementChain {
     }
 
     pub fn without_innermost(&self) -> Option<Self> {
-        let primary = self.primary?;
+        let primary = self.primary()?;
         Some(
             self.secondary
                 .map_or_else(Self::default, |_| Self::unnested(primary)),

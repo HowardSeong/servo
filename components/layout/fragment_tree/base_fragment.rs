@@ -345,10 +345,10 @@ pub(crate) struct Tag {
 impl std::fmt::Debug for Tag {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_fmt(format_args!("Tag({:?}", self.node))?;
-        if let Some(pseudo) = self.pseudo_element_chain.primary {
+        if let Some(pseudo) = self.pseudo_element_chain.primary() {
             f.write_fmt(format_args!(", PseudoElement::{pseudo:?}"))?;
         }
-        if let Some(pseudo) = self.pseudo_element_chain.secondary {
+        if let Some(pseudo) = self.pseudo_element_chain.secondary() {
             f.write_fmt(format_args!(", PseudoElement::{pseudo:?}"))?;
         }
         f.write_str(")")
@@ -357,7 +357,7 @@ impl std::fmt::Debug for Tag {
 
 impl Tag {
     pub(crate) fn to_display_list_fragment_id(self) -> u64 {
-        combine_id_with_fragment_type(self.node.id(), self.pseudo_element_chain.primary.into())
+        combine_id_with_fragment_type(self.node.id(), self.pseudo_element_chain.primary().into())
     }
 }
 

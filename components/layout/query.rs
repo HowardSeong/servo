@@ -391,7 +391,7 @@ pub fn process_resolved_style_request(
     let layout_element = node.as_element().unwrap();
     let layout_element = match pseudo {
         Some(pseudo_element_type) => {
-            match layout_element.with_pseudo(*pseudo_element_type) {
+            match layout_element.with_pseudo(pseudo_element_type.clone()) {
                 Some(layout_element) => layout_element,
                 None => {
                     // A before/after pseudo without generated content can
@@ -629,7 +629,7 @@ pub fn process_resolved_style_request(
         Au::from_f32_px(style.effective_zoom.unzoom(used.to_f32_px())).to_css_string()
     };
 
-    node.fragments_for_pseudo(*pseudo)
+    node.fragments_for_pseudo(pseudo.clone())
         .first()
         .map(resolve_for_fragment)
         .unwrap_or_else(|| computed_style(None))

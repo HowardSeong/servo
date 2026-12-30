@@ -60,6 +60,7 @@ pub(crate) struct ReplacedContents {
     pub selected: Arc<AtomicBool>,
     /// The style to use for selection overlays on top of this replaced content.
     pub selected_style: SharedStyle,
+    pub highlight_colors: Vec<style::color::AbsoluteColor>,
     /// The natural size of this replaced content.
     natural_size: NaturalSizes,
 }
@@ -245,6 +246,7 @@ impl ReplacedContents {
             is_content_replacement: false,
             selected: Arc::new(AtomicBool::new(paint_selection_highlight)),
             selected_style: SharedStyle::new(node.selected_style(&context.style_context)),
+            highlight_colors: Self::highlight_colors(node, context),
             natural_size,
         })
     }
@@ -329,6 +331,24 @@ impl ReplacedContents {
         )
     }
 
+    fn highlight_colors(
+        node: ServoLayoutNode<'_>,
+        context: &LayoutContext,
+    ) -> Vec<style::color::AbsoluteColor> {
+        let mut previous = None;
+        node.custom_highlights(&context.style_context)
+            .into_iter()
+            .map(|(_, layer)| {
+                let color = *layer.get_inherited_text().get_color();
+                let background = layer
+                    .get_background_color()
+                    .resolve_to_absolute(previous.as_ref().unwrap_or(&color));
+                previous = Some(color);
+                background
+            })
+            .collect()
+    }
+
     fn from_content_property(node: ServoLayoutNode<'_>, context: &LayoutContext) -> Option<Self> {
         // If the `content` property is a single image URL, non-replaced boxes
         // and images get replaced with the given image.
@@ -386,6 +406,7 @@ impl ReplacedContents {
             is_content_replacement: false,
             selected: Arc::new(AtomicBool::new(node.replaced_is_selected())),
             selected_style: SharedStyle::new(node.selected_style(&context.style_context)),
+            highlight_colors: Self::highlight_colors(node, context),
             natural_size: NaturalSizes::from_width_and_height(width, height),
         })
     }
@@ -416,6 +437,7 @@ impl ReplacedContents {
             is_content_replacement: false,
             selected: Default::default(),
             selected_style: SharedStyle::new(node.selected_style(&context.style_context)),
+            highlight_colors: Self::highlight_colors(node, context),
             natural_size: NaturalSizes::from_width_and_height(0., 0.),
         }
     }
@@ -546,6 +568,7 @@ impl ReplacedContents {
                             base,
                             style: style.clone().into(),
                             selected_style: self.selected_style.clone(),
+                            highlight_colors: self.highlight_colors.clone(),
                             clip,
                             image_key: Some(image_key),
                             showing_broken_image_icon: image_info.showing_broken_image_icon,
@@ -566,6 +589,7 @@ impl ReplacedContents {
                         base,
                         style: style.clone().into(),
                         selected_style: self.selected_style.clone(),
+                        highlight_colors: self.highlight_colors.clone(),
                         clip,
                         image_key: video_info.image_key,
                         showing_broken_image_icon: false,
@@ -619,6 +643,7 @@ impl ReplacedContents {
                         base,
                         style: style.clone().into(),
                         selected_style: self.selected_style.clone(),
+                        highlight_colors: self.highlight_colors.clone(),
                         clip,
                         image_key: Some(image_key),
                         showing_broken_image_icon: false,
@@ -677,6 +702,7 @@ impl ReplacedContents {
                                 base,
                                 style: style.clone().into(),
                                 selected_style: self.selected_style.clone(),
+                                highlight_colors: self.highlight_colors.clone(),
                                 clip,
                                 image_key: Some(image_key),
                                 showing_broken_image_icon: false,

@@ -111,7 +111,7 @@ impl InnerDOMLayoutData {
         }
 
         for pseudo_layout_data in self.pseudo_boxes.iter() {
-            let Some(node_with_pseudo) = node.with_pseudo(pseudo_layout_data.pseudo) else {
+            let Some(node_with_pseudo) = node.with_pseudo(pseudo_layout_data.pseudo.clone()) else {
                 continue;
             };
             pseudo_layout_data
@@ -733,11 +733,11 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
 
     fn box_slot(&self) -> BoxSlot<'dom> {
         let pseudo_element_chain = self.pseudo_element_chain();
-        let Some(primary) = pseudo_element_chain.primary else {
+        let Some(primary) = pseudo_element_chain.primary() else {
             return self.ensure_inner_layout_data().self_box.clone().into();
         };
 
-        let Some(secondary) = pseudo_element_chain.secondary else {
+        let Some(secondary) = pseudo_element_chain.secondary() else {
             let primary_layout_data = self
                 .ensure_inner_layout_data()
                 .create_pseudo_layout_data(primary);
@@ -801,13 +801,13 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
     fn with_layout_box_base<T>(&self, callback: impl FnOnce(&LayoutBoxBase) -> T) -> Option<T> {
         let pseudo_element_chain = self.pseudo_element_chain();
         let inner_layout_data = self.inner_layout_data()?;
-        let Some(primary) = pseudo_element_chain.primary else {
+        let Some(primary) = pseudo_element_chain.primary() else {
             return inner_layout_data.with_layout_box_base(callback);
         };
 
         let primary_data = inner_layout_data.pseudo_layout_data(primary)?;
         drop(inner_layout_data);
-        let Some(secondary) = pseudo_element_chain.secondary else {
+        let Some(secondary) = pseudo_element_chain.secondary() else {
             return primary_data.borrow().with_layout_box_base(callback);
         };
 

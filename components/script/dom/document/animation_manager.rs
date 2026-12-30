@@ -198,7 +198,7 @@ impl AnimationManager {
             let position = match &timeline {
                 AnimationTimeline::Timeline(name) if name.value.is_none() => Some(0.),
                 _ => {
-                    resolve(cx, owner, &timeline, key.pseudo_element).and_then(|(source, axis, insets, options)| match insets {
+                    resolve(cx, owner, &timeline, key.pseudo_element.clone()).and_then(|(source, axis, insets, options)| match insets {
                         Some(values) => {
                             let view = crate::dom::types::ViewTimeline::measure_for(
                                 cx, &source, axis, &values,
@@ -338,7 +338,7 @@ impl AnimationManager {
             let rooted_nodes = self.rooted_animation_nodes.borrow();
             for (key, set) in sets.iter_mut() {
                 if rooted_nodes.get(&NoTrace(key.node)).is_some_and(|node| {
-                    !node.is_being_rendered_or_delegates_rendering(key.pseudo_element)
+                    !node.is_being_rendered_or_delegates_rendering(key.pseudo_element.clone())
                         && !(key.pseudo_element.is_none() && Self::rendered_by_svg_viewport(node))
                 }) {
                     set.cancel_all_animations();
@@ -719,7 +719,7 @@ impl AnimationManager {
                 pipeline_id,
                 event_type,
                 node: key.node,
-                pseudo_element: key.pseudo_element,
+                pseudo_element: key.pseudo_element.clone(),
                 property_or_animation_name: transition
                     .property_animation
                     .property_id()
@@ -769,7 +769,7 @@ impl AnimationManager {
                     TransitionOrAnimationEventType::AnimationStart
                 },
                 node,
-                pseudo_element: key.pseudo_element,
+                pseudo_element: key.pseudo_element.clone(),
                 property_or_animation_name: animation.name.clone(),
                 elapsed_time: elapsed,
             });
@@ -820,7 +820,7 @@ impl AnimationManager {
                 pipeline_id,
                 event_type,
                 node: key.node,
-                pseudo_element: key.pseudo_element,
+                pseudo_element: key.pseudo_element.clone(),
                 property_or_animation_name: animation.name.clone(),
                 elapsed_time,
             });

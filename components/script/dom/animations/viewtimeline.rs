@@ -200,7 +200,7 @@ impl ViewTimeline {
         Self::source_for(
             cx,
             self.subject.as_deref()?,
-            self.options.pseudo,
+            self.options.pseudo.clone(),
             self.timeline.Axis(),
         )
         .map(|source| source.element)
@@ -239,7 +239,7 @@ impl ViewTimeline {
         axis: ScrollAxis,
         options: &ViewOptions,
     ) -> Option<ViewGeometry> {
-        let scroll = Self::source_for(cx, subject, options.pseudo, axis)?;
+        let scroll = Self::source_for(cx, subject, options.pseudo.clone(), axis)?;
         let axis = scroll.resolved.unwrap_or(axis);
         let source = scroll.element;
         let node = source.upcast::<Node>();
@@ -269,7 +269,11 @@ impl ViewTimeline {
             let area = svg.graphics_viewport_area(cx, subject_node)?;
             window.timeline_box_after_reflow(svg.upcast(), None, area)?
         } else {
-            window.timeline_box_after_reflow(subject_node, options.pseudo, BoxAreaType::Border)?
+            window.timeline_box_after_reflow(
+                subject_node,
+                options.pseudo.clone(),
+                BoxAreaType::Border,
+            )?
         };
         let rect = subject_box.rect;
         let (origin, size) = if horizontal {

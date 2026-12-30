@@ -118,6 +118,14 @@ macro_rules! numeric_factories {
 impl CSSMethods<crate::DomTypeHolder> for CSS {
     css_units!(numeric_factories);
 
+    /// <https://drafts.csswg.org/css-highlight-api-1/#dom-css-highlights>
+    fn Highlights(
+        cx: &mut JSContext,
+        window: &Window,
+    ) -> DomRoot<crate::dom::highlightregistry::HighlightRegistry> {
+        window.Document().highlights(cx)
+    }
+
     /// <https://drafts.csswg.org/cssom/#the-css.escape()-method>
     fn Escape(_: &Window, ident: DOMString) -> Fallible<DOMString> {
         let mut escaped = String::new();

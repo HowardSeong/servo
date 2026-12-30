@@ -102,7 +102,7 @@ fn named_axis(
     name: &TimelineName,
     pseudo: Option<PseudoElement>,
 ) -> Option<(Axis, Option<ViewOptions>)> {
-    let style = match pseudo {
+    let style = match pseudo.clone() {
         Some(pseudo) => element.pseudo_style_without_reflow(pseudo)?,
         None => element.style_without_reflow()?,
     };
@@ -169,7 +169,7 @@ fn resolve_name(
     }
     let reference = declaration_tree(element, name.scope.shadow_order());
     if let Some(pseudo) = target_pseudo {
-        if let Some(axis) = named_axis(reference.as_deref(), element, name, Some(pseudo)) {
+        if let Some(axis) = named_axis(reference.as_deref(), element, name, Some(pseudo.clone())) {
             return Some((DomRoot::from_ref(element), axis, Some(pseudo)));
         }
         if element
@@ -233,7 +233,8 @@ fn resolve_name(
                 Some(PseudoElement::After),
                 Some(PseudoElement::Marker),
             ] {
-                let Some(axis) = named_axis(reference.as_deref(), candidate, name, pseudo) else {
+                let Some(axis) = named_axis(reference.as_deref(), candidate, name, pseudo.clone())
+                else {
                     continue;
                 };
                 found = Some((DomRoot::from_ref(candidate), axis, pseudo));
@@ -420,8 +421,8 @@ fn geometry(
     source.style(cx)?;
     let node = source.upcast::<Node>();
     let axis = options.resolved_axis.unwrap_or(axis);
-    if let Some(pseudo) = options.pseudo {
-        let style = source.pseudo_style_without_reflow(pseudo)?;
+    if let Some(pseudo) = options.pseudo.clone() {
+        let style = source.pseudo_style_without_reflow(pseudo.clone())?;
         let horizontal = physical_axis(axis, style.writing_mode.is_vertical()) == ScrollAxis::X;
         return fragment_scroll_frame(cx, node, false, horizontal, Some(pseudo));
     }

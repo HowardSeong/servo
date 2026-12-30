@@ -23,6 +23,10 @@ pub trait Setlike {
     /// The type of the key of the set.
     type Key: ToJSValConvertible + Clone; // clone is for impl<T: Setlike> Maplike for T
 
+    fn next_live_entry(&self, cx: &mut JSContext, cursor: u64) -> Option<(u32, u64)> {
+        (cursor < u64::from(self.size(cx))).then_some((cursor as u32, cursor + 1))
+    }
+
     fn get_index(&self, cx: &mut JSContext, index: u32) -> Option<Self::Key>;
 
     fn size(&self, cx: &mut JSContext) -> u32;
@@ -36,6 +40,10 @@ pub trait Setlike {
 // so we have impl<T: Maplike> Iterable for T
 // and minimal:
 impl<T: Setlike> Maplike for T {
+    fn next_live_entry(&self, cx: &mut JSContext, cursor: u64) -> Option<(u32, u64)> {
+        Setlike::next_live_entry(self, cx, cursor)
+    }
+
     type Key = <T as Setlike>::Key;
 
     type Value = <T as Setlike>::Key;
@@ -83,6 +91,10 @@ pub trait Maplike {
     /// The type of the value of the map.
     type Value: ToJSValConvertible;
 
+    fn next_live_entry(&self, cx: &mut JSContext, cursor: u64) -> Option<(u32, u64)> {
+        (cursor < u64::from(self.size(cx))).then_some((cursor as u32, cursor + 1))
+    }
+
     fn get_index(&self, cx: &mut JSContext, index: u32) -> Option<(Self::Key, Self::Value)>;
 
     fn get(&self, cx: &mut JSContext, key: Self::Key) -> Option<Self::Value>;
@@ -94,6 +106,10 @@ pub trait Maplike {
 }
 
 impl<T: Maplike> Iterable for T {
+    fn next_entry(&self, cx: &mut JSContext, cursor: u64) -> Option<(u32, u64)> {
+        Maplike::next_live_entry(self, cx, cursor)
+    }
+
     type Key = T::Key;
 
     type Value = T::Value;

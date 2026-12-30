@@ -84,6 +84,7 @@ impl<'dom> ModernContainerJob<'dom> {
                     }
                     last_style_from_display_contents = flex_text_run.style_from_display_contents;
                     inline_formatting_context_builder.push_text(
+                        builder.context,
                         flex_text_run.text,
                         &flex_text_run.info,
                         flex_text_run.info.node.text_node_selection(),

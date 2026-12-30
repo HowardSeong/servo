@@ -47,7 +47,7 @@ fn snapshot(owner: &Element) -> Vec<CssEffect> {
         Some(PseudoElement::Before),
         Some(PseudoElement::After),
     ] {
-        let key = AnimationSetKey::new(node.to_opaque(), pseudo);
+        let key = AnimationSetKey::new(node.to_opaque(), pseudo.clone());
         let Some(set) = sets.get(&key) else { continue };
         let first_transition = effects.len();
         for transition in &set.transitions {
@@ -62,7 +62,7 @@ fn snapshot(owner: &Element) -> Vec<CssEffect> {
                 attachment_range: None,
                 transition: true,
                 composition: style::values::computed::AnimationComposition::Replace,
-                pseudo,
+                pseudo: pseudo.clone(),
                 start: transition.start_time - transition.delay,
                 paused: None,
                 delay: transition.delay,
@@ -89,7 +89,7 @@ fn snapshot(owner: &Element) -> Vec<CssEffect> {
                 attachment_range: Some(animation.attachment_range.clone()),
                 transition: false,
                 composition: animation.composition,
-                pseudo,
+                pseudo: pseudo.clone(),
                 start: animation.started_at - animation.delay - iteration * animation.duration,
                 paused: match animation.state {
                     AnimationState::Paused(_) if !animation.timeline.is_auto() => {
@@ -222,7 +222,12 @@ impl Animation {
             if !animation.ignore_css_timeline.get() {
                 if !css.timeline.is_auto() {
                     if let Some((source, axis, insets, options)) =
-                        crate::dom::scrolltimeline::resolve(cx, owner, &css.timeline, css.pseudo)
+                        crate::dom::scrolltimeline::resolve(
+                            cx,
+                            owner,
+                            &css.timeline,
+                            css.pseudo.clone(),
+                        )
                     {
                         if !animation
                             .timeline

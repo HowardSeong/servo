@@ -101,3 +101,8 @@ partial namespace CSS {
     CSSUnitValue dppx(double value);
     CSSUnitValue fr(double value);
 };
+
+// https://drafts.csswg.org/css-highlight-api-1/#dom-css-highlights
+partial namespace CSS {
+    [SameObject] readonly attribute HighlightRegistry highlights;
+};

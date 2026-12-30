@@ -1603,7 +1603,7 @@ impl<'a> TopLayerContents<'a> {
                 .iter()
                 .position(|opaque_node| *opaque_node == tag.node)?,
             // This causes backdrop pseudos to be sorted first in the stacking context tree.
-            tag.pseudo_element_chain.primary != Some(PseudoElement::Backdrop),
+            tag.pseudo_element_chain.primary() != Some(PseudoElement::Backdrop),
         ))
     }
 

@@ -364,14 +364,14 @@ impl InlineFormattingContextBuilder {
     ) -> bool {
         let selection = info.node.text_node_selection();
         if !self.should_process_first_letter || !container_info.pseudo_element_chain().is_empty() {
-            self.push_text(text, info, selection);
+            self.push_text(layout_context, text, info, selection);
             return false;
         }
 
         let Some(first_letter_info) =
             container_info.with_pseudo_element(layout_context, PseudoElement::FirstLetter)
         else {
-            self.push_text(text, info, selection);
+            self.push_text(layout_context, text, info, selection);
             return false;
         };
 
@@ -395,6 +395,7 @@ impl InlineFormattingContextBuilder {
             });
 
             self.push_text(
+                layout_context,
                 Cow::Borrowed(&text[leading_whitespace_range]).into(),
                 info,
                 leading_whitespace_selection_range,
@@ -416,6 +417,7 @@ impl InlineFormattingContextBuilder {
                 .map(|range| range.map(|offset| offset - first_letter_range_u32.start))
         });
         self.push_text(
+            layout_context,
             first_letter_text.into(),
             &first_letter_info,
             first_letter_selection_range,
@@ -432,6 +434,7 @@ impl InlineFormattingContextBuilder {
                 .map(|range| range.map(|offset| offset - first_letter_range_u32.end))
         });
         self.push_text(
+            layout_context,
             Cow::Borrowed(&text[first_letter_range.end..]).into(),
             info,
             remaining_selection_range,
@@ -442,6 +445,7 @@ impl InlineFormattingContextBuilder {
 
     pub(crate) fn push_text<'dom>(
         &mut self,
+        context: &LayoutContext,
         text: BoxTreeString<'dom>,
         info: &NodeAndStyleInfo<'dom>,
         selection: Option<RangeAny<Utf32CodeUnits>>,
@@ -525,6 +529,7 @@ impl InlineFormattingContextBuilder {
                 character_range_in_ifc_text: new_character_range,
                 original_offset: original_size_before,
                 selection: AtomicRefCell::new(selection),
+                highlights: info.node.custom_highlights(&context.style_context),
                 needs_caret_placeholder,
                 paints_caret: info.node.text_node_paints_caret().into(),
                 offset_map: self.offset_map.clone(),

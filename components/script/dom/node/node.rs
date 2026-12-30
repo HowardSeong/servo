@@ -2349,7 +2349,7 @@ impl Node {
         self.rare_data
             .borrow()
             .as_ref()
-            .and_then(|rare_data| rare_data.implemented_pseudo_element)
+            .and_then(|rare_data| rare_data.implemented_pseudo_element.clone())
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#editing-host-of>

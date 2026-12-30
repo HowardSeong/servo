@@ -921,7 +921,7 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
         pseudo: &PseudoElement,
         _context: &mut MatchingContext<Self::Impl>,
     ) -> bool {
-        self.implemented_pseudo_element() == Some(*pseudo)
+        self.implemented_pseudo_element().as_ref() == Some(pseudo)
     }
 
     #[inline]

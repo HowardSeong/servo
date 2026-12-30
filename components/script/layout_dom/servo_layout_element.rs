@@ -169,9 +169,9 @@ impl<'dom> LayoutElement<'dom> for ServoLayoutElement<'dom> {
                 // cached before.
                 // Only direct, explicitly styled markers have a cached style.
                 // A nested ::before::marker must inherit from its generated list item.
-                let cascade = if pseudo_element.is_marker() &&
-                    (self.pseudo_element_chain.secondary.is_some() ||
-                        data.styles.pseudos.get(&pseudo_element).is_none())
+                let cascade = if pseudo_element.is_marker()
+                    && (self.pseudo_element_chain.secondary().is_some()
+                        || data.styles.pseudos.get(&pseudo_element).is_none())
                 {
                     PseudoElementCascadeType::Lazy
                 } else {
@@ -210,13 +210,13 @@ impl<'dom> LayoutElement<'dom> for ServoLayoutElement<'dom> {
         let element_style = data.styles.primary();
         let pseudo_element_chain = self.pseudo_element_chain();
 
-        let primary_pseudo_style = match pseudo_element_chain.primary {
+        let primary_pseudo_style = match pseudo_element_chain.primary() {
             Some(pseudo_element) => {
                 get_style_for_pseudo_element(&data, element_style, pseudo_element)
             },
             None => return element_style.clone(),
         };
-        match pseudo_element_chain.secondary {
+        match pseudo_element_chain.secondary() {
             Some(pseudo_element) => {
                 get_style_for_pseudo_element(&data, &primary_pseudo_style, pseudo_element)
             },

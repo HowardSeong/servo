@@ -152,6 +152,7 @@ pub(crate) struct ImageFragment {
     /// The style to use for the selection overlay if this [`ImageFragment`] is
     /// selected.
     pub selected_style: SharedStyle,
+    pub highlight_colors: Vec<style::color::AbsoluteColor>,
     pub clip: PhysicalRect<Au>,
     pub image_key: Option<ImageKey>,
     pub showing_broken_image_icon: bool,

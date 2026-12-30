@@ -45,6 +45,11 @@ pub(crate) enum IteratorType {
 
 /// A DOM object that can be iterated over using a pair value iterator.
 pub trait Iterable {
+    /// Return the live entry index and the cursor for the next call.
+    fn next_entry(&self, cx: &mut JSContext, cursor: u64) -> Option<(u32, u64)> {
+        (cursor < u64::from(self.get_iterable_length(cx))).then_some((cursor as u32, cursor + 1))
+    }
+
     /// The type of the key of the iterator pair.
     type Key: ToJSValConvertible;
     /// The type of the value of the iterator pair.
@@ -75,7 +80,7 @@ pub struct IterableIterator<
     reflector: Reflector,
     iterable: Dom<T>,
     type_: IteratorType,
-    index: Cell<u32>,
+    cursor: Cell<Option<u64>>,
     _marker: NoTrace<PhantomData<D>>,
 }
 
@@ -131,7 +136,7 @@ impl<D: DomTypes, T: DomObjectIteratorWrap<D> + JSTraceable + Iterable + DomGlob
             reflector: Reflector::new(),
             type_,
             iterable: Dom::from_ref(iterable),
-            index: Cell::new(0),
+            cursor: Cell::new(Some(0)),
             _marker: NoTrace(PhantomData),
         });
         let global = D::GlobalScope::from_current_realm(realm);
@@ -141,38 +146,40 @@ impl<D: DomTypes, T: DomObjectIteratorWrap<D> + JSTraceable + Iterable + DomGlob
     /// Return the next value from the iterable object.
     #[expect(non_snake_case)]
     pub fn Next(&self, cx: &mut JSContext, return_value: MutableHandleObject) -> Fallible<()> {
-        let index = self.index.get();
         rooted!(&in(cx) let mut value = UndefinedValue());
-        let result = if index >= self.iterable.get_iterable_length(cx) {
-            dict_return(cx, return_value, true, value.handle())
-        } else {
-            match self.type_ {
-                IteratorType::Keys => {
-                    self.iterable
-                        .get_key_at_index(cx, index)
-                        .to_jsval(cx, value.handle_mut());
-                    dict_return(cx, return_value, false, value.handle())
-                },
-                IteratorType::Values => {
-                    self.iterable
-                        .get_value_at_index(cx, index)
-                        .to_jsval(cx, value.handle_mut());
-                    dict_return(cx, return_value, false, value.handle())
-                },
-                IteratorType::Entries => {
-                    rooted!(&in(cx) let mut key = UndefinedValue());
-                    self.iterable
-                        .get_key_at_index(cx, index)
-                        .to_jsval(cx, key.handle_mut());
-                    self.iterable
-                        .get_value_at_index(cx, index)
-                        .to_jsval(cx, value.handle_mut());
-                    key_and_value_return(cx, return_value, key.handle(), value.handle())
-                },
-            }
+        let Some((index, next)) = self
+            .cursor
+            .get()
+            .and_then(|cursor| self.iterable.next_entry(cx, cursor))
+        else {
+            self.cursor.set(None);
+            return dict_return(cx, return_value, true, value.handle());
         };
-        self.index.set(index + 1);
-        result
+        self.cursor.set(Some(next));
+        match self.type_ {
+            IteratorType::Keys => {
+                self.iterable
+                    .get_key_at_index(cx, index)
+                    .to_jsval(cx, value.handle_mut());
+                dict_return(cx, return_value, false, value.handle())
+            },
+            IteratorType::Values => {
+                self.iterable
+                    .get_value_at_index(cx, index)
+                    .to_jsval(cx, value.handle_mut());
+                dict_return(cx, return_value, false, value.handle())
+            },
+            IteratorType::Entries => {
+                rooted!(&in(cx) let mut key = UndefinedValue());
+                self.iterable
+                    .get_key_at_index(cx, index)
+                    .to_jsval(cx, key.handle_mut());
+                self.iterable
+                    .get_value_at_index(cx, index)
+                    .to_jsval(cx, value.handle_mut());
+                key_and_value_return(cx, return_value, key.handle(), value.handle())
+            },
+        }
     }
 }
 

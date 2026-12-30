@@ -39,6 +39,8 @@ pub(crate) mod cssunitvalue;
 pub(crate) mod fontface;
 pub(crate) mod fontfaceset;
 pub(crate) mod fontfacesetloadevent;
+pub(crate) mod highlight;
+pub(crate) mod highlightregistry;
 pub(crate) mod stylepropertymapreadonly;
 pub(crate) mod stylesheet;
 pub(crate) mod stylesheetcontentscache;

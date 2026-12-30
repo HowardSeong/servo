@@ -332,6 +332,10 @@ impl Range {
             return;
         }
 
+        self.start_container()
+            .owner_doc()
+            .invalidate_highlight_ranges();
+
         // Clearing the selection might, in turn, call `Self::disassociate_selection`, so
         // a `SmallVec` is necessary here to avoid a borrow hazard.
         let selections: SmallVec<[DomRoot<Selection>; 1]> = self

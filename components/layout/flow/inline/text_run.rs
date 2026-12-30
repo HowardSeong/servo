@@ -387,6 +387,8 @@ pub(crate) struct SharedTextRunData {
     /// selection.
     // TODO: make this more compact with a pair of `AtomicUsize`?
     pub selection: AtomicRefCell<Option<RangeAny<Utf32CodeUnits>>>,
+    #[ignore_malloc_size_of = "Styles are shared with the style engine"]
+    pub highlights: Vec<(RangeAny<Utf32CodeUnits>, ServoArc<ComputedValues>)>,
     /// Whether a caret should be painted when the selection is an empty range (start == end)
     pub paints_caret: AtomicBool,
     /// Whether a caret placeholder should be added for empty text runs or for empty
