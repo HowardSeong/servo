@@ -4,6 +4,7 @@
 
 pub mod audio_decoder;
 pub mod audio_sink;
+mod recorder;
 pub mod audio_stream_reader;
 mod datachannel;
 mod device_monitor;
@@ -197,6 +198,10 @@ impl GStreamerBackend {
 }
 
 impl Backend for GStreamerBackend {
+    fn supports_webm_audio_recording(&self) -> bool {
+        recorder::available()
+    }
+
     #[expect(clippy::redundant_clone, reason = "False positive")]
     fn create_player(
         &self,

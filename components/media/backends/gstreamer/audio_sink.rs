@@ -27,6 +27,7 @@ pub struct GStreamerAudioSink {
     sample_rate: Cell<f32>,
     audio_info: RefCell<Option<gstreamer_audio::AudioInfo>>,
     sample_offset: Cell<u64>,
+    taps: RefCell<Option<crate::recorder::AudioTaps>>,
 }
 
 impl GStreamerAudioSink {
@@ -51,6 +52,7 @@ impl GStreamerAudioSink {
             sample_rate: Cell::new(DEFAULT_SAMPLE_RATE),
             audio_info: RefCell::new(None),
             sample_offset: Cell::new(0),
+            taps: RefCell::new(None),
         })
     }
 }
@@ -152,12 +154,9 @@ impl AudioSink for GStreamerAudioSink {
             .map_err(|error| {
                 AudioSinkError::Backend(format!("audioconvert creation failed: {error:?}"))
             })?;
-        let sink = socket
-            .as_any()
-            .downcast_ref::<GstreamerMediaSocket>()
-            .unwrap()
-            .proxy_sink()
-            .clone();
+        let socket = socket.as_any().downcast_ref::<GstreamerMediaSocket>().unwrap();
+        *self.taps.borrow_mut() = socket.taps.clone();
+        let sink = socket.proxy_sink().clone();
 
         self.pipeline
             .add_many([&appsrc, &convert, &sink])
@@ -237,6 +236,9 @@ impl AudioSink for GStreamerAudioSink {
             self.sample_offset.set(sample_offset);
         }
 
+        if let Some(taps) = &*self.taps.borrow() {
+            taps.push(&buffer, audio_info);
+        }
         self.appsrc
             .push_buffer(buffer)
             .map(|_| ())

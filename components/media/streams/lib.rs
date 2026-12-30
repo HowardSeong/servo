@@ -12,7 +12,16 @@ use malloc_size_of::MallocSizeOf;
 use malloc_size_of_derive::MallocSizeOf;
 pub use registry::*;
 
+pub trait AudioRecording: Send {
+    fn pause(&self, paused: bool);
+    fn take_bytes(&self) -> Vec<u8>;
+    fn finish(self: Box<Self>) -> Result<Vec<u8>, ()>;
+}
+
 pub trait MediaStream: Any + Send {
+    fn record_audio(&self, _bitrate: u32) -> Option<Box<dyn AudioRecording>> {
+        None
+    }
     fn as_any(&self) -> &dyn Any;
     fn as_mut_any(&mut self) -> &mut dyn Any;
     fn set_id(&mut self, id: registry::MediaStreamId);

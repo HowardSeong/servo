@@ -31,6 +31,7 @@ pub static RTP_CAPS_VP8: LazyLock<gstreamer::Caps> = LazyLock::new(|| {
 });
 
 pub struct GStreamerMediaStream {
+    taps: Option<crate::recorder::AudioTaps>,
     id: Option<MediaStreamId>,
     type_: MediaStreamType,
     elements: Vec<gstreamer::Element>,
@@ -38,6 +39,10 @@ pub struct GStreamerMediaStream {
 }
 
 impl MediaStream for GStreamerMediaStream {
+    fn record_audio(&self, bitrate: u32) -> Option<Box<dyn servo_media_streams::AudioRecording>> {
+        crate::recorder::Recorder::start(self.taps.as_ref()?, bitrate)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -58,6 +63,7 @@ impl MediaStream for GStreamerMediaStream {
 impl GStreamerMediaStream {
     pub fn new(type_: MediaStreamType, elements: Vec<gstreamer::Element>) -> Self {
         Self {
+            taps: None,
             id: None,
             type_,
             elements,
@@ -228,7 +234,14 @@ impl GStreamerMediaStream {
             MediaStreamType::Video => Self::create_video_from(proxy_src),
         };
 
-        (stream, GstreamerMediaSocket { proxy_sink })
+        let taps = (ty == MediaStreamType::Audio).then(crate::recorder::AudioTaps::default);
+        if let Some(source) = get_stream(&stream)
+            && let Ok(mut source) = source.lock()
+            && let Some(source) = source.as_mut_any().downcast_mut::<Self>()
+        {
+            source.taps = taps.clone();
+        }
+        (stream, GstreamerMediaSocket { proxy_sink, taps })
     }
 }
 
@@ -274,6 +287,8 @@ impl MediaOutput for MediaSink {
 
 #[derive(MallocSizeOf)]
 pub struct GstreamerMediaSocket {
+    #[ignore_malloc_size_of = "Shared with encoder"]
+    pub(crate) taps: Option<crate::recorder::AudioTaps>,
     #[ignore_malloc_size_of = "External Type"]
     proxy_sink: gstreamer::Element,
 }

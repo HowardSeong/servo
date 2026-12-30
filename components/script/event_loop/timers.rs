@@ -208,6 +208,7 @@ impl RootedOneshotTimerOrJsCallback {
 //     `invoke<T: DomObject>(self: Box<Self>, this: &T, js_timers: &JsTimers);`.
 #[derive(JSTraceable, MallocSizeOf)]
 pub(crate) enum OneshotTimerCallback {
+    Recording(crate::dom::bindings::root::Dom<crate::dom::mediarecorder::MediaRecorder>),
     KeyboardEscape,
     XhrTimeout(XHRTimeoutCallback),
     EventSourceTimeout(EventSourceTimeoutCallback),
@@ -234,6 +235,7 @@ pub(crate) enum OneshotTimerCallback {
 impl OneshotTimerCallback {
     fn invoke(self, cx: &mut JSContext, global: &GlobalScope) {
         match self {
+            OneshotTimerCallback::Recording(recorder) => recorder.tick(),
             OneshotTimerCallback::KeyboardEscape => {
                 if let Some(keyboard) = global.as_window().maybe_keyboard() {
                     keyboard.escape_timeout(cx);

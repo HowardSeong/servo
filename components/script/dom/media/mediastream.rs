@@ -8,6 +8,7 @@ use script_bindings::cell::{DomRefCell, Ref};
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use servo_media::streams::MediaStreamType;
 use servo_media::streams::registry::MediaStreamId;
+use std::cell::Cell;
 
 use crate::dom::bindings::codegen::Bindings::MediaStreamBinding::MediaStreamMethods;
 use crate::dom::bindings::codegen::Bindings::MediaStreamTrackBinding::MediaStreamTrackMethods;
@@ -24,6 +25,7 @@ use crate::dom::window::Window;
 pub(crate) struct MediaStream {
     eventtarget: EventTarget,
     stream_id: String,
+    revision: Cell<u64>,
     tracks: DomRefCell<Vec<Dom<MediaStreamTrack>>>,
 }
 
@@ -32,6 +34,7 @@ impl MediaStream {
         MediaStream {
             eventtarget: EventTarget::new_inherited(),
             stream_id: uuid::Uuid::new_v4().to_string(),
+            revision: Cell::new(0),
             tracks: DomRefCell::new(vec![]),
         }
     }
@@ -67,8 +70,14 @@ impl MediaStream {
         Ref::map(self.tracks.borrow(), |tracks| &**tracks)
     }
 
+    // Removing and restoring a track within one task also invalidates a recording.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision.get()
+    }
+
     pub(crate) fn add_track(&self, track: &MediaStreamTrack) {
-        self.tracks.borrow_mut().push(Dom::from_ref(track))
+        self.tracks.borrow_mut().push(Dom::from_ref(track));
+        self.revision.set(self.revision.get().wrapping_add(1));
     }
 }
 
@@ -162,7 +171,11 @@ impl MediaStreamMethods<crate::DomTypeHolder> for MediaStream {
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastream-removetrack>
     fn RemoveTrack(&self, track: &MediaStreamTrack) {
-        self.tracks.borrow_mut().retain(|x| *x != track);
+        let mut tracks = self.tracks.borrow_mut();
+        if let Some(index) = tracks.iter().position(|item| *item == track) {
+            tracks.remove(index);
+            self.revision.set(self.revision.get().wrapping_add(1));
+        }
     }
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastream-clone>
