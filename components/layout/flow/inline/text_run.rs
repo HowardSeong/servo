@@ -502,7 +502,7 @@ pub(crate) struct TextRun {
     /// The [`TextRunItem`]s of this text run. This is produced by segmenting the incoming text
     /// by things such as font and script as well as separating out hard line breaks.
     /// segments, and shaped.
-    pub items: Vec<TextRunItem>,
+    pub items: SmallVec<[TextRunItem; 1]>,
 }
 
 impl TextRun {
@@ -572,7 +572,7 @@ impl TextRun {
         formatting_context_text: &str,
         bidi_levels: &BidiLevels,
         parent_style: &ServoArc<ComputedValues>,
-    ) -> Vec<TextRunItem> {
+    ) -> SmallVec<[TextRunItem; 1]> {
         let font_style = parent_style.clone_font();
         let language = font_style._x_lang.0.clone();
         let language_override = Some(font_style.font_language_override)
@@ -606,9 +606,9 @@ impl TextRun {
         let text_rendering = inherited_text_style.text_rendering;
 
         let mut current: Option<TextRunSegment> = None;
-        let mut results = Vec::new();
+        let mut results = SmallVec::new();
         let finish_current_segment =
-            |current: &mut Option<TextRunSegment>, results: &mut Vec<TextRunItem>| {
+            |current: &mut Option<TextRunSegment>, results: &mut SmallVec<[TextRunItem; 1]>| {
                 if let Some(current) = current.take() {
                     results.push(TextRunItem::TextSegment(Box::new(current)));
                 }

@@ -45,9 +45,9 @@ pub(crate) struct InlineFormattingContextBuilder {
     /// the [`InlineFormattingContext`], but the styles they provide do style their children.
     pub shared_inline_styles_stack: Vec<SharedInlineStyles>,
 
-    /// The collection of text strings that make up this [`InlineFormattingContext`] under
-    /// construction.
-    pub text_segments: Vec<String>,
+    /// Append transformed runs and bidi controls directly to the string shared by the
+    /// completed formatting context. Run boundaries are byte offsets, not references.
+    pub text_content: String,
 
     /// A slot used to share the full text string of the [`InlineFormattingContext`] this
     /// builder will ultimately build.
@@ -174,7 +174,7 @@ impl InlineFormattingContextBuilder {
     }
 
     fn push_control_character_string(&mut self, string_to_push: &str) {
-        self.text_segments.push(string_to_push.to_owned());
+        self.text_content.push_str(string_to_push);
         // string_to_push is always small
         self.current_text_offset += Utf8CodeUnits::length_of(AssumeUnder4GB, string_to_push);
 
@@ -456,7 +456,7 @@ impl InlineFormattingContextBuilder {
         let bidi_class_map = CodePointMapData::<BidiClass>::new();
         let white_space_collapse = info.style.get_white_space_collapse();
         let mut character_count = Utf32CodeUnits(0);
-        let mut new_text = String::with_capacity(text.len());
+        let start = self.text_content.len();
         for iteration in TextTransformationIterator::new(
             &text,
             &info.style,
@@ -492,12 +492,13 @@ impl InlineFormattingContextBuilder {
                         WhiteSpaceCollapse::PreserveSpaces => unreachable!(),
                     };
 
-                new_text.push(character)
+                self.text_content.push(character)
             }
         }
 
         let needs_caret_placeholder = info.node.text_node_needs_caret_placeholder();
         self.is_empty &= !needs_caret_placeholder;
+        let new_text = &self.text_content[start..];
         if new_text.is_empty() && !needs_caret_placeholder {
             return;
         }
@@ -509,15 +510,13 @@ impl InlineFormattingContextBuilder {
         }
 
         // TODO: ensure layout doesn’t handle more than 4 GiB at a time?
-        let new_text_len = Utf8CodeUnits::length_of(AssumeUnder4GB, &new_text);
+        let new_text_len = Utf8CodeUnits::length_of(AssumeUnder4GB, new_text);
         let new_utf8_range = self.current_text_offset..self.current_text_offset + new_text_len;
         self.current_text_offset = new_utf8_range.end;
 
         let new_character_range =
             self.current_character_offset..self.current_character_offset + character_count;
         self.current_character_offset = new_character_range.end;
-
-        self.text_segments.push(new_text);
 
         let current_inline_styles = self.shared_inline_styles();
         let box_slot = info.node.is_text_node().then(|| info.node.box_slot());
