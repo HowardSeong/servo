@@ -88,18 +88,26 @@ pub(super) fn metadata(data: &[u8]) -> Option<Metadata> {
     (!result.video_tracks.is_empty() || !result.audio_tracks.is_empty()).then_some(result)
 }
 
-
 #[derive(Default, MallocSizeOf)]
 pub(super) struct FragmentIndex {
     partial: Vec<u8>,
     tracks: Vec<Track>,
-    pending: Vec<(u32, f64, f64)>,
+    pending: Vec<FragmentSpan>,
     skip: u64,
     in_mdat: bool,
 }
 
 #[derive(MallocSizeOf)]
+struct FragmentSpan {
+    id: u32,
+    start: f64,
+    last_presentation: f64,
+    end: f64,
+}
+
+#[derive(MallocSizeOf)]
 struct Track {
+    last_presentation: f64,
     id: u32,
     scale: f64,
     shift: f64,
@@ -154,6 +162,7 @@ fn track_info(movie: &[u8], track: &[u8]) -> Option<Track> {
         }
     }
     Some(Track {
+        last_presentation: 0.,
         id,
         scale,
         shift,
@@ -165,7 +174,7 @@ fn track_info(movie: &[u8], track: &[u8]) -> Option<Track> {
 impl Track {
     // Decode time plus composition offset gives presentation time. Take the
     // extrema across samples because B frames can arrive out of order.
-    fn span(&self, fragment: &[u8]) -> Option<(u32, f64, f64)> {
+    fn span(&self, fragment: &[u8]) -> Option<FragmentSpan> {
         let header = child(fragment, b"tfhd")?;
         let flags = word(header, 0)?;
         let default_duration = if flags & 8 != 0 {
@@ -178,6 +187,7 @@ impl Track {
         };
         let mut decode = ticks(child(fragment, b"tfdt")?, 4)? as i128;
         let mut start = i128::MAX;
+        let mut latest = i128::MIN;
         let mut end = i128::MIN;
         for (_, run) in boxes(fragment).filter(|(kind, _)| kind == b"trun") {
             let flags = word(run, 0)?;
@@ -187,9 +197,13 @@ impl Track {
             if offset.checked_add(stride.checked_mul(count as usize)?)? > run.len() {
                 return None;
             }
+            if count == 0 {
+                continue;
+            }
             if stride == 0 {
                 start = start.min(decode);
                 decode += i128::from(default_duration) * i128::from(count);
+                latest = latest.max(decode - i128::from(default_duration));
                 end = end.max(decode);
                 continue;
             }
@@ -211,21 +225,32 @@ impl Track {
                     0
                 };
                 start = start.min(decode + composition);
+                latest = latest.max(decode + composition);
                 decode += i128::from(duration);
                 end = end.max(decode + composition);
             }
         }
-        (end > start).then(|| {
-            (
-                self.id,
-                (start as f64 / self.scale + self.shift).max(0.),
-                end as f64 / self.scale + self.shift,
-            )
+        (end > start).then(|| FragmentSpan {
+            id: self.id,
+            start: (start as f64 / self.scale + self.shift).max(0.),
+            last_presentation: latest as f64 / self.scale + self.shift,
+            end: end as f64 / self.scale + self.shift,
         })
     }
 }
 
 impl FragmentIndex {
+    pub(super) fn initialized(&self) -> bool {
+        !self.tracks.is_empty()
+    }
+
+    pub(super) fn reset_parser(&mut self) {
+        self.pending.clear();
+        self.partial.clear();
+        self.skip = 0;
+        self.in_mdat = false;
+    }
+
     // Only retain header boxes. Skip mdat payload across append boundaries
     // and publish the corresponding timestamps once the whole box has arrived.
     pub(super) fn append(&mut self, mut bytes: &[u8]) -> Option<Metadata> {
@@ -236,9 +261,11 @@ impl FragmentIndex {
                 bytes = &bytes[n as usize..];
                 self.skip -= n;
                 if self.skip == 0 && self.in_mdat {
-                    for (id, start, end) in self.pending.drain(..) {
-                        if let Some(track) = self.tracks.iter_mut().find(|t| t.id == id) {
-                            let _ = track.ranges.add(start, end);
+                    for span in self.pending.drain(..) {
+                        if let Some(track) = self.tracks.iter_mut().find(|t| t.id == span.id) {
+                            track.last_presentation =
+                                track.last_presentation.max(span.last_presentation);
+                            let _ = track.ranges.add(span.start, span.end);
                         }
                     }
                 }
@@ -301,6 +328,22 @@ impl FragmentIndex {
             self.partial.clear();
         }
         result
+    }
+
+    // Duration validation uses all tracks, including samples outside
+    // the intersection exposed by SourceBuffer.buffered.
+    pub(super) fn duration_limits(&self) -> (f64, f64) {
+        self.tracks
+            .iter()
+            .fold((0_f64, 0_f64), |(latest, end), track| {
+                let ranges = &track.ranges;
+                let track_end = ranges
+                    .len()
+                    .checked_sub(1)
+                    .and_then(|i| ranges.end(i).ok())
+                    .unwrap_or(0.);
+                (latest.max(track.last_presentation), end.max(track_end))
+            })
     }
 
     pub(super) fn buffered(&self, ended: bool) -> Option<TimeRangesContainer> {

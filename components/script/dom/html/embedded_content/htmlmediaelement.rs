@@ -274,6 +274,7 @@ pub(crate) struct HTMLMediaElement {
     media_segments: RefCell<BufferedDataSource>,
     #[no_trace]
     media_replay: RefCell<MediaReplay>,
+    deferred_media_seek: Cell<bool>,
     /// Latest fetch request context.
     current_fetch_context: RefCell<Option<HTMLMediaElementFetchContext>>,
     /// Media controls id.
@@ -454,6 +455,7 @@ impl HTMLMediaElement {
             media_source: Default::default(),
             media_segments: RefCell::new(BufferedDataSource::new()),
             media_replay: Default::default(),
+            deferred_media_seek: Cell::new(false),
             media_controls_id: DomRefCell::new(None),
             did_perform_automatic_track_selection: Default::default(),
             position_when_time_marches_on_ran: Default::default(),
@@ -1088,11 +1090,11 @@ impl HTMLMediaElement {
                 // > to fire an event named timeupdate at the element,
                 // > and queue a media element task given the media element
                 // > to fire an event named waiting at the element.
-                if was_potentially_playing &&
-                    !self.ended_playback(LoopCondition::Included) &&
-                    !self.error.get().is_none() &&
-                    !self.is_paused_for_user_interaction() &&
-                    !self.is_paused_for_in_band_content()
+                if was_potentially_playing
+                    && !self.ended_playback(LoopCondition::Included)
+                    && self.error.get().is_none()
+                    && !self.is_paused_for_user_interaction()
+                    && !self.is_paused_for_in_band_content()
                 {
                     self.queue_media_element_task_to_fire_event(atom!("timeupdate"));
                     self.queue_media_element_task_to_fire_event(atom!("waiting"));
@@ -2225,13 +2227,24 @@ impl HTMLMediaElement {
         // Step 11. Set the current playback position to the new playback position.
         self.current_playback_position.set(time);
 
-        if let Some(ref player) = *self.player.borrow() &&
-            let Err(error) = player.lock().unwrap().seek(time)
-        {
-            error!("Could not seek player: {error:?}");
-        }
-
         self.current_seek_position.set(time);
+        if self.waiting_for_segment() {
+            self.deferred_media_seek.set(true);
+            let this = Trusted::new(self);
+            let generation = self.generation_id.get();
+            self.owner_global()
+                .task_manager()
+                .media_element_task_source()
+                .queue(task!(media_source_wait_for_segment: move |cx| {
+                    let element = this.root();
+                    if generation == element.generation_id.get() && element.waiting_for_segment() {
+                        element.change_ready_state(cx, ReadyState::HaveMetadata);
+                    }
+                }));
+        } else {
+            self.deferred_media_seek.set(false);
+            self.seek_player(time);
+        }
 
         // Step 12. Wait until the user agent has established whether or not the media data for the
         // new playback position is available, and, if it is, until it has decoded enough data to
@@ -2271,6 +2284,9 @@ impl HTMLMediaElement {
         // Step 17. Queue a media element task given the media element to fire an event named seeked
         // at the element.
         self.queue_media_element_task_to_fire_event(atom!("seeked"));
+        if self.media_source.get().is_some() && self.ready_state.get() == ReadyState::HaveMetadata {
+            self.change_ready_state(cx, ReadyState::HaveFutureData);
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#poster-frame>
@@ -2417,6 +2433,7 @@ impl HTMLMediaElement {
             self.media_source.set(None);
             self.media_segments.borrow_mut().reset();
             self.media_replay.replace(MediaReplay::default());
+            self.deferred_media_seek.set(false);
             source.detach();
         }
         if self.player.borrow().is_none() {
@@ -2777,12 +2794,13 @@ impl HTMLMediaElement {
         // in principle infinite), update the duration attribute to the value positive Infinity.
         // Note: The user agent will queue a media element task given the media element to fire an
         // event named durationchange at the element at this point.
-        self.duration.set(
-            metadata
-                .duration
-                .map_or(f64::INFINITY, |duration| duration.as_secs_f64()),
-        );
-        self.queue_media_element_task_to_fire_event(atom!("durationchange"));
+        if self
+            .media_source
+            .get()
+            .is_none_or(|source| !source.has_explicit_duration())
+        {
+            self.playback_duration_changed(metadata.duration);
+        }
 
         // Step 5. For video elements, set the videoWidth and videoHeight attributes, and queue a
         // media element task given the media element to fire an event named resize at the media
@@ -2852,8 +2870,12 @@ impl HTMLMediaElement {
     }
 
     pub(crate) fn playback_duration_changed(&self, duration: Option<Duration>) {
-        let duration = duration.map_or(f64::INFINITY, |duration| duration.as_secs_f64());
+        self.set_media_duration(duration.map_or(f64::INFINITY, |duration| duration.as_secs_f64()));
+    }
 
+    // Preserve WebIDL unrestricted double values, including subnanosecond
+    // durations, instead of quantizing them to the decoder clock.
+    pub(crate) fn set_media_duration(&self, duration: f64) {
         if self.duration.get() == duration {
             return;
         }
@@ -2933,6 +2955,30 @@ impl HTMLMediaElement {
             queue.add_buffer_to_queue(DataBuffer::EndOfStream);
         }
         true
+    }
+
+    pub(crate) fn reopen_media_segments(&self) -> Fallible<()> {
+        let mut replay = self.media_replay.borrow_mut();
+        let mut queue = self.media_segments.borrow_mut();
+        if queue.buffers.back() == Some(&DataBuffer::EndOfStream) {
+            queue.buffers.pop_back();
+        } else if replay.finished && replay.end > 0 {
+            // A flush seek resets the downstream EOS latch. SeekData then
+            // supplies the retained input, now without a terminal marker.
+            if replay.start != 0 {
+                return Err(Error::NotSupported(None));
+            }
+            let player = self.player.borrow();
+            player
+                .as_ref()
+                .ok_or(Error::InvalidState(None))?
+                .lock()
+                .unwrap()
+                .seek(self.current_playback_position.get())
+                .map_err(|_| Error::InvalidState(None))?;
+        }
+        replay.finished = false;
+        Ok(())
     }
 
     pub(crate) fn queue_media_segment(&self, bytes: Option<Vec<u8>>) -> Result<(), ()> {
@@ -3110,11 +3156,48 @@ impl HTMLMediaElement {
         );
     }
 
+    fn seek_player(&self, time: f64) {
+        if let Some(ref player) = *self.player.borrow()
+            && let Err(error) = player.lock().unwrap().seek(time)
+        {
+            error!("Could not seek player: {error:?}");
+        }
+    }
+
+    pub(crate) fn resume_buffered_seek(&self) {
+        if self.deferred_media_seek.get() && self.seeking.get() && !self.waiting_for_segment() {
+            self.deferred_media_seek.set(false);
+            self.seek_player(self.current_seek_position.get());
+        }
+    }
+
+    fn waiting_for_segment(&self) -> bool {
+        if !self.seeking.get() {
+            return false;
+        }
+        let Some(source) = self.media_source.get() else {
+            return false;
+        };
+        let time = self.current_seek_position.get();
+        if source.ended() || time >= self.Duration() {
+            return false;
+        }
+        let Some(ranges) = source.buffered() else {
+            return false;
+        };
+        !(0..ranges.len()).any(|i| {
+            let start = ranges.start(i).unwrap();
+            let end = ranges.end(i).unwrap();
+            // A short initial gap can precede the first video presentation.
+            (time + 0.000001 >= start || (i == 0 && start <= 0.1)) && time < end
+        })
+    }
+
     fn playback_seek_done(&self, cx: &JSContext, position: f64) {
         // If the seek was initiated by script or by the user agent itself continue with the
         // following steps, otherwise abort.
         let delta = (position - self.current_seek_position.get()).abs();
-        if !self.seeking.get() || delta > SEEK_POSITION_THRESHOLD {
+        if !self.seeking.get() || delta > SEEK_POSITION_THRESHOLD || self.waiting_for_segment() {
             return;
         }
 
@@ -3129,6 +3212,12 @@ impl HTMLMediaElement {
     }
 
     fn playback_state_changed(&self, cx: &mut JSContext, state: &PlaybackState) {
+        if self.seeking.get()
+            && self.media_source.get().is_some()
+            && self.ready_state.get() == ReadyState::HaveMetadata
+        {
+            return;
+        }
         let mut media_session_playback_state = MediaSessionPlaybackState::None_;
         match *state {
             PlaybackState::Paused => {
@@ -4634,9 +4723,13 @@ impl HTMLMediaElementEventHandler {
                 // duration incrementally. A shorter estimate must not initiate
                 // another seek or undo an explicit MediaSource duration change.
                 let current = element.Duration();
-                if element.media_source.get().is_none() || current.is_nan() ||
-                    duration.is_some_and(|value| current.is_infinite() || value.as_secs_f64() > current)
-                {
+                if element.media_source.get().is_none_or(|source| {
+                    !source.has_explicit_duration()
+                        && (current.is_nan()
+                            || duration.is_some_and(|value| {
+                                current.is_infinite() || value.as_secs_f64() > current
+                            }))
+                }) {
                     element.playback_duration_changed(duration);
                 }
             },

@@ -94,6 +94,10 @@ impl MediaSource {
         }
     }
 
+    pub(crate) fn has_explicit_duration(&self) -> bool {
+        !self.duration.get().is_nan()
+    }
+
     pub(crate) fn ended(&self) -> bool {
         self.ended.get()
     }
@@ -266,6 +270,19 @@ impl MediaSource {
         true
     }
 
+    pub(crate) fn resume_appending(&self) -> Fallible<()> {
+        if self.ended.get() {
+            let element = self.element()?;
+            element.reopen_media_segments()?;
+            self.ended.set(false);
+            for buffer in self.active.items() {
+                buffer.invalidate_ranges();
+            }
+            self.notify("sourceopen");
+        }
+        self.open()
+    }
+
     pub(crate) fn open(&self) -> Fallible<()> {
         if self.ReadyState() != ReadyState::Open {
             return Err(Error::InvalidState(None));
@@ -334,9 +351,17 @@ impl MediaSourceMethods<crate::DomTypeHolder> for MediaSource {
             return Err(Error::Type(c"Invalid duration".to_owned()));
         }
         self.idle()?;
+        let mut adjusted = value;
+        for buffer in self.buffers.items() {
+            let (latest, end) = buffer.duration_limits();
+            if value < latest {
+                return Err(Error::InvalidState(None));
+            }
+            adjusted = adjusted.max(end);
+        }
+        let value = adjusted;
         self.duration.set(value);
-        self.element()?
-            .playback_duration_changed(Duration::try_from_secs_f64(value).ok());
+        self.element()?.set_media_duration(value);
         Ok(())
     }
     fn CanConstructInDedicatedWorker(_: &Window) -> bool {
@@ -409,6 +434,23 @@ impl MediaSourceMethods<crate::DomTypeHolder> for MediaSource {
         for buffer in self.active.items() {
             buffer.invalidate_ranges();
         }
+        if error.is_none() {
+            let ranges = self.buffered();
+            let end = if self.buffers.items().is_empty() {
+                Some(0.)
+            } else if let Some(ranges) = ranges
+                && !ranges.is_empty()
+            {
+                ranges.end(ranges.len() - 1).ok()
+            } else {
+                None
+            };
+            if let Some(end) = end {
+                self.duration.set(end);
+                element.set_media_duration(end);
+            }
+        }
+        element.resume_buffered_seek();
         self.notify("sourceended");
         Ok(())
     }

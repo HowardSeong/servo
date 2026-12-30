@@ -33,6 +33,7 @@ pub(crate) struct SourceBuffer {
     kind: DomRefCell<String>,
     #[no_trace]
     index: DomRefCell<FragmentIndex>,
+    init_bytes: DomRefCell<Vec<u8>>,
     cached_ranges: MutNullableDom<TimeRanges>,
     #[no_trace]
     metadata: DomRefCell<Option<servo_media::player::metadata::Metadata>>,
@@ -54,6 +55,7 @@ impl SourceBuffer {
                 source: Dom::from_ref(source),
                 kind: DomRefCell::new(kind),
                 index: Default::default(),
+                init_bytes: Default::default(),
                 cached_ranges: Default::default(),
                 metadata: Default::default(),
                 detached: Cell::new(false),
@@ -109,6 +111,14 @@ impl SourceBuffer {
         }
     }
 
+    pub(crate) fn duration_limits(&self) -> (f64, f64) {
+        let (latest, end) = self.index.borrow().duration_limits();
+        match self.source.cutoff() {
+            Some(cutoff) => (latest.min(cutoff), end.min(cutoff)),
+            None => (latest, end),
+        }
+    }
+
     pub(crate) fn ranges(&self) -> Option<TimeRangesContainer> {
         let ranges = self.index.borrow().buffered(self.source.ended())?;
         let Some(cutoff) = self.source.cutoff() else {
@@ -139,6 +149,25 @@ impl SourceBuffer {
         } else {
             None
         };
+        // Keep an incomplete initialization segment out of the decoder:
+        // abort() must be able to discard the partial box without replaying it.
+        let bytes = if self.is_mp4() {
+            let mut init = self.init_bytes.borrow_mut();
+            if !self.index.borrow().initialized()
+                && init.len().saturating_add(bytes.len()) <= 4 * 1024 * 1024
+            {
+                init.extend(bytes);
+                return true;
+            }
+            if init.is_empty() {
+                bytes
+            } else {
+                init.extend(bytes);
+                std::mem::take(&mut *init)
+            }
+        } else {
+            bytes
+        };
         if self.source.append(self, bytes).is_err() {
             return false;
         }
@@ -146,6 +175,9 @@ impl SourceBuffer {
         if let Some(metadata) = metadata {
             *self.metadata.borrow_mut() = Some(metadata);
             self.source.update_metadata(cx);
+        }
+        if let Ok(element) = self.source.element() {
+            element.resume_buffered_seek();
         }
         true
     }
@@ -159,9 +191,6 @@ impl SourceBuffer {
             .media_element_task_source()
             .queue(task!(source_buffer_update: move |cx| {
                 let buffer = target.root();
-                if generation != buffer.generation.get() {
-                    return;
-                }
                 buffer.target.fire_event(cx, Atom::from("updatestart"));
                 if generation != buffer.generation.get() {
                     return;
@@ -175,8 +204,13 @@ impl SourceBuffer {
                     return;
                 }
                 buffer.updating.set(false);
-                buffer.target.fire_event(cx, Atom::from(if success { "update" } else { "error" }));
-                buffer.target.fire_event(cx, Atom::from("updateend"));
+                let completed = Trusted::new(&*buffer);
+                buffer.global().task_manager().media_element_task_source()
+                    .queue(task!(source_buffer_complete: move |cx| {
+                        let buffer = completed.root();
+                        buffer.target.fire_event(cx, Atom::from(if success { "update" } else { "error" }));
+                        buffer.target.fire_event(cx, Atom::from("updateend"));
+                    }));
             }));
     }
 }
@@ -247,7 +281,11 @@ impl SourceBufferMethods<crate::DomTypeHolder> for SourceBuffer {
         Ok(())
     }
     fn AppendBuffer(&self, data: ArrayBufferViewOrArrayBuffer) -> Fallible<()> {
-        self.check()?;
+        if self.detached.get() || self.updating.get() || self.source.element()?.GetError().is_some()
+        {
+            return Err(Error::InvalidState(None));
+        }
+        self.source.resume_appending()?;
         let bytes = get_buffer_source_copy((&data).into());
         if bytes
             .len()
@@ -268,6 +306,8 @@ impl SourceBufferMethods<crate::DomTypeHolder> for SourceBuffer {
         }
         self.source.open()?;
         self.cancel();
+        self.index.borrow_mut().reset_parser();
+        self.init_bytes.borrow_mut().clear();
         self.start.set(0.);
         self.end.set(f64::INFINITY);
         Ok(())
