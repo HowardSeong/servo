@@ -8,8 +8,13 @@ input[type="hidden"] {
   display: none !important;
 }
 
+input:not([type="file" i], [type="image" i], [type="hidden" i]),
+button, select, textarea, progress, meter {
+  appearance: auto;
+}
+
 /* Textual inputs */
-input:not([type="file"], [type="image"]),
+input:not([type="file"], [type="image"], [type="radio"], [type="checkbox"]),
 textarea {
   background-color: Field;
   border: solid grey 1px;
@@ -24,7 +29,7 @@ textarea {
     padding: 2px;
 }
 
-input:not([type="image"]) {
+input:not([type="image"], [type="radio"], [type="checkbox"]) {
     padding-block: 1px;
     padding-inline: 2px;
 }
@@ -36,7 +41,6 @@ select,
 textarea {
   font-family: sans-serif;
   font-size: 0.8333em;
-  appearance: auto;
   letter-spacing: initial;
   line-height: initial;
   text-align: initial;
@@ -306,6 +310,16 @@ input[type="range"]:disabled::slider-thumb {
 input[type="checkbox"],
 input[type="radio"] {
   margin-inline: 4px 2px;
+  padding: 0;
+}
+
+/* Only UA rules marked with the widget type are omitted for appearance:none.
+   Keep the margin and box sizing independent of the decoration. */
+input[type="checkbox"],
+input[type="radio"] {
+  -moz-default-appearance: checkbox;
+  background-color: Field;
+  color: FieldText;
 
   /* Offset the outline a bit so that it doesn't just make the rounded border thicker. */
   outline-offset: 0.4px;
@@ -315,23 +329,22 @@ input[type="radio"] {
 }
 
 input[type="checkbox"] {
+  -moz-default-appearance: checkbox;
   border: 1px solid grey;
 }
 
 input[type="checkbox"]:disabled {
+  -moz-default-appearance: checkbox;
   border-color: lightgrey;
 }
 
 input[type="checkbox"] {
+  -moz-default-appearance: checkbox;
   display: inline-block;
   position: relative;
 
   width: 14px;
   height: 14px;
-  max-width: 14px;
-  max-height: 14px;
-  min-width: 14px;
-  min-height: 14px;
 
   border-radius: 2px;
 
@@ -340,6 +353,7 @@ input[type="checkbox"] {
 }
 
 input[type="checkbox"]::before {
+  -moz-default-appearance: checkbox;
   content: "";
   font-size: 12px;
   position: absolute;
@@ -349,18 +363,22 @@ input[type="checkbox"]::before {
 }
 
 input[type="checkbox"]:disabled::before {
+  -moz-default-appearance: checkbox;
   color: grey;
 }
 
 input[type="checkbox"]:checked::before {
+  -moz-default-appearance: checkbox;
   content: "✔";
 }
 
 input[type="checkbox"]:indeterminate::before {
+  -moz-default-appearance: checkbox;
   content: "—";
 }
 
 input[type="radio"] {
+  -moz-default-appearance: radio;
   display: inline-block;
 
   /* TODO: According to https://wpt.fyi/results/css/css-grid/stretch-grid-item-radio-input.html,
@@ -376,6 +394,7 @@ input[type="radio"] {
 
 /* This creates the ring of the radio input. TODO: It might be better to add a UA shadow tree instead of using pseudo elements. */
 input[type="radio"]::before {
+  -moz-default-appearance: radio;
   content: "";
   background: transparent;
 
@@ -397,6 +416,7 @@ input[type="radio"]::before {
 
 /* This creates the bullet of the radio input. TODO: It might be better to add a UA shadow tree instead of using pseudo elements.*/
 input[type="radio"]::after {
+  -moz-default-appearance: radio;
   content: "";
   background: transparent;
 
@@ -414,10 +434,12 @@ input[type="radio"]::after {
 }
 
 input[type="radio"]:checked::after {
+  -moz-default-appearance: radio;
   background: black;
 }
 
 input[type="radio"]:checked:disabled::after {
+  -moz-default-appearance: radio;
   background: grey;
 }
 
