@@ -101,7 +101,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
                 snapshot,
                 dest_rect,
                 smoothing_enabled,
-                composition_options,
+                composition_options.clone(),
                 transform,
             );
         };
@@ -115,7 +115,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
             self.draw_with_shadow(
                 &rect,
                 shadow_options,
-                composition_options,
+                composition_options.clone(),
                 transform,
                 writer,
             );
@@ -135,7 +135,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
     ) {
         self.maybe_bound_shape_with_pattern(
             fill_or_stroke_style,
-            composition_options,
+            composition_options.composition_operation,
             &text_bounds,
             transform,
             |self_, style| {
@@ -158,7 +158,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
     ) {
         self.maybe_bound_shape_with_pattern(
             fill_or_stroke_style,
-            composition_options,
+            composition_options.composition_operation,
             &text_bounds,
             transform,
             |self_, style| {
@@ -189,7 +189,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
             self.draw_with_shadow(
                 rect,
                 shadow_options,
-                composition_options,
+                composition_options.clone(),
                 transform,
                 |new_draw_target, transform| {
                     new_draw_target.fill_rect(rect, style, composition_options, transform);
@@ -198,7 +198,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         } else {
             self.maybe_bound_shape_with_pattern(
                 style,
-                composition_options,
+                composition_options.composition_operation,
                 &rect.cast(),
                 transform,
                 |self_, style| {
@@ -231,7 +231,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
             self.draw_with_shadow(
                 rect,
                 shadow_options,
-                composition_options,
+                composition_options.clone(),
                 transform,
                 |new_draw_target, transform| {
                     new_draw_target.stroke_rect(
@@ -246,7 +246,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         } else {
             self.maybe_bound_shape_with_pattern(
                 style,
-                composition_options,
+                composition_options.composition_operation,
                 &rect.cast(),
                 transform,
                 |self_, style| {
@@ -277,7 +277,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
 
         self.maybe_bound_shape_with_pattern(
             style,
-            composition_options,
+            composition_options.composition_operation,
             &path.bounding_box(),
             transform,
             |self_, style| {
@@ -303,7 +303,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
 
         self.maybe_bound_shape_with_pattern(
             style,
-            composition_options,
+            composition_options.composition_operation,
             &path.bounding_box(),
             transform,
             |self_, style| {
@@ -406,7 +406,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
     fn maybe_bound_shape_with_pattern<F>(
         &mut self,
         style: FillOrStrokeStyle,
-        composition_options: CompositionOptions,
+        composition_operation: CompositionOrBlending,
         path_bound_box: &Rect<f64>,
         transform: Transform2D<f64>,
         draw_shape: F,
@@ -417,7 +417,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         let y_bound = style.y_bound();
         // Clear operations are also unbounded.
         if matches!(
-            composition_options.composition_operation,
+            composition_operation,
             CompositionOrBlending::Composition(CompositionStyle::Clear)
         ) || (x_bound.is_none() && y_bound.is_none())
         {

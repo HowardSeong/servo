@@ -57,6 +57,40 @@ pub(crate) struct VelloCPUDrawTarget {
 }
 
 impl VelloCPUDrawTarget {
+    /// Filter the isolated source before clipping and compositing it onto the destination.
+    fn with_effects(&mut self, options: &CompositionOptions, draw: impl FnOnce(&mut Self)) {
+        if options.filters.is_empty() {
+            self.with_composition(options.composition_operation, draw);
+            return;
+        }
+        let size = self.size();
+        if size.is_empty() {
+            return;
+        }
+        let mut source = Self::new(size);
+        source.state = State::Drawing;
+        draw(&mut source);
+        source.pixmap();
+        crate::filter::apply(
+            source.pixmap.data_as_u8_slice_mut(),
+            size.width as usize,
+            &options.filters,
+        );
+        self.with_composition(options.composition_operation, move |target| {
+            target.ctx.set_transform(kurbo::Affine::IDENTITY);
+            target.ctx.set_paint(vello_cpu::Image {
+                image: vello_cpu::ImageSource::Pixmap(Arc::new(source.pixmap)),
+                sampler: peniko::ImageSampler {
+                    quality: peniko::ImageQuality::Low,
+                    ..Default::default()
+                },
+            });
+            target
+                .ctx
+                .fill_rect(&kurbo::Rect::from_origin_size((0., 0.), size.cast()));
+        });
+    }
+
     fn with_composition(
         &mut self,
         composition_operation: CompositionOrBlending,
@@ -249,7 +283,7 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
         transform: Transform2D<f64>,
     ) {
         self.ensure_drawing();
-        self.with_composition(composition_options.composition_operation, move |self_| {
+        self.with_effects(&composition_options, move |self_| {
             self_.ctx.set_transform(transform.cast().into());
             self_.ctx.set_paint(vello_cpu::Image {
                 image: vello_cpu::ImageSource::Pixmap(surface),
@@ -296,7 +330,7 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
         transform: Transform2D<f64>,
     ) {
         self.ensure_drawing();
-        self.with_composition(composition_options.composition_operation, |self_| {
+        self.with_effects(&composition_options, |self_| {
             self_.ctx.set_transform(transform.cast().into());
             self_.ctx.set_fill_rule(fill_rule.convert());
             self_.ctx.set_paint(paint(style, composition_options.alpha));
@@ -313,9 +347,9 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
         transform: Transform2D<f64>,
     ) {
         self.ensure_drawing();
-        self.ctx.set_paint(paint(style, composition_options.alpha));
-        self.ctx.set_transform(transform.cast().into());
-        self.with_composition(composition_options.composition_operation, |self_| {
+        self.with_effects(&composition_options, |self_| {
+            self_.ctx.set_paint(paint(style, composition_options.alpha));
+            self_.ctx.set_transform(transform.cast().into());
             for text_run in text_runs.iter() {
                 SHARED_FONT_CACHE.with(|font_cache| {
                     let identifier = &text_run.font.identifier;
@@ -358,7 +392,7 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
         transform: Transform2D<f64>,
     ) {
         self.ensure_drawing();
-        self.with_composition(composition_options.composition_operation, |self_| {
+        self.with_effects(&composition_options, |self_| {
             self_.ctx.set_transform(transform.cast().into());
             self_.ctx.set_paint(paint(style, composition_options.alpha));
             self_.ctx.fill_rect(&rect.cast().into());
@@ -405,7 +439,7 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
         transform: Transform2D<f64>,
     ) {
         self.ensure_drawing();
-        self.with_composition(composition_options.composition_operation, |self_| {
+        self.with_effects(&composition_options, |self_| {
             self_.ctx.set_transform(transform.cast().into());
             self_.ctx.set_paint(paint(style, composition_options.alpha));
             self_.ctx.set_stroke(line_options.convert());
@@ -422,10 +456,10 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
         transform: Transform2D<f64>,
     ) {
         self.ensure_drawing();
-        self.ctx.set_paint(paint(style, composition_options.alpha));
-        self.ctx.set_stroke(line_options.convert());
-        self.ctx.set_transform(transform.cast().into());
-        self.with_composition(composition_options.composition_operation, |self_| {
+        self.with_effects(&composition_options, |self_| {
+            self_.ctx.set_paint(paint(style, composition_options.alpha));
+            self_.ctx.set_stroke(line_options.convert());
+            self_.ctx.set_transform(transform.cast().into());
             for text_run in text_runs.iter() {
                 SHARED_FONT_CACHE.with(|font_cache| {
                     let identifier = &text_run.font.identifier;
@@ -469,7 +503,7 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
         transform: Transform2D<f64>,
     ) {
         self.ensure_drawing();
-        self.with_composition(composition_options.composition_operation, |self_| {
+        self.with_effects(&composition_options, |self_| {
             self_.ctx.set_transform(transform.cast().into());
             self_.ctx.set_paint(paint(style, composition_options.alpha));
             self_.ctx.set_stroke(line_options.convert());

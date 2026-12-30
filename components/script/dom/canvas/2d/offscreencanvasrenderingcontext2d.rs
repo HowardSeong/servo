@@ -255,6 +255,15 @@ impl OffscreenCanvasRenderingContext2DMethods<crate::DomTypeHolder>
         self.context.Reset()
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-filter>
+    fn Filter(&self) -> DOMString {
+        self.context.Filter()
+    }
+
+    fn SetFilter(&self, cx: &mut JSContext, value: DOMString) {
+        self.context.SetFilter(cx, value)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-globalalpha>
     fn GlobalAlpha(&self) -> f64 {
         self.context.GlobalAlpha()

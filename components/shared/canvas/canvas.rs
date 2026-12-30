@@ -577,8 +577,29 @@ pub enum FillRule {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
 pub struct CanvasId(pub u64);
 
+/// CSS filter operations in source order, with resolved lengths in canvas pixels.
 #[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub enum CanvasFilter {
+    Brightness(f32),
+    Contrast(f32),
+    Grayscale(f32),
+    HueRotate(f32),
+    Invert(f32),
+    Opacity(f32),
+    Saturate(f32),
+    Sepia(f32),
+    Blur(f32),
+    DropShadow {
+        x: f32,
+        y: f32,
+        blur: f32,
+        color: [f32; 4],
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct CompositionOptions {
+    pub filters: Vec<CanvasFilter>,
     pub alpha: f64,
     pub composition_operation: CompositionOrBlending,
 }

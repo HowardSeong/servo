@@ -23,10 +23,10 @@ use servo_arc::Arc as ServoArc;
 use servo_base::generic_channel::GenericBufferedSender;
 use servo_base::{Epoch, generic_channel};
 use servo_canvas_traits::canvas::{
-    CanvasCommand, CanvasFont, CanvasId, CanvasMsg, CompositionOptions, CompositionOrBlending,
-    FillOrStrokeStyle, FillRule, GlyphAndPosition, LineCapStyle, LineJoinStyle, LineOptions,
-    LinearGradientStyle, Path, RadialGradientStyle, RangeError, RepetitionStyle, RoundRectRadius,
-    ShadowOptions, TextRun,
+    CanvasCommand, CanvasFilter, CanvasFont, CanvasId, CanvasMsg, CompositionOptions,
+    CompositionOrBlending, FillOrStrokeStyle, FillRule, GlyphAndPosition, LineCapStyle,
+    LineJoinStyle, LineOptions, LinearGradientStyle, Path, RadialGradientStyle, RangeError,
+    RepetitionStyle, RoundRectRadius, ShadowOptions, TextRun,
 };
 use servo_config::pref;
 use servo_constellation_traits::ScriptToConstellationMessage;
@@ -107,6 +107,9 @@ impl CanvasFillOrStrokeStyle {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 #[derive(Clone, JSTraceable, MallocSizeOf)]
 pub(super) struct CanvasContextState {
+    filter: DOMString,
+    #[no_trace]
+    filters: Vec<CanvasFilter>,
     global_alpha: f64,
     #[no_trace]
     global_composition: CompositionOrBlending,
@@ -146,6 +149,8 @@ impl CanvasContextState {
 
     pub(super) fn new() -> CanvasContextState {
         CanvasContextState {
+            filter: DOMString::from("none"),
+            filters: Vec::new(),
             global_alpha: 1.0,
             global_composition: CompositionOrBlending::default(),
             image_smoothing_enabled: true,
@@ -172,6 +177,7 @@ impl CanvasContextState {
 
     fn composition_options(&self) -> CompositionOptions {
         CompositionOptions {
+            filters: self.filters.clone(),
             alpha: self.global_alpha,
             composition_operation: self.global_composition,
         }
@@ -1541,6 +1547,35 @@ impl CanvasState {
             }
             self.state.borrow_mut().clone_from(&state);
         }
+    }
+
+    pub(super) fn filter(&self) -> DOMString {
+        self.state.borrow().filter.clone()
+    }
+
+    pub(super) fn set_filter(
+        &self,
+        cx: &mut JSContext,
+        canvas: Option<&HTMLCanvasElement>,
+        value: DOMString,
+    ) {
+        let em = self.font_style().font_size.computed_size().px();
+        let Some(filters) = super::filter::parse(&value.str(), em, |text| {
+            let color = parse_color(cx, canvas, &DOMString::from(text))
+                .ok()?
+                .into_srgb_legacy();
+            Some([
+                color.components.0,
+                color.components.1,
+                color.components.2,
+                color.alpha,
+            ])
+        }) else {
+            return;
+        };
+        let mut state = self.state.borrow_mut();
+        state.filter = value;
+        state.filters = filters;
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-globalalpha>

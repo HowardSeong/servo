@@ -280,6 +280,16 @@ impl CanvasRenderingContext2DMethods<crate::DomTypeHolder> for CanvasRenderingCo
         self.canvas_state.reset_transform()
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-filter>
+    fn Filter(&self) -> DOMString {
+        self.canvas_state.filter()
+    }
+
+    fn SetFilter(&self, cx: &mut JSContext, value: DOMString) {
+        self.canvas_state
+            .set_filter(cx, self.canvas.canvas().as_deref(), value)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-globalalpha>
     fn GlobalAlpha(&self) -> f64 {
         self.canvas_state.global_alpha()
