@@ -1170,6 +1170,7 @@ impl Servo {
             async_runtime,
             public_storage_threads.clone(),
             private_storage_threads.clone(),
+            storage::worker_registry::start(&storage_directory),
             builder.image_decoder,
         );
 
@@ -1418,6 +1419,7 @@ fn create_constellation(
     async_runtime: Box<dyn net_traits::AsyncRuntime>,
     public_storage_threads: StorageThreads,
     private_storage_threads: StorageThreads,
+    worker_registry: Option<storage_traits::worker_registry::Registry>,
     image_codec: Arc<dyn ImageCodec>,
 ) {
     // Global configuration options, parsed from the command line.
@@ -1435,6 +1437,7 @@ fn create_constellation(
     ));
 
     let initial_state = InitialConstellationState {
+        worker_registry,
         paint_proxy,
         embedder_proxy,
         constellation_to_embedder_proxy,

@@ -408,6 +408,7 @@ impl ServiceWorkerGlobalScope {
         font_context: Arc<FontContext>,
         image_cache: Arc<dyn ImageCache>,
         worker_id: ServiceWorkerId,
+        installed_source: Option<Vec<u8>>,
     ) -> JoinHandle<()> {
         let ScopeThings {
             script_url,
@@ -521,7 +522,7 @@ impl ServiceWorkerGlobalScope {
 
                 let request = RequestBuilder::new(
                     None,
-                    UrlWithBlobClaim::for_url(script_url)
+                    UrlWithBlobClaim::for_url(script_url.clone())
                         .expect("blob URLs are rejected during registration"),
                     referrer,
                 )
@@ -543,21 +544,26 @@ impl ServiceWorkerGlobalScope {
                         result,
                     ));
                 };
-                let loaded = load_whole_resource(
-                    request,
-                    &resource_threads_sender,
-                    service_worker_global_scope.upcast(),
-                    &ServiceWorkerCspProcessor {},
-                    cx,
-                )
-                .map_err(|error| match error {
-                    NetworkError::RedirectError => JobError::SecurityError,
-                    _ => JobError::TypeError,
-                })
-                .and_then(|(metadata, bytes, _)| {
-                    validate_worker_script(&metadata, &startup_scope)?;
-                    Ok((metadata.final_url, bytes))
-                });
+                let restoring = installed_source.is_some();
+                let loaded = if let Some(bytes) = installed_source {
+                    Ok((script_url, bytes))
+                } else {
+                    load_whole_resource(
+                        request,
+                        &resource_threads_sender,
+                        service_worker_global_scope.upcast(),
+                        &ServiceWorkerCspProcessor {},
+                        cx,
+                    )
+                    .map_err(|error| match error {
+                        NetworkError::RedirectError => JobError::SecurityError,
+                        _ => JobError::TypeError,
+                    })
+                    .and_then(|(metadata, bytes, _)| {
+                        validate_worker_script(&metadata, &startup_scope)?;
+                        Ok((metadata.final_url, bytes))
+                    })
+                };
                 let (url, source) = match loaded {
                     Ok(script) => script,
                     Err(error) => {
@@ -601,7 +607,9 @@ impl ServiceWorkerGlobalScope {
                     worker_global_scope.clear_js_runtime();
                     return;
                 }
-                report_startup(Ok(()));
+                if !restoring {
+                    report_startup(Ok(source));
+                }
 
                 let reporter_name = format!("service-worker-reporter-{}", random::<u64>());
                 global_scope.mem_profiler_chan().run_with_memory_reporting(

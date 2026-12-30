@@ -26,6 +26,7 @@ use servo_constellation_traits::{
     ServiceWorkerManagerMsg, ServiceWorkerMsg, ServiceWorkerRegistrationInfo, ServiceWorkerState,
 };
 use servo_url::{ImmutableOrigin, ServoUrl};
+use storage_traits::worker_registry::{InstalledScript, Operation};
 
 use crate::dom::serviceworkerglobalscope::{
     ServiceWorkerControlMsg, ServiceWorkerGlobalScope, ServiceWorkerScriptMsg,
@@ -54,7 +55,8 @@ pub(crate) struct ServiceWorker {
     /// <https://w3c.github.io/ServiceWorker/#dfn-script-url>
     pub(crate) script_url: ServoUrl,
     /// A sender to the running service worker scope.
-    pub(crate) sender: Sender<ServiceWorkerScriptMsg>,
+    is_private: bool,
+    pub(crate) sender: Option<Sender<ServiceWorkerScriptMsg>>,
     /// <https://w3c.github.io/ServiceWorker/#dfn-state>
     pub(crate) state: ServiceWorkerState,
 }
@@ -72,16 +74,15 @@ impl ServiceWorker {
         ServiceWorker {
             id,
             script_url,
-            sender,
+            sender: Some(sender),
+            is_private: false,
             state: ServiceWorkerState::Parsed,
         }
     }
 
     /// Forward a DOM message to the running service worker scope.
     fn forward_dom_message(&self, msg: DOMMessage) {
-        let _ = self
-            .sender
-            .send(ServiceWorkerScriptMsg::ClientMessage(Box::new(msg)));
+        let _ = self.send_message(ServiceWorkerScriptMsg::ClientMessage(Box::new(msg)));
     }
 
     /// Send a message to the running service worker scope.
@@ -89,7 +90,10 @@ impl ServiceWorker {
         &self,
         msg: ServiceWorkerScriptMsg,
     ) -> Result<(), SendError<ServiceWorkerScriptMsg>> {
-        self.sender.send(msg)
+        match &self.sender {
+            Some(sender) => sender.send(msg),
+            None => Err(SendError(msg)),
+        }
     }
 }
 
@@ -105,6 +109,9 @@ enum RegistrationUpdateTarget {
 impl Drop for ServiceWorkerRegistration {
     /// <https://html.spec.whatwg.org/multipage/#terminate-a-worker>
     fn drop(&mut self) {
+        if self.join_handle.is_none() {
+            return;
+        }
         // Drop the channel to signal shutdown.
         if self
             .control_sender
@@ -140,6 +147,10 @@ impl Drop for ServiceWorkerRegistration {
 
 /// <https://w3c.github.io/ServiceWorker/#service-worker-registration-concept>
 struct ServiceWorkerRegistration {
+    /// A restored active worker starts only when an event needs it.
+    dormant: Option<(ScopeThings, Vec<u8>)>,
+    /// Validated main script, kept until activation settles.
+    installing_source: Option<Vec<u8>>,
     /// A unique identifer.
     id: ServiceWorkerRegistrationId,
     /// <https://w3c.github.io/ServiceWorker/#dfn-active-worker>
@@ -172,6 +183,8 @@ impl ServiceWorkerRegistration {
 
     pub(crate) fn new() -> ServiceWorkerRegistration {
         ServiceWorkerRegistration {
+            dormant: None,
+            installing_source: None,
             id: ServiceWorkerRegistrationId::new(),
             active_worker: None,
             waiting_worker: None,
@@ -319,6 +332,8 @@ impl ServiceWorkerRegistration {
 
 /// A structure managing all registrations and workers for a given origin.
 pub struct ServiceWorkerManager {
+    is_private: bool,
+    registry: Option<GenericCallback<Operation>>,
     /// <https://w3c.github.io/ServiceWorker/#dfn-scope-to-registration-map>
     registrations: HashMap<ServoUrl, ServiceWorkerRegistration>,
     // Never expose an unvalidated worker through scope matching.
@@ -341,6 +356,8 @@ pub struct ServiceWorkerManager {
 
 impl ServiceWorkerManager {
     fn new(
+        is_private: bool,
+        registry: Option<GenericCallback<Operation>>,
         own_sender: GenericSender<ServiceWorkerMsg>,
         constellation_sender: GenericSender<ServiceWorkerManagerMsg>,
         from_constellation_receiver: RoutedReceiver<ServiceWorkerMsg>,
@@ -353,6 +370,8 @@ impl ServiceWorkerManager {
         PipelineNamespace::auto_install();
 
         ServiceWorkerManager {
+            is_private,
+            registry,
             registrations: HashMap::new(),
             pending: HashMap::new(),
             own_sender,
@@ -363,6 +382,83 @@ impl ServiceWorkerManager {
             paint_api,
             image_cache_factory,
         }
+    }
+
+    fn restore(&mut self, template: ScopeThings) {
+        if !serviceworker_enabled() || self.is_private {
+            return;
+        }
+        let Some(registry) = &self.registry else {
+            return;
+        };
+        let Some((tx, rx)) = generic_channel::channel() else {
+            return;
+        };
+        if registry.send(Operation::Read(tx)).is_err() {
+            return;
+        }
+        let Ok(records) = rx.recv() else { return };
+        for record in records {
+            if record.scope.origin() != template.init.origin
+                || record.url.origin() != template.init.origin
+                || !template.init.origin.is_potentially_trustworthy()
+            {
+                continue;
+            }
+            let mut things = template.clone();
+            things.script_url = record.url.clone();
+            things.init.worker_id = servo_base::id::WorkerId::new();
+            #[cfg(feature = "devtools")]
+            {
+                things.worker_id = things.init.worker_id;
+            }
+            let mut registration = ServiceWorkerRegistration::new();
+            registration.active_worker = Some(ServiceWorker {
+                id: ServiceWorkerId::new(),
+                script_url: record.url,
+                sender: None,
+                is_private: false,
+                state: ServiceWorkerState::Activated,
+            });
+            registration.dormant = Some((things, record.source));
+            self.registrations.insert(record.scope, registration);
+        }
+    }
+
+    fn wake(&mut self, id: ServiceWorkerId) {
+        let Some((scope, registration)) =
+            self.registrations.iter_mut().find(|(_, registration)| {
+                registration.dormant.is_some()
+                    && registration
+                        .active_worker
+                        .as_ref()
+                        .is_some_and(|worker| worker.id == id)
+            })
+        else {
+            return;
+        };
+        let Some((things, source)) = registration.dormant.take() else {
+            return;
+        };
+        let image_cache = self.image_cache_factory.create(
+            things.webview_id,
+            things.init.pipeline_id,
+            &self.paint_api,
+            Arc::new(SvgFontResolver::new(self.font_context.clone())),
+        );
+        let (mut worker, join_handle, control_sender, context, closing) = update_serviceworker(
+            registration.id,
+            self.own_sender.clone(),
+            scope.clone(),
+            things,
+            self.font_context.clone(),
+            image_cache,
+            id,
+            Some(source),
+        );
+        registration.note_worker_thread(join_handle, control_sender, context, closing);
+        worker.state = ServiceWorkerState::Activated;
+        registration.active_worker = Some(worker);
     }
 
     pub(crate) fn get_matching_scope(&self, load_url: &ServoUrl) -> Option<ServoUrl> {
@@ -409,6 +505,7 @@ impl ServiceWorkerManager {
             },
             CustomResponseMediator::Fetch(mediator) => mediator,
         };
+        self.wake(mediator.controller);
         if serviceworker_enabled()
             && let Some(worker) = self
                 .registrations
@@ -459,6 +556,9 @@ impl ServiceWorkerManager {
                 }
             },
             ServiceWorkerMsg::ForwardDOMMessage(msg, scope_url) => {
+                if msg.origin == scope_url.origin() {
+                    self.wake(msg.target);
+                }
                 if msg.origin == scope_url.origin()
                     && let Some(registration) = self.registrations.get(&scope_url)
                     && let Some(worker) = registration.worker_by_id(msg.target)
@@ -476,6 +576,7 @@ impl ServiceWorkerManager {
                         .constellation_sender
                         .send(ServiceWorkerManagerMsg::QueryClients(
                             scope.origin(),
+                            self.is_private,
                             (!include_uncontrolled).then_some(id),
                             reply.clone(),
                         ))
@@ -495,6 +596,7 @@ impl ServiceWorkerManager {
                     return true;
                 };
                 let claim = servo_constellation_traits::ServiceWorkerClaim {
+                    is_private: self.is_private,
                     controller: net_traits::ServiceWorkerController {
                         reserved_client: None,
                         id,
@@ -529,6 +631,21 @@ impl ServiceWorkerManager {
                     && worker.id == id
                     && worker.state == ServiceWorkerState::Activating
                 {
+                    if let Some(source) = registration.installing_source.take()
+                        && let Some(registry) = &self.registry
+                    {
+                        let record = InstalledScript {
+                            scope: scope.clone(),
+                            url: worker.script_url.clone(),
+                            source,
+                        };
+                        if !generic_channel::channel().is_some_and(|(tx, rx)| {
+                            registry.send(Operation::Save(record, tx)).is_ok()
+                                && matches!(rx.recv(), Ok(true))
+                        }) {
+                            warn!("Failed to persist activated service worker");
+                        }
+                    }
                     update_worker_state(
                         worker,
                         ServiceWorkerState::Activated,
@@ -656,6 +773,22 @@ impl ServiceWorkerManager {
         }
 
         // Step 1: Let registration be the result of running Get Registration given job’s storage key and job’s scope url.
+        if self.registrations.contains_key(&job.scope_url)
+            && let Some(registry) = &self.registry
+            && !generic_channel::channel().is_some_and(|(tx, rx)| {
+                registry
+                    .send(Operation::Remove(job.scope_url.clone(), tx))
+                    .is_ok()
+                    && matches!(rx.recv(), Ok(true))
+            })
+        {
+            let _ = job
+                .client
+                .send(ServiceWorkerAlgorithmResult::Job(JobResult::RejectPromise(
+                    JobError::TypeError,
+                )));
+            return;
+        }
         if self.registrations.remove(&job.scope_url).is_none() {
             // Step 2: If registration is null, then:
             // Step 2.1: Invoke Resolve Job Promise with job and false.
@@ -926,6 +1059,7 @@ impl ServiceWorkerManager {
         if self
             .constellation_sender
             .send(ServiceWorkerManagerMsg::UpdateFound {
+                is_private: self.is_private,
                 registration_id,
                 origin: new_worker.script_url.origin(),
             })
@@ -1039,7 +1173,7 @@ impl ServiceWorkerManager {
 
                 // Very roughly steps 5 to 18.
                 // TODO: implement all steps precisely.
-                let (new_worker, join_handle, control_sender, context, closing) =
+                let (mut new_worker, join_handle, control_sender, context, closing) =
                     update_serviceworker(
                         registration.id,
                         self.own_sender.clone(),
@@ -1047,8 +1181,11 @@ impl ServiceWorkerManager {
                         scope_things,
                         self.font_context.clone(),
                         image_cache,
+                        ServiceWorkerId::new(),
+                        None,
                     );
 
+                new_worker.is_private = self.is_private;
                 // Since we've just started the worker thread, ensure we can shut it down later.
                 registration.note_worker_thread(join_handle, control_sender, context, closing);
 
@@ -1079,7 +1216,7 @@ impl ServiceWorkerManager {
         &mut self,
         scope: ServoUrl,
         id: ServiceWorkerId,
-        result: Result<(), JobError>,
+        result: Result<Vec<u8>, JobError>,
     ) {
         if !self
             .pending
@@ -1091,11 +1228,12 @@ impl ServiceWorkerManager {
         let PendingRegistration {
             job,
             worker,
-            registration,
+            mut registration,
             queued,
         } = self.pending.remove(&scope).unwrap();
         match result {
-            Ok(()) => {
+            Ok(source) => {
+                registration.installing_source = Some(source);
                 self.registrations.insert(scope, registration);
                 self.install(job, worker);
             },
@@ -1136,6 +1274,7 @@ fn update_worker_state(
     let origin = worker.script_url.origin();
     if constellation_sender
         .send(ServiceWorkerManagerMsg::UpdateWorkerState {
+            is_private: worker.is_private,
             worker_id: worker.id,
             state,
             origin,
@@ -1154,6 +1293,8 @@ fn update_serviceworker(
     mut scope_things: ScopeThings,
     font_context: Arc<FontContext>,
     image_cache: Arc<dyn ImageCache>,
+    worker_id: ServiceWorkerId,
+    installed_source: Option<Vec<u8>>,
 ) -> (
     ServiceWorker,
     JoinHandle<()>,
@@ -1197,8 +1338,6 @@ fn update_serviceworker(
     #[cfg(not(feature = "devtools"))]
     let devtools_receiver = None;
 
-    let worker_id = ServiceWorkerId::new();
-
     let (control_sender, control_receiver) = unbounded();
     let (context_sender, context_receiver) = unbounded();
     let closing = Arc::new(AtomicBool::new(false));
@@ -1217,6 +1356,7 @@ fn update_serviceworker(
         font_context,
         image_cache,
         worker_id,
+        installed_source,
     );
 
     let context = context_receiver
@@ -1241,6 +1381,9 @@ impl ServiceWorkerManagerFactory for ServiceWorkerManager {
         let (resource_chan, resource_port) = generic_channel::channel().unwrap();
 
         let SWManagerSenders {
+            is_private,
+            registry,
+            restore,
             constellation_sender,
             resource_threads,
             own_sender,
@@ -1262,7 +1405,9 @@ impl ServiceWorkerManagerFactory for ServiceWorkerManager {
         ));
 
         let swmanager_thread = move || {
-            ServiceWorkerManager::new(
+            let mut manager = ServiceWorkerManager::new(
+                is_private,
+                registry,
                 own_sender,
                 constellation_sender,
                 from_constellation,
@@ -1270,8 +1415,11 @@ impl ServiceWorkerManagerFactory for ServiceWorkerManager {
                 font_context,
                 paint_api,
                 image_cache_factory,
-            )
-            .handle_message()
+            );
+            if let Some(template) = restore {
+                manager.restore(*template);
+            }
+            manager.handle_message()
         };
         if thread::Builder::new()
             .name("SvcWorkerManager".to_owned())

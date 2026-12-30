@@ -92,6 +92,7 @@ pub enum LoadOrigin {
 /// A snapshot of registrations when an active worker claims its clients.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ServiceWorkerClaim {
+    pub is_private: bool,
     pub controller: net_traits::ServiceWorkerController,
     pub state: ServiceWorkerState,
     pub nested_scopes: Vec<ServoUrl>,
@@ -104,6 +105,7 @@ pub enum ServiceWorkerManagerMsg {
     /// Collect live window clients for a service worker.
     QueryClients(
         ImmutableOrigin,
+        bool,
         Option<ServiceWorkerId>,
         GenericCallback<Vec<ServiceWorkerClient>>,
     ),
@@ -113,6 +115,8 @@ pub enum ServiceWorkerManagerMsg {
         worker_id: ServiceWorkerId,
         /// The new state of the service worker.
         state: ServiceWorkerState,
+        /// Registration storage partition.
+        is_private: bool,
         /// The script url origin.
         origin: ImmutableOrigin,
     },
@@ -120,6 +124,8 @@ pub enum ServiceWorkerManagerMsg {
     UpdateFound {
         /// The identity of the service worker registration.
         registration_id: ServiceWorkerRegistrationId,
+        /// Registration storage partition.
+        is_private: bool,
         /// The script url origin.
         origin: ImmutableOrigin,
     },
@@ -341,6 +347,12 @@ pub struct DOMMessage {
 /// Channels to allow service worker manager to communicate with constellation and resource thread
 #[derive(Deserialize, Serialize)]
 pub struct SWManagerSenders {
+    /// Private managers never receive access to the public profile registry.
+    pub is_private: bool,
+    /// Manager-only endpoint bound to its origin.
+    pub registry: Option<GenericCallback<storage_traits::worker_registry::Operation>>,
+    /// Resources from the first navigation after restart.
+    pub restore: Option<Box<ScopeThings>>,
     /// Sender of messages to the constellation.
     pub constellation_sender: GenericSender<ServiceWorkerManagerMsg>,
     /// [`ResourceThreads`] for initating fetches or using i/o.
@@ -380,7 +392,7 @@ pub enum ServiceWorkerMsg {
     /// <https://w3c.github.io/ServiceWorker/#algorithms>
     HandleAlgorithm(ServiceWorkerAlgorithm),
     /// The initial script has been fetched, validated and evaluated.
-    ScriptEvaluated(ServoUrl, ServiceWorkerId, Result<(), JobError>),
+    ScriptEvaluated(ServoUrl, ServiceWorkerId, Result<Vec<u8>, JobError>),
     InstallSettled(ServoUrl, ServiceWorkerId, bool),
     ActivationSettled(ServoUrl, ServiceWorkerId),
     FinishInstall(ServiceWorkerId),

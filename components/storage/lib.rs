@@ -10,6 +10,7 @@ mod indexeddb;
 pub(crate) mod shared;
 mod storage_thread;
 mod webstorage;
+pub mod worker_registry;
 
 pub use cache_storage::CacheStorageThreadFactory;
 pub use client_storage::ClientStorageThreadFactory;

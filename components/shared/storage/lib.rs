@@ -16,6 +16,7 @@ pub mod client_storage;
 pub mod connection;
 pub mod indexeddb;
 pub mod webstorage_thread;
+pub mod worker_registry;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct StorageThreads {
