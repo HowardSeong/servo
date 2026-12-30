@@ -912,6 +912,12 @@ impl Layout for LayoutThread {
         self.stylist.set_quirks_mode(quirks_mode);
     }
 
+    fn can_skip_clean_query(&self, goal: &ReflowGoal) -> bool {
+        matches!(goal, ReflowGoal::LayoutQuery(_)) &&
+            !self.debug.is_enabled(DiagnosticsLoggingOption::RelayoutEvent) &&
+            self.layout_satisfies_goal(goal)
+    }
+
     fn reflow(&mut self, reflow_request: ReflowRequest) -> Option<ReflowResult> {
         time_profile!(
             profile_time::ProfilerCategory::Layout,
@@ -1217,22 +1223,24 @@ impl LayoutThread {
     /// entirely. This check allows us to return early from layout without doing any work
     /// at all.
     fn can_skip_reflow_request_entirely(&self, reflow_request: &ReflowRequest) -> bool {
-        // If a restyle is necessary, restyle and reflow is a necessity.
-        if reflow_request.restyle.is_some() {
-            return false;
-        }
+        reflow_request.restyle.is_none() &&
+            reflow_request.accessibility.is_none() &&
+            self.layout_satisfies_goal(&reflow_request.reflow_goal)
+    }
+
+    fn layout_satisfies_goal(&self, goal: &ReflowGoal) -> bool {
         // We always need to at least build a fragment tree.
         if self.fragment_tree.borrow().is_none() {
             return false;
         }
         // If the accessibility tree needs an update, we need reflow to build the accessibility tree.
-        if self.needs_accessibility_update() || reflow_request.accessibility.is_some() {
+        if self.needs_accessibility_update() {
             return false;
         }
 
         // If we have a fragment tree and it's up-to-date and this reflow
         // doesn't need more reflow results, we can skip the rest of layout.
-        let necessary_phases = self.necessary_reflow_phases(&reflow_request.reflow_goal);
+        let necessary_phases = self.necessary_reflow_phases(goal);
         if necessary_phases.is_empty() {
             return true;
         }

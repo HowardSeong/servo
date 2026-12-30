@@ -371,6 +371,9 @@ pub trait Layout {
     /// Removes an image from the Layout image resolver cache.
     fn remove_cached_image(&mut self, image_url: &ServoUrl);
 
+    /// Called after resolving invalidations and only for clean layout queries.
+    fn can_skip_clean_query(&self, goal: &ReflowGoal) -> bool;
+
     /// Requests a reflow.
     fn reflow(&mut self, reflow_request: ReflowRequest) -> Option<ReflowResult>;
 

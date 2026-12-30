@@ -3058,6 +3058,17 @@ impl Window {
                 None
             };
 
+        // Avoid collecting paint and animation data for queries that layout
+        // would discard. Keep ancestor flushes, ID resolution, accessibility
+        // and any pending restyle ahead of this check.
+        if restyle.is_none() &&
+            accessibility.is_none() &&
+            matches!(reflow_goal, ReflowGoal::LayoutQuery(_)) &&
+            self.layout.borrow().can_skip_clean_query(&reflow_goal)
+        {
+            return Default::default();
+        }
+
         // Send new document and relevant styles to layout.
         let reflow = ReflowRequest {
             document: document.upcast::<Node>().to_trusted_node_address(),
