@@ -131,7 +131,8 @@ pub(crate) fn execute_delete_command(
         // Step 5.1. Call collapse(node, offset) on the context object's selection.
         let _ = selection.Collapse(cx, Some(&node), offset);
         // Step 5.2. Call extend(node, offset − 1) on the context object's selection.
-        let _ = selection.Extend(cx, &node, offset - 1);
+        let previous = crate::dom::execcommand::execcommands::deletion_offset(&node, offset, false);
+        let _ = selection.Extend(cx, &node, previous);
         // Step 5.3. Delete the selection.
         selection.delete_the_selection(
             cx,

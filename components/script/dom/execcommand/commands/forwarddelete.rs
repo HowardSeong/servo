@@ -97,13 +97,7 @@ pub(crate) fn execute_forward_delete_command(
 
     // Step 5. If node is a Text node and offset is not node's length:
     if node.is::<Text>() && offset != node.len() {
-        // Step 5.1. Let end offset be offset plus one.
-        let end_offset = offset + 1;
-
-        // Step 5.2. While end offset is not node's length and the end offsetth code unit of node's data has
-        //           general category M when interpreted as a Unicode code point, add one to end offset.
-        // TODO: Do the whole thing about diacritics here.
-        //       Also figure out if the spec note on this is right and we should defer to "grapheme cluster boundaries, using UAX#29 or something".
+        let end_offset = crate::dom::execcommand::execcommands::deletion_offset(&node, offset, true);
 
         // Step 5.3. Call collapse(node, offset) on the context object's selection.
         if selection.Collapse(cx, Some(&node), offset).is_err() {

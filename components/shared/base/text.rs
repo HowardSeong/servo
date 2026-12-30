@@ -10,6 +10,24 @@ use malloc_size_of_derive::MallocSizeOf;
 
 pub use crate::unicode_block::{UnicodeBlock, UnicodeBlockMethod};
 
+/// Return the adjacent grapheme boundary in DOM UTF-16 coordinates.
+/// Deletion and beforeinput must agree even for multi-code-point clusters.
+pub fn adjacent_grapheme_offset(text: &str, offset: u32, forward: bool) -> u32 {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut boundary = 0;
+    for cluster in text.graphemes(true) {
+        let next = boundary + cluster.encode_utf16().count() as u32;
+        if forward && next > offset {
+            return next;
+        }
+        if !forward && next >= offset {
+            return boundary;
+        }
+        boundary = next;
+    }
+    boundary
+}
+
 pub fn is_bidi_control(c: char) -> bool {
     matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}')
 }

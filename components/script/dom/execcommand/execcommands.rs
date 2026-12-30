@@ -22,6 +22,16 @@ use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::node::Node;
 use crate::dom::processinginstruction::ProcessingInstruction;
 use crate::dom::selection::Selection;
+use crate::dom::staticrange::StaticRange;
+use crate::dom::text::Text;
+
+pub(crate) fn deletion_offset(node: &Node, offset: u32, forward: bool) -> u32 {
+    if let Some(text) = node.downcast::<Text>() {
+        let data = text.upcast::<crate::dom::characterdata::CharacterData>().data();
+        return servo_base::text::adjacent_grapheme_offset(&data, offset, forward);
+    }
+    if forward { offset + 1 } else { offset.saturating_sub(1) }
+}
 
 /// <https://w3c.github.io/editing/docs/execCommand/#miscellaneous-commands>
 fn is_command_listed_in_miscellaneous_section(command_name: CommandName) -> bool {
@@ -286,24 +296,33 @@ impl DocumentExecCommandSupport for Document {
         let Some((command, mut selection)) = self.check_support_and_enabled(cx, &command_id) else {
             return false;
         };
+        let input_data = (command == CommandName::InsertText).then(|| value.clone());
         // Step 4. If command is not in the Miscellaneous commands section:
         let affected_editing_host = if !is_command_listed_in_miscellaneous_section(command) {
             // Step 4.1. Let affected editing host be the editing host that is an inclusive ancestor
             // of the active range's start node and end node, and is not the ancestor of any editing host
             // that is an inclusive ancestor of the active range's start node and end node.
-            let Some(affected_editing_host) = selection
-                .active_range(cx)
-                .expect("Must always have an active range")
-                .CommonAncestorContainer()
-                .editing_host_of()
+            let range = selection.active_range(cx).expect("Enabled command requires a range");
+            let Some(affected_editing_host) = range.CommonAncestorContainer().editing_host_of()
             else {
                 return false;
             };
 
             // Only user-initiated editing is cancellable via beforeinput.
             if source == CommandSource::User {
-                // Step 4.2. Fire an event named "beforeinput" at affected editing host using InputEvent,
-                // with its bubbles and cancelable attributes initialized to true, and its data attribute initialized to null
+                // Snapshot the target before listeners can change the selection.
+                let start = range.start_container();
+                let end = range.end_container();
+                let mut from = range.start_offset();
+                let mut to = range.end_offset();
+                if start == end && from == to && start.is::<Text>() {
+                    match command {
+                        CommandName::Delete => from = deletion_offset(&start, from, false),
+                        CommandName::ForwardDelete => to = deletion_offset(&end, to, true),
+                        _ => {},
+                    }
+                }
+                let target = StaticRange::new(cx, self, &start, from, &end, to);
                 let event = InputEvent::new(
                     cx,
                     window,
@@ -312,10 +331,13 @@ impl DocumentExecCommandSupport for Document {
                     InputEventFlags::BUBBLES | InputEventFlags::CANCELABLE,
                     Some(window),
                     0,
-                    None,
+                    input_data.clone(),
                     mapped_value_of_command(command),
                 );
+                event.add_target_range(&target);
                 let event = event.upcast::<Event>();
+                event.set_composed(true);
+                event.set_trusted(true);
                 // Step 4.3. If the value returned by the previous step is false, return false.
                 if !event.fire(cx, affected_editing_host.upcast()) {
                     return false;
@@ -347,7 +369,6 @@ impl DocumentExecCommandSupport for Document {
         }
 
         // Step 5. Take the action for command, passing value to the instructions as an argument.
-        let input_data = (command == CommandName::InsertText).then(|| value.clone());
         let result = command.execute(cx, self, &selection, value);
         // Step 6. If the previous step returned false, return false.
         if !result {

@@ -715,6 +715,9 @@ impl Event {
 
         // Step 10. Unset event’s dispatch flag, stop propagation flag, and stop immediate propagation flag.
         self.unset_flags(EventFlags::Dispatch);
+        if let Some(input) = self.downcast::<crate::dom::event::inputevent::InputEvent>() {
+            input.clear_target_ranges();
+        }
         self.unset_flags(EventFlags::StopPropagation);
         self.unset_flags(EventFlags::StopImmediatePropagation);
 
