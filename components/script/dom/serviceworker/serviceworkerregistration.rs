@@ -232,6 +232,30 @@ impl ServiceWorkerRegistrationMethods<crate::DomTypeHolder> for ServiceWorkerReg
         self.installing.get()
     }
 
+    event_handler!(updatefound, GetOnupdatefound, SetOnupdatefound);
+
+    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerregistration-update>
+    fn Update(&self, cx: &mut JSContext) -> RootedPromise {
+        let global = self.global();
+        let promise = Promise::new(cx, &global);
+        let (Some(worker), Some(window), Some(key)) = (
+            self.get_newest_worker(),
+            global.downcast::<Window>(),
+            global.obtain_storage_key(),
+        ) else {
+            promise.reject_error(cx, Error::InvalidState(None));
+            return promise;
+        };
+        window.Navigator(cx).ServiceWorker(cx).schedule_update(
+            cx,
+            key,
+            self.scope.clone(),
+            worker.get_script_url(),
+            &promise,
+        );
+        promise
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerregistration-unregister>
     fn Unregister(&self, cx: &mut JSContext) -> RootedPromise {
         // Step 1: Let registration be the service worker registration.

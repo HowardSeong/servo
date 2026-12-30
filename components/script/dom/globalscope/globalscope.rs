@@ -568,8 +568,13 @@ impl GlobalScope {
             let registrations = self.registration_map.borrow_mut();
 
             if let Some(registration) = registrations.get(&registration_id) {
-                // Step 3
-                return DomRoot::from_ref(&**registration);
+                let registration = DomRoot::from_ref(&**registration);
+                drop(registrations);
+                if let Some(id) = installing_worker {
+                    let worker = self.get_serviceworker(cx, script_url, scope, id);
+                    registration.set_installing(&worker);
+                }
+                return registration;
             }
         }
 

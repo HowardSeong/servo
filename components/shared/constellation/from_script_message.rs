@@ -392,7 +392,8 @@ pub enum ServiceWorkerMsg {
     /// <https://w3c.github.io/ServiceWorker/#algorithms>
     HandleAlgorithm(ServiceWorkerAlgorithm),
     /// The initial script has been fetched, validated and evaluated.
-    ScriptEvaluated(ServoUrl, ServiceWorkerId, Result<Vec<u8>, JobError>),
+    ScriptEvaluated(ServoUrl, ServiceWorkerId, Result<Option<Vec<u8>>, JobError>),
+    SkipWaiting(ServoUrl, ServiceWorkerId),
     InstallSettled(
         ServoUrl,
         ServiceWorkerId,

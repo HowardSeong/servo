@@ -416,6 +416,7 @@ impl ServiceWorkerGlobalScope {
         image_cache: Arc<dyn ImageCache>,
         worker_id: ServiceWorkerId,
         installed_source: Option<storage_traits::worker_registry::InstalledScript>,
+        previous_source: Option<Arc<Vec<u8>>>,
     ) -> JoinHandle<()> {
         let ScopeThings {
             script_url,
@@ -583,6 +584,13 @@ impl ServiceWorkerGlobalScope {
                     },
                 };
 
+                if previous_source.as_deref() == Some(&source) {
+                    report_startup(Ok(None));
+                    global_scope.tear_down();
+                    worker_global_scope.clear_js_runtime();
+                    return;
+                }
+
                 unsafe {
                     // Handle interrupt requests
                     JS_AddInterruptCallback(cx.raw_cx(), Some(interrupt_callback));
@@ -617,7 +625,7 @@ impl ServiceWorkerGlobalScope {
                     return;
                 }
                 if !restoring {
-                    report_startup(Ok(source));
+                    report_startup(Ok(Some(source)));
                 }
 
                 let reporter_name = format!("service-worker-reporter-{}", random::<u64>());
@@ -866,6 +874,24 @@ unsafe extern "C" fn interrupt_callback(cx: *mut RawJSContext) -> bool {
 }
 
 impl ServiceWorkerGlobalScopeMethods<crate::DomTypeHolder> for ServiceWorkerGlobalScope {
+    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-skipwaiting>
+    fn SkipWaiting(&self, cx: &mut JSContext) -> crate::dom::RootedPromise {
+        let promise = crate::dom::promise::Promise::new(cx, self.upcast::<GlobalScope>());
+        if self
+            .swmanager_sender
+            .send(ServiceWorkerMsg::SkipWaiting(
+                self.scope_url(),
+                self.worker_id,
+            ))
+            .is_ok()
+        {
+            promise.resolve_native(cx, &());
+        } else {
+            promise.reject_error(cx, crate::dom::bindings::error::Error::InvalidState(None));
+        }
+        promise
+    }
+
     fn Clients(&self, cx: &mut JSContext) -> DomRoot<super::clients::Clients> {
         self.clients
             .or_init(|| super::clients::Clients::new(cx, self))
