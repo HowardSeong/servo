@@ -99,13 +99,18 @@ pub(crate) fn video_available() -> bool {
 
 impl Recorder {
     pub(crate) fn start(
+        container: servo_media_streams::RecordingContainer,
         taps: Option<&AudioTaps>,
         video: Option<(u32, u32)>,
         bitrate: u32,
         video_rate: u32,
     ) -> Option<Box<dyn Recording>> {
-        let mut description = String::from(
-            "webmmux name=mux streamable=true max-cluster-duration=100000000 ! appsink name=output sync=false async=false",
+        let mux = match container {
+            servo_media_streams::RecordingContainer::WebM => "webmmux",
+            servo_media_streams::RecordingContainer::Matroska => "matroskamux",
+        };
+        let mut description = format!(
+            "{mux} name=mux streamable=true max-cluster-duration=100000000 ! appsink name=output sync=false async=false"
         );
         if taps.is_some() {
             description.push_str(" appsrc name=input format=time is-live=true ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! opusenc name=encoder ! queue ! mux.audio_0");

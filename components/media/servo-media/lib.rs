@@ -53,11 +53,15 @@ pub trait Backend: Send + Sync {
         audio_renderer: Option<Arc<Mutex<dyn AudioRenderer>>>,
         gl_context: Box<dyn PlayerGLContext>,
     ) -> Arc<Mutex<dyn Player>>;
+    fn supports_matroska_recording(&self) -> bool {
+        false
+    }
     fn supports_webm_video_recording(&self) -> bool {
         false
     }
-    fn record_webm(
+    fn record_stream(
         &self,
+        _container: streams::RecordingContainer,
         _audio: Option<MediaStreamId>,
         _video: Option<(u32, u32)>,
         _audio_rate: u32,

@@ -198,11 +198,15 @@ impl GStreamerBackend {
 }
 
 impl Backend for GStreamerBackend {
+    fn supports_matroska_recording(&self) -> bool {
+        gstreamer::ElementFactory::find("matroskamux").is_some()
+    }
     fn supports_webm_video_recording(&self) -> bool {
         recorder::video_available()
     }
-    fn record_webm(
+    fn record_stream(
         &self,
+        container: servo_media_streams::RecordingContainer,
         audio: Option<MediaStreamId>,
         video: Option<(u32, u32)>,
         audio_rate: u32,
@@ -221,7 +225,7 @@ impl Backend for GStreamerBackend {
         } else {
             None
         };
-        recorder::Recorder::start(taps.as_ref(), video, audio_rate, video_rate)
+        recorder::Recorder::start(container, taps.as_ref(), video, audio_rate, video_rate)
     }
     fn supports_webm_audio_recording(&self) -> bool {
         recorder::available()

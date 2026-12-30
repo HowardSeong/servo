@@ -13,6 +13,8 @@ use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::blob::Blob;
 use crate::dom::blobevent::BlobEvent;
+use crate::dom::domexception::{DOMErrorName, DOMException};
+use crate::dom::errorevent::ErrorEvent;
 use crate::dom::event::Event;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::mediastream::MediaStream;
@@ -20,11 +22,14 @@ use crate::dom::window::Window;
 use crate::event_loop::timers::{OneshotTimerCallback, OneshotTimerHandle};
 use dom_struct::dom_struct;
 use js::context::JSContext;
+use js::conversions::ToJSValConvertible;
+use js::jsval::UndefinedValue;
 use js::rust::HandleObject;
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use servo_constellation_traits::BlobImpl;
 use servo_media::ServoMedia;
+use servo_media::streams::RecordingContainer;
 use servo_media::streams::{MediaStreamType, Recording};
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -103,6 +108,7 @@ pub(crate) struct MediaRecorder {
     target: EventTarget,
     stream: Dom<MediaStream>,
     requested: String,
+    pending_error: Cell<bool>,
     bitrate: u32,
     video_bitrate: u32,
     #[no_trace]
@@ -113,48 +119,83 @@ pub(crate) struct MediaRecorder {
 
 impl MediaRecorder {
     pub(crate) fn supports_type(kind: &str) -> bool {
-        let kind = kind.to_ascii_lowercase();
+        Self::recording_type(kind, false).is_some()
+    }
+
+    // https://w3c.github.io/mediacapture-record/#dom-mediarecorder-istypesupported
+    // Only legacy codec identifiers participate in the synchronous check.
+    fn recording_type(kind: &str, defer_new: bool) -> Option<RecordingContainer> {
         let backend = ServoMedia::get();
         if kind.is_empty() {
-            return backend.supports_webm_audio_recording()
-                || backend.supports_webm_video_recording();
+            return Some(RecordingContainer::WebM);
         }
+        let kind = kind.to_ascii_lowercase();
         let (base, parameters) = kind.split_once(';').unwrap_or((&kind, ""));
-        let codecs = if parameters.is_empty() {
-            ""
-        } else {
-            let Some((key, value)) = parameters.split_once('=') else {
-                return false;
-            };
-            if key.trim() != "codecs" {
-                return false;
-            }
-            let value = value.trim();
-            if value.is_empty() {
-                return false;
-            }
-            value
-                .strip_prefix('"')
-                .and_then(|v| v.strip_suffix('"'))
-                .unwrap_or(value)
+        let (ty, subtype) = base.trim().split_once('/')?;
+        let container = match subtype {
+            "webm" => RecordingContainer::WebM,
+            "matroska" | "x-matroska" if backend.supports_matroska_recording() => {
+                RecordingContainer::Matroska
+            },
+            _ => return None,
         };
-        match base.trim() {
-            "audio/webm" => {
-                matches!(codecs, "" | "opus") && backend.supports_webm_audio_recording()
-            },
-            "video/webm" => {
-                backend.supports_webm_video_recording()
-                    && match codecs {
-                        "" | "vp8" => true,
-                        value if value.starts_with("vp8.") && !value.contains(',') => true,
-                        "vp8,opus" | "vp8, opus" | "opus,vp8" | "opus, vp8" => {
-                            backend.supports_webm_audio_recording()
-                        },
-                        _ => false,
-                    }
-            },
-            _ => false,
+        match ty {
+            "audio" if backend.supports_webm_audio_recording() => {},
+            "video" if backend.supports_webm_video_recording() => {},
+            _ => return None,
         }
+        if parameters.is_empty() {
+            return (!kind.contains(';')).then_some(container);
+        }
+        let (key, value) = parameters.split_once('=')?;
+        if key.trim() != "codecs" {
+            return None;
+        }
+        let value = value.trim();
+        let codecs = value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(value);
+        let (mut audio, mut video) = (false, false);
+        for codec in codecs.split(',') {
+            let codec = codec.trim();
+            if codec.is_empty()
+                || !codec
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+            {
+                return None;
+            }
+            match codec.split('.').next()? {
+                "vp8" if !video && ty == "video" => video = true,
+                "opus" if !audio && backend.supports_webm_audio_recording() => audio = true,
+                "vp8" | "opus" | "vp9" | "h264" | "avc1" | "av1" | "av01" | "hvc1" | "hev1"
+                | "avc3" | "pcm" | "vorbis" | "mp4a" => return None,
+                _ if defer_new => {},
+                _ => return None,
+            }
+        }
+        Some(container)
+    }
+
+    fn report_error(&self, cx: &mut JSContext, name: DOMErrorName) {
+        let global = self.global();
+        let error = DOMException::new(cx, &global, name);
+        rooted!(&in(cx) let mut value=UndefinedValue());
+        error.to_jsval(cx, value.handle_mut());
+        let event = ErrorEvent::new(
+            cx,
+            &global,
+            Atom::from("error"),
+            false.into(),
+            false.into(),
+            DOMString::new(),
+            DOMString::new(),
+            0,
+            0,
+            value.handle(),
+        );
+        event.upcast::<Event>().fire(cx, &self.target);
     }
 
     fn notify(&self, name: &'static str) {
@@ -296,8 +337,10 @@ impl MediaRecorder {
                 let output = session.encoder.finish();
                 tasks.queue(task!(media_recorder_end: move |cx| {
                     let recorder = receiver.root();
-                    if changed || output.is_err() {
-                        recorder.target.fire_event(cx, Atom::from("error"));
+                    if changed {
+                        recorder.report_error(cx, DOMErrorName::InvalidModificationError);
+                    } else if output.is_err() {
+                        recorder.report_error(cx, DOMErrorName::OperationError);
                     }
                     recorder.data(cx, output.unwrap_or_default(), timecode,format);
                     recorder.target.fire_event(cx, Atom::from("stop"));
@@ -337,7 +380,7 @@ impl MediaRecorderMethods<crate::DomTypeHolder> for MediaRecorder {
         stream: &MediaStream,
         options: &MediaRecorderOptions,
     ) -> Fallible<DomRoot<Self>> {
-        if !Self::IsTypeSupported(window, options.mimeType.clone()) {
+        if Self::recording_type(&options.mimeType.to_string(), true).is_none() {
             return Err(Error::NotSupported(None));
         }
         Ok(reflect_dom_object_with_proto(
@@ -346,6 +389,7 @@ impl MediaRecorderMethods<crate::DomTypeHolder> for MediaRecorder {
                 target: EventTarget::new_inherited(),
                 stream: Dom::from_ref(stream),
                 requested: options.mimeType.to_string(),
+                pending_error: Cell::new(false),
                 video_bitrate: options.videoBitsPerSecond.unwrap_or(2500000),
                 bitrate: options
                     .bitsPerSecond
@@ -385,6 +429,9 @@ impl MediaRecorderMethods<crate::DomTypeHolder> for MediaRecorder {
     }
 
     fn State(&self) -> RecordingState {
+        if self.pending_error.get() {
+            return RecordingState::Recording;
+        }
         match self.session.borrow().as_ref() {
             None => RecordingState::Inactive,
             Some(session) if session.paused => RecordingState::Paused,
@@ -393,13 +440,28 @@ impl MediaRecorderMethods<crate::DomTypeHolder> for MediaRecorder {
     }
 
     fn Start(&self, timeslice: Option<u32>) -> Fallible<()> {
-        if self.session.borrow().is_some() {
+        if self.pending_error.get() || self.session.borrow().is_some() {
             return Err(Error::InvalidState(None));
         }
         let tracks = self.stream.get_tracks();
         if !tracks.iter().any(|t| t.is_live()) {
             return Err(Error::NotSupported(None));
         }
+        let Some(container) = Self::recording_type(&self.requested, false) else {
+            self.pending_error.set(true);
+            let receiver = Trusted::new(self);
+            self.global()
+                .task_manager()
+                .dom_manipulation_task_source()
+                .queue(task!(unsupported_recording: move |cx| {
+                    let recorder = receiver.root();
+                    if recorder.pending_error.replace(false) {
+                        recorder.report_error(cx, DOMErrorName::NotSupportedError);
+                        recorder.target.fire_event(cx, Atom::from("stop"));
+                    }
+                }));
+            return Ok(());
+        };
         let mut audio = None;
         let mut video = None;
         for track in tracks.iter().filter(|t| t.is_live()) {
@@ -428,13 +490,16 @@ impl MediaRecorderMethods<crate::DomTypeHolder> for MediaRecorder {
         {
             return Err(Error::NotSupported(None));
         }
-        let format = match (video.is_some(), audio.is_some()) {
-            (true, true) => "video/webm;codecs=vp8,opus",
-            (true, false) => "video/webm;codecs=vp8",
+        let format = match (container, video.is_some(), audio.is_some()) {
+            (RecordingContainer::Matroska, true, true) => "video/matroska;codecs=vp8,opus",
+            (RecordingContainer::Matroska, true, false) => "video/matroska;codecs=vp8",
+            (RecordingContainer::Matroska, false, _) => "audio/matroska;codecs=opus",
+            (_, true, true) => "video/webm;codecs=vp8,opus",
+            (_, true, false) => "video/webm;codecs=vp8",
             _ => FORMAT,
         };
         let encoder = ServoMedia::get()
-            .record_webm(audio, video, self.bitrate, self.video_bitrate)
+            .record_stream(container, audio, video, self.bitrate, self.video_bitrate)
             .ok_or(Error::NotSupported(None))?;
         self.session.borrow_mut().replace(Session {
             encoder,
@@ -457,6 +522,10 @@ impl MediaRecorderMethods<crate::DomTypeHolder> for MediaRecorder {
     }
 
     fn Stop(&self) {
+        if self.pending_error.replace(false) {
+            self.notify("stop");
+            return;
+        }
         self.finish(false)
     }
 

@@ -12,6 +12,12 @@ use malloc_size_of::MallocSizeOf;
 use malloc_size_of_derive::MallocSizeOf;
 pub use registry::*;
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum RecordingContainer {
+    WebM,
+    Matroska,
+}
+
 pub trait Recording: Send {
     fn has_data(&self) -> bool;
     fn video_frame(&self, rgba: Vec<u8>, pts_ns: u64, duration_ns: u64) -> Result<(), ()>;
