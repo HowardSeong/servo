@@ -1311,9 +1311,22 @@ impl ComputeInlineContentSizes for TaffyContainer {
     fn compute_inline_content_sizes(
         &self,
         layout_context: &LayoutContext,
-        _constraint_space: &ConstraintSpace,
+        constraint_space: &ConstraintSpace,
     ) -> InlineContentSizesResult {
-        self.grid_intrinsic_sizes(layout_context, None, LogicalAxis::Inline)
+        // A new row count changes column placement and therefore intrinsic
+        // inline size. Even an indefinite first pass must track the dependency.
+        let rows = &self.style.get_position().grid_template_rows;
+        let auto_rows = matches!(
+            rows,
+            style::values::specified::GenericGridTemplateComponent::TrackList(list)
+                if list.has_auto_repeat()
+        );
+        self.measure_intrinsic_grid(
+            layout_context,
+            None,
+            LogicalAxis::Inline,
+            auto_rows.then_some(constraint_space.maybe_quirky_block_size),
+        )
     }
 }
 
@@ -1354,7 +1367,34 @@ impl TaffyContainer {
         subgrid: Option<&Subgrid>,
         axis: LogicalAxis,
     ) -> InlineContentSizesResult {
+        self.measure_intrinsic_grid(layout_context, subgrid, axis, None)
+    }
+
+    fn measure_intrinsic_grid(
+        &self,
+        layout_context: &LayoutContext,
+        subgrid: Option<&Subgrid>,
+        axis: LogicalAxis,
+        row_constraint: Option<SizeConstraint>,
+    ) -> InlineContentSizesResult {
         let style = &self.style;
+        let containing_block = &ContainingBlock {
+            size: ContainingBlockSize::new(Au::zero(), SizeConstraint::default()),
+            style,
+        };
+        let pb_sums = self
+            .layout_style()
+            .padding_border_margin(containing_block)
+            .padding_border_sums;
+        // The definite preferred size, or the definite upper bound when
+        // sizing an auto-repeat, determines how many repetitions fit.
+        // Taffy takes border-box lengths, Servo stores content-box sizes.
+        let row_basis = match row_constraint {
+            Some(SizeConstraint::Definite(size) | SizeConstraint::MinMax(_, Some(size))) => {
+                Some((size + pb_sums.block).to_f32_px())
+            },
+            _ => None,
+        };
 
         let max_content_inputs = taffy::LayoutInput {
             run_mode: taffy::RunMode::ComputeSize,
@@ -1369,7 +1409,7 @@ impl TaffyContainer {
                 width: true,
                 height: true,
             },
-            known_dimensions: taffy::Size::NONE,
+            known_dimensions: taffy::Size { width: None, height: row_basis },
             parent_size: taffy::Size::NONE,
             available_space: taffy::Size::MAX_CONTENT,
         };
@@ -1377,14 +1417,6 @@ impl TaffyContainer {
         let min_content_inputs = taffy::LayoutInput {
             available_space: taffy::Size::MIN_CONTENT,
             ..max_content_inputs
-        };
-
-        let containing_block = &ContainingBlock {
-            size: ContainingBlockSize::new(
-                Au::zero(),                /* inline_size */
-                SizeConstraint::default(), /* block_size */
-            ),
-            style,
         };
 
         let mut positioning = PositioningContext::default();
@@ -1413,11 +1445,6 @@ impl TaffyContainer {
             _ => panic!("Servo is only configured to use Taffy for CSS Grid layout"),
         };
 
-        let pb_sums = self
-            .layout_style()
-            .padding_border_margin(containing_block)
-            .padding_border_sums;
-
         let content_size = |size: taffy::Size<f32>| match axis {
             LogicalAxis::Inline => Au::from_f32_px(size.width) - pb_sums.inline,
             LogicalAxis::Block => Au::from_f32_px(size.height) - pb_sums.block,
@@ -1428,12 +1455,9 @@ impl TaffyContainer {
                 min_content: content_size(min_content_output.size),
             },
 
-            // Standalone intrinsic passes use no parent or known dimensions.
-            // Neither pass reads the caller's block constraint. Grid track
-            // sizing can ask twice with different heights on every reflow,
-            // evicting the same min/max pair from LayoutBoxBase otherwise.
-            // Inherited tracks and the final fragment layout remain separate.
-            depends_on_block_constraints: subgrid.is_some(),
+            // Other standalone grids can still reuse the min/max pair
+            // across different containing block heights.
+            depends_on_block_constraints: subgrid.is_some() || row_constraint.is_some(),
         }
     }
 }
