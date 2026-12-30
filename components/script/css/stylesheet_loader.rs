@@ -226,7 +226,14 @@ impl StylesheetContext {
         && element.downcast::<HTMLLinkElement>().is_none_or(|link|
             self.contributes_to_the_styling_processing_model(element)
             // el's style sheet was enabled when the element was created by the parser.
-            && !link.is_effectively_disabled()
+            // Embedded sheets have no network latency, but our fetch still
+            // completes on another task. Finish parsing their rules before
+            // subsequent parser scripts can select a named alternate set.
+            // Keep remote alternates and @imports non-blocking.
+            && (!link.is_effectively_disabled() ||
+                (matches!(self.source, StylesheetContextSource::LinkElement) &&
+                 self.url.scheme() == "data" && link.is_alternate() &&
+                 !element.has_attribute(&html5ever::local_name!("disabled"))))
         )
         // el's media attribute's value matches the environment.
         && element.media_attribute_matches_media_environment()

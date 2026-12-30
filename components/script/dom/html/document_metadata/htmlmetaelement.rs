@@ -318,6 +318,23 @@ impl VirtualMethods for HTMLMetaElement {
         Some(self.upcast::<HTMLElement>() as &dyn VirtualMethods)
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#attr-meta-http-equiv-default-style>
+    fn post_connection_steps(&self, cx: &mut JSContext) {
+        self.super_type().unwrap().post_connection_steps(cx);
+        let node = self.upcast::<Node>();
+        if self.HttpEquiv().eq_ignore_ascii_case("default-style")
+            && node.containing_shadow_root().is_none()
+            && node
+                .GetParentElement()
+                .is_some_and(|parent| parent.is::<HTMLHeadElement>())
+        {
+            let name = self.Content();
+            if !name.is_empty() {
+                self.owner_document().select_style_set(cx.no_gc(), name);
+            }
+        }
+    }
+
     fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
         if let Some(s) = self.super_type() {
             s.bind_to_tree(cx, context);

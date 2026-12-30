@@ -224,6 +224,10 @@ impl HTMLLinkElement {
                 .is_empty()
     }
 
+    pub(crate) fn is_explicitly_enabled(&self) -> bool {
+        self.is_explicitly_enabled.get()
+    }
+
     pub(crate) fn is_effectively_disabled(&self) -> bool {
         (self.is_alternate() && !self.is_explicitly_enabled.get()) ||
             self.upcast::<Element>()

@@ -190,6 +190,7 @@ use crate::dom::html::htmlheadelement::HTMLHeadElement;
 use crate::dom::html::htmlhtmlelement::HTMLHtmlElement;
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
 use crate::dom::html::htmlimageelement::HTMLImageElement;
+use crate::dom::html::htmllinkelement::HTMLLinkElement;
 use crate::dom::html::htmlmediaelement::HTMLMediaElement;
 use crate::dom::html::htmlscriptelement::{HTMLScriptElement, ScriptResult, TracedScriptResult};
 use crate::dom::html::htmltitleelement::HTMLTitleElement;
@@ -542,6 +543,7 @@ pub(crate) struct Document {
     /// <https://html.spec.whatwg.org/multipage/#script-blocking-style-sheet-set>
     /// > A Document has a script-blocking style sheet set, which is an ordered set, initially empty.
     script_blocking_stylesheet_set: DomRefCell<IndexSet<StylesheetContextId>>,
+    preferred_style_set: DomRefCell<Option<DOMString>>,
     /// Number of elements that block the rendering of the page.
     /// <https://html.spec.whatwg.org/multipage/#implicitly-potentially-render-blocking>
     render_blocking_element_count: Cell<u32>,
@@ -3325,6 +3327,7 @@ impl Document {
         // being canceled or any queued tasks or any network data getting discarded,
         // then make document unsalvageable given document and "fetch".
         self.script_blocking_stylesheet_set.borrow_mut().clear();
+        self.preferred_style_set.borrow_mut().take();
         *self.pending_parsing_blocking_script.borrow_mut() = None;
         *self.asap_scripts_set.borrow_mut() = vec![];
         self.asap_in_order_scripts_list.clear();
@@ -4753,6 +4756,7 @@ impl Document {
             current_the_end_loading_phase: Default::default(),
             pending_parsing_blocking_script: Default::default(),
             script_blocking_stylesheet_set: Default::default(),
+            preferred_style_set: Default::default(),
             render_blocking_element_count: Default::default(),
             deferred_scripts: Default::default(),
             asap_in_order_scripts_list: Default::default(),
@@ -5651,6 +5655,27 @@ impl Document {
             .and_then(|s| s.owner.get_cssom_object(cx))
     }
 
+    /// <https://drafts.csswg.org/cssom/#change-the-preferred-css-style-sheet-set-name>
+    pub(crate) fn select_style_set(&self, no_gc: &NoGC, name: DOMString) {
+        let mut changed = false;
+        for (entry, _) in self.stylesheets.borrow().iter() {
+            let StylesheetSource::Element(owner) = &entry.owner else {
+                continue;
+            };
+            let title = owner.get_string_attribute(&local_name!("title"));
+            if !title.is_empty() {
+                let disabled = title != name
+                    || (owner.is::<HTMLLinkElement>()
+                        && owner.has_attribute(&local_name!("disabled")));
+                changed |= entry.sheet.set_disabled(disabled);
+            }
+        }
+        *self.preferred_style_set.borrow_mut() = Some(name);
+        if changed {
+            self.invalidate_stylesheets(no_gc);
+        }
+    }
+
     /// Add a stylesheet owned by `owner_node` to the list of document sheets, in the
     /// correct tree position. Additionally, ensure that the owned stylesheet is inserted
     /// before any constructed stylesheet.
@@ -5663,6 +5688,24 @@ impl Document {
         owner_node: &Element,
         sheet: Arc<Stylesheet>,
     ) {
+        // CSSOM selects the first non-alternate title in insertion order.
+        if owner_node.has_attribute(&local_name!("title")) {
+            let title = owner_node.get_string_attribute(&local_name!("title"));
+            if !title.is_empty() {
+                let link = owner_node.downcast::<HTMLLinkElement>();
+                let mut preferred = self.preferred_style_set.borrow_mut();
+                if preferred.is_none() && !link.is_some_and(HTMLLinkElement::is_alternate) {
+                    *preferred = Some(title.clone());
+                }
+                if !link.is_some_and(HTMLLinkElement::is_explicitly_enabled) {
+                    sheet.set_disabled(
+                        preferred.as_ref() != Some(&title)
+                            || (link.is_some()
+                                && owner_node.has_attribute(&local_name!("disabled"))),
+                    );
+                }
+            }
+        }
         let insertion_point = {
             let stylesheets = &mut *self.stylesheets.borrow_mut();
 
