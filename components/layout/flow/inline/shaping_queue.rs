@@ -9,6 +9,7 @@ use fonts::{ShapedText, ShapedTextSlice, ShapedTextSlicer, ShapingOptions, Trail
 use icu_properties::props::{EnumeratedProperty, GeneralCategory, LineBreak};
 use icu_segmenter::options::LineBreakOptions;
 use servo_base::text::{AssumeUnder4GB, Utf8CodeUnits, Utf32CodeUnits};
+use style::computed_values::line_break::T as CssLineBreak;
 use style::computed_values::text_wrap_mode::T as TextWrapMode;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::computed_values::word_break::T as WordBreak;
@@ -169,7 +170,8 @@ fn line_break_ignored_for_keep_all(
     text_style: &InheritedText,
     break_index: Utf8CodeUnits,
 ) -> bool {
-    if text_style.word_break != WordBreak::KeepAll {
+    // line-break:anywhere overrides the restrictions introduced by word-break.
+    if text_style.word_break != WordBreak::KeepAll || text_style.line_break == CssLineBreak::Anywhere {
         return false;
     }
 

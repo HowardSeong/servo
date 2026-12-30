@@ -742,11 +742,14 @@ impl ShapedTextSlice {
         width: Au,
         preceding: Au,
         boundaries: &[bool],
+        continues_cluster: bool,
     ) -> (bool, Vec<Arc<Self>>) {
         let mut breaks = Vec::new();
         let mut break_before = false;
         let mut advance = preceding;
+        let mut last_cluster = 0;
         self.for_each_wrap_cluster(boundaries, |index, cluster_width| {
+            last_cluster = index;
             if (index > 0 || preceding > Au::zero()) && advance + cluster_width > width {
                 if index == 0 {
                     break_before = true;
@@ -757,6 +760,13 @@ impl ShapedTextSlice {
             }
             advance += cluster_width;
         });
+        if continues_cluster {
+            if last_cluster == 0 {
+                break_before = preceding > Au::zero();
+            } else if breaks.last() != Some(&last_cluster) {
+                breaks.push(last_cluster);
+            }
+        }
         let mut remaining = self.clone();
         let mut pieces = Vec::with_capacity(breaks.len() + 1);
         for index in breaks.into_iter().rev() {

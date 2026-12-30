@@ -2,14 +2,51 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::RefCell;
 use std::ops::Range;
 
-use icu_segmenter::LineSegmenter;
+use icu_locale_core::LanguageIdentifier;
 use icu_segmenter::options::LineBreakOptions;
+use icu_segmenter::{LineSegmenter, LineSegmenterBorrowed};
 use servo_base::text::Utf8CodeUnits;
+use smallvec::SmallVec;
+
+// ICU resolves several complex-script data tables in new_auto. Adjacent
+// formatting contexts typically use the same language and CSS rules. Retain
+// one configuration per layout thread, never the text or its iterator.
+struct CachedSegmenter {
+    options: LineBreakOptions<'static>,
+    locale: Option<LanguageIdentifier>,
+    segmenter: LineSegmenterBorrowed<'static>,
+}
+
+fn segmenter_for(options: LineBreakOptions<'_>) -> LineSegmenterBorrowed<'static> {
+    thread_local! {
+        static LAST: RefCell<Option<CachedSegmenter>> = const { RefCell::new(None) };
+    }
+    LAST.with_borrow_mut(|slot| {
+        if let Some(cached) = slot {
+            let mut previous = cached.options;
+            previous.content_locale = cached.locale.as_ref();
+            if previous == options {
+                return cached.segmenter;
+            }
+        }
+        let segmenter = LineSegmenter::new_auto(options);
+        let mut rules = LineBreakOptions::default();
+        rules.strictness = options.strictness;
+        rules.word_option = options.word_option;
+        *slot = Some(CachedSegmenter {
+            options: rules,
+            locale: options.content_locale.cloned(),
+            segmenter,
+        });
+        segmenter
+    })
+}
 
 pub(crate) struct LineBreaker {
-    linebreaks: Vec<Utf8CodeUnits>,
+    linebreaks: SmallVec<[Utf8CodeUnits; 4]>,
     current_linebreak_offset: usize,
     /// Whether or not the line breaker should include a break at this starting index.
     additional_break_at_start: Option<Utf8CodeUnits>,
@@ -17,7 +54,7 @@ pub(crate) struct LineBreaker {
 
 impl LineBreaker {
     pub(crate) fn new(string: &str, options: LineBreakOptions<'_>) -> Self {
-        let line_segmenter = LineSegmenter::new_auto(options);
+        let line_segmenter = segmenter_for(options);
         Self {
             // From https://docs.rs/icu_segmenter/1.5.0/icu_segmenter/struct.LineSegmenter.html
             // > For consistency with the grapheme, word, and sentence segmenters, there is always a
@@ -52,15 +89,15 @@ impl LineBreaker {
 
         let mut linebreaks_range = self.current_linebreak_offset..self.linebreaks.len();
 
-        while self.linebreaks[linebreaks_range.start] < text_range.start &&
-            linebreaks_range.len() > 1
+        while self.linebreaks[linebreaks_range.start] < text_range.start
+            && linebreaks_range.len() > 1
         {
             linebreaks_range.start += 1;
         }
 
         let mut ending_linebreak_index = linebreaks_range.start;
-        while self.linebreaks[ending_linebreak_index] < text_range.end &&
-            ending_linebreak_index < self.linebreaks.len() - 1
+        while self.linebreaks[ending_linebreak_index] < text_range.end
+            && ending_linebreak_index < self.linebreaks.len() - 1
         {
             ending_linebreak_index += 1;
         }
@@ -92,9 +129,44 @@ mod test {
     }
 
     #[test]
+    fn cached_breaks_match_fresh_segmenters() {
+        use icu_segmenter::options::{LineBreakStrictness, LineBreakWordOption};
+
+        let text = "Rook words 한국어 かな・カナ 中文！ ภาษาไทย ខ្មែរ မြန်မာ ພາສາລາວ";
+        for lang in ["en", "ko", "ja", "zh", "th", "km", "my", "lo", "en"] {
+            let locale = lang.parse().unwrap();
+            for strictness in [
+                LineBreakStrictness::Strict,
+                LineBreakStrictness::Normal,
+                LineBreakStrictness::Loose,
+                LineBreakStrictness::Anywhere,
+            ] {
+                for word in [LineBreakWordOption::Normal, LineBreakWordOption::BreakAll] {
+                    let mut options = LineBreakOptions::default();
+                    options.content_locale = Some(&locale);
+                    options.strictness = Some(strictness);
+                    options.word_option = Some(word);
+                    for input in [text, "Short", "a b c d e f", text] {
+                        let expected: Vec<_> = LineSegmenter::new_auto(options)
+                            .segment_str(input)
+                            .skip(1)
+                            .map(|offset| Utf8CodeUnits(offset as u32))
+                            .collect();
+                        let actual = LineBreaker::new(input, options);
+                        assert_eq!(actual.linebreaks.as_slice(), expected, "{options:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_linebreaker_ranges() {
         let linebreaker = LineBreaker::new("abc def", LineBreakOptions::default());
-        assert_eq!(linebreaker.linebreaks, [Utf8CodeUnits(4), Utf8CodeUnits(7)]);
+        assert_eq!(
+            linebreaker.linebreaks.as_slice(),
+            [Utf8CodeUnits(4), Utf8CodeUnits(7)]
+        );
         assert_eq!(
             linebreaks_in_range_after_current_offset(&linebreaker, 0..5),
             0..1
@@ -107,7 +179,7 @@ mod test {
 
         let linebreaker = LineBreaker::new("abc d def", LineBreakOptions::default());
         assert_eq!(
-            linebreaker.linebreaks,
+            linebreaker.linebreaks.as_slice(),
             [Utf8CodeUnits(4), Utf8CodeUnits(6), Utf8CodeUnits(9)]
         );
         assert_eq!(
@@ -147,12 +219,12 @@ mod test {
     fn test_linebreaker_stateful_advance() {
         let mut linebreaker = LineBreaker::new("abc d def", LineBreakOptions::default());
         assert_eq!(
-            linebreaker.linebreaks,
+            linebreaker.linebreaks.as_slice(),
             [Utf8CodeUnits(4), Utf8CodeUnits(6), Utf8CodeUnits(9)]
         );
         assert!(
-            advance_to_linebreaks_in_range(&mut linebreaker, 0..7) ==
-                &[Utf8CodeUnits(4), Utf8CodeUnits(6)]
+            advance_to_linebreaks_in_range(&mut linebreaker, 0..7)
+                == &[Utf8CodeUnits(4), Utf8CodeUnits(6)]
         );
         assert!(advance_to_linebreaks_in_range(&mut linebreaker, 8..9).is_empty());
 
@@ -163,8 +235,8 @@ mod test {
 
         // Sending a value out of range shouldn't break things.
         assert!(
-            advance_to_linebreaks_in_range(&mut linebreaker, 0..999) ==
-                &[Utf8CodeUnits(4), Utf8CodeUnits(6)]
+            advance_to_linebreaks_in_range(&mut linebreaker, 0..999)
+                == &[Utf8CodeUnits(4), Utf8CodeUnits(6)]
         );
 
         linebreaker.current_linebreak_offset = 0;

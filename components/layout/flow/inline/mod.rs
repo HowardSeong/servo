@@ -805,6 +805,10 @@ impl LineBlockSizes {
 /// Items accumulate here until we reach a soft line break opportunity during processing
 /// of inline content or we reach the end of the formatting context.
 struct UnbreakableSegmentUnderConstruction {
+    /// End of a run that allows emergency wrapping. The following run can
+    /// have a different overflow-wrap policy across an inline boundary.
+    emergency_wrap_at: Option<Utf8CodeUnits>,
+
     /// The size of this unbreakable segment in both dimension.
     inline_size: Au,
 
@@ -840,6 +844,7 @@ impl UnbreakableSegmentUnderConstruction {
                 layout_bounds_size: None,
                 content_area_size: BaselineRelativeSize::zero(),
             },
+            emergency_wrap_at: None,
             line_items: Vec::new(),
             has_content: false,
             trailing_hangable_white_space: Au::zero(),
@@ -851,6 +856,7 @@ impl UnbreakableSegmentUnderConstruction {
     /// Reset this segment after its contents have been committed to a line.
     fn reset(&mut self) {
         assert!(self.line_items.is_empty()); // Preserve allocated memory.
+        self.emergency_wrap_at = None;
         self.inline_size = Au::zero();
         self.max_block_size = LineBlockSizes::zero();
         self.has_content = false;
@@ -1022,6 +1028,9 @@ struct InlineFormattingContextLayout<'layout_data> {
     /// Information about the unbreakable line segment currently being laid out into [`LineItem`]s.
     current_line_segment: UnbreakableSegmentUnderConstruction,
 
+    /// Computed lazily for emergency breaks between differently styled runs.
+    grapheme_boundaries: OnceCell<Vec<usize>>,
+
     /// After a forced line break (for instance from a `<br>` element) we wait to actually
     /// break the line until seeing more content. This allows ongoing inline boxes to finish,
     /// since in the case where they have no more content they should not be on the next
@@ -1080,6 +1089,28 @@ struct InlineFormattingContextLayout<'layout_data> {
 }
 
 impl InlineFormattingContextLayout<'_> {
+    fn is_grapheme_boundary(&self, offset: Utf8CodeUnits) -> bool {
+        let text = self.ifc.text_content();
+        let index = usize::from(offset);
+        if index == 0 || index == text.len() {
+            return true;
+        }
+        // CRLF is the only pair of ASCII characters in the same cluster.
+        let bytes = text.as_bytes();
+        if bytes[index - 1].is_ascii() && bytes[index].is_ascii() {
+            return bytes[index - 1] != b'\r' || bytes[index] != b'\n';
+        }
+        self.grapheme_boundaries
+            .get_or_init(|| {
+                icu_segmenter::GraphemeClusterSegmenter::new()
+                    .segment_str(text)
+                    .collect()
+            })
+            .binary_search(&index)
+            .is_ok()
+    }
+
+
     fn current_inline_container_state(&self) -> &InlineContainerState {
         match self.inline_box_state_stack.last() {
             Some(inline_box_state) => &inline_box_state.base,
@@ -2436,6 +2467,7 @@ impl InlineFormattingContext {
             cloneable_inline_box_pbm_size: Default::default(),
             inline_box_states: Vec::with_capacity(self.inline_boxes.len()),
             current_line_segment: UnbreakableSegmentUnderConstruction::new(),
+            grapheme_boundaries: OnceCell::new(),
             force_line_break_before_new_content: false,
             caret_placeholder: None,
             deferred_br_clear: Clear::None,

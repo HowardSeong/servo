@@ -311,7 +311,23 @@ impl TextRunSegment {
             };
             let preceding = ifc.current_line_segment.inline_size;
             let content = run.total_advance() - run.removable_advance() - run.hangable_advance();
-            if can_break && wrap && preceding + content > width {
+            // Only use the previous run's emergency break if the combined
+            // segment cannot fit even on an empty line. A style boundary is
+            // not necessarily a grapheme boundary (e.g. a combining mark).
+            if run_index == 0 &&
+                !can_break &&
+                wrap &&
+                ifc.current_line_segment.emergency_wrap_at == Some(self.byte_range.start) &&
+                preceding + content > width
+            {
+                ifc.process_soft_wrap_opportunity();
+            }
+            // If the next styled run continues this grapheme, the last
+            // legal emergency opportunity is before the cluster's base.
+            let continues_cluster = can_break && wrap &&
+                run_index + 1 == self.runs.len() &&
+                !ifc.is_grapheme_boundary(self.byte_range.end);
+            if can_break && wrap && (preceding + content > width || continues_cluster) {
                 let starts = graphemes.get_or_insert_with(|| {
                     self.grapheme_starts(text_run.run_data.text_content.get().unwrap())
                 });
@@ -319,6 +335,7 @@ impl TextRunSegment {
                     width,
                     preceding,
                     starts.get(run_offset..).unwrap_or_default(),
+                    continues_cluster,
                 );
                 for (index, piece) in pieces.iter().enumerate() {
                     if index > 0 || break_before {
@@ -329,6 +346,8 @@ impl TextRunSegment {
             } else {
                 push(ifc, run);
             }
+            ifc.current_line_segment.emergency_wrap_at =
+                (can_break && wrap && !continues_cluster).then_some(self.byte_range.end);
             debug_assert_eq!(character_range_start, new_character_range_end);
         }
     }
@@ -665,7 +684,11 @@ impl TextRun {
                         next_character,
                         language_for_fallback,
                     ),
-                    Script::from(character),
+                    if character.is_ascii_alphabetic() {
+                        Script::Latin
+                    } else {
+                        Script::from(character)
+                    },
                     bidi_levels.level(current_byte_index.into()),
                     orientation_from_character(),
                 )
@@ -850,6 +873,10 @@ fn is_cursive_script(script: Script) -> bool {
 /// character are not rendered at all, so it doesn't matter what font we use to render them. They
 /// should just be added to the current segment.
 fn character_cannot_change_font(character: char) -> bool {
+    // No printable ASCII character has one of the non-rendering classes below.
+    if character.is_ascii() {
+        return character.is_ascii_control();
+    }
     if character.is_control() {
         return true;
     }

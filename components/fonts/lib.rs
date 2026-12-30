@@ -70,22 +70,24 @@ impl FallbackFontSelectionOptions {
             Some(next_character) if emoji::is_text_presentation_selector(next_character) => {
                 EmojiPresentationPreference::Text
             },
-            // We don't want to select emoji prsentation for any possible character that might be an emoji, because
-            // that includes characters such as '0' that are also used outside of emoji clusters. Instead, only
-            // select the emoji font for characters that explicitly have an emoji presentation (in the absence
-            // of the emoji presentation selectors above).
-            _ if matches!(
-                character.emoji_status(),
-                EmojiStatus::EmojiPresentation |
-                    EmojiStatus::EmojiPresentationAndModifierBase |
-                    EmojiStatus::EmojiPresentationAndEmojiComponent |
-                    EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
-            ) =>
-            {
-                EmojiPresentationPreference::Emoji
+            // Variation selectors above take priority even for ASCII. Digits,
+            // # and * have the Emoji property but default to text presentation.
+            _ if character.is_ascii() => match character {
+                '0'..='9' | '#' | '*' => EmojiPresentationPreference::Text,
+                _ => EmojiPresentationPreference::None,
             },
-            _ if character.is_emoji_char() => EmojiPresentationPreference::Text,
-            _ => EmojiPresentationPreference::None,
+            _ => match character.emoji_status() {
+                EmojiStatus::EmojiPresentation |
+                EmojiStatus::EmojiPresentationAndModifierBase |
+                EmojiStatus::EmojiPresentationAndEmojiComponent |
+                EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent => {
+                    EmojiPresentationPreference::Emoji
+                },
+                EmojiStatus::NonEmoji | EmojiStatus::NonEmojiButEmojiComponent => {
+                    EmojiPresentationPreference::None
+                },
+                _ => EmojiPresentationPreference::Text,
+            },
         };
         Self {
             character,
