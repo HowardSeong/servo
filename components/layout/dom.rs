@@ -31,14 +31,14 @@ use crate::flow::inline::text_run::TextRun;
 use crate::flow::inline::{
     InlineFormattingContext, InlineItem, SharedInlineStyles, WeakInlineItem,
 };
-use crate::flow::{BlockLevelBox, BlockLevelCreator};
+use crate::flow::{BlockContainer, BlockLevelBox, BlockLevelCreator};
 use crate::formatting_contexts::IndependentFormattingContext;
 use crate::fragment_tree::{Fragment, FragmentFlags};
 use crate::geom::PhysicalSize;
 use crate::layout_box_base::LayoutBoxBase;
 use crate::replaced::{CanvasInfo, IFrameInfo, ImageInfo, VideoInfo};
 use crate::style_ext::{
-    ComputedValuesExt, Display, DisplayGeneratingBox, DisplayLayoutInternal, DisplayOutside,
+    ComputedValuesExt, Display, DisplayGeneratingBox, DisplayInside, DisplayLayoutInternal, DisplayOutside,
 };
 use crate::table::{TableLevelBox, WeakTableLevelBox};
 use crate::taffy::{TaffyItemBox, TaffyItemBoxInner};
@@ -594,9 +594,10 @@ pub(crate) trait NodeExt<'dom> {
     /// that no ancestors have box damage.
     ///
     /// Returns `true` if box tree reconstruction was sucessful and `false` otherwise.
-    fn rebuild_box_tree_from_independent_formatting_context(
+    fn try_rebuild_box_tree(
         &self,
         layout_context: &LayoutContext,
+        only_descendants_changed: bool,
     ) -> bool;
 
     /// Whether or not the style of this node indicates that it should be absolutely
@@ -891,9 +892,10 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
         }
     }
 
-    fn rebuild_box_tree_from_independent_formatting_context(
+    fn try_rebuild_box_tree(
         &self,
         layout_context: &LayoutContext,
+        only_descendants_changed: bool,
     ) -> bool {
         // Do not run incremental box tree layout at the `<body>` or root element as there
         // is some special processing that must happen for these elements and it currently
@@ -942,11 +944,52 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
         let compute_contents = || Contents::for_element(info.node, layout_context);
         let display =
             || display.used_value_for_contents(contents.get_or_init(compute_contents), &info);
-        match layout_box {
+        let rebuilt = match layout_box {
             LayoutBox::DisplayContents(..) => false,
             LayoutBox::BlockLevel(block_level) => {
                 let mut block_level = block_level.borrow_mut();
                 match &mut *block_level {
+                    // The containing block and its place in the parent are unchanged.
+                    // Rebuild the whole inline context so bidi, shaping and line breaks
+                    // still see adjacent runs. Floats can escape this block and require
+                    // ancestor reconstruction, as do changes to the block itself.
+                    BlockLevelBox::SameFormattingContextBlock(block)
+                        if only_descendants_changed &&
+                            !block.contains_floats &&
+                            block.contents.inline_formatting_context().is_some() =>
+                    {
+                        let DisplayGeneratingBox::OutsideInside {
+                            outside: DisplayOutside::Block,
+                            inside: DisplayInside::Flow { is_list_item: false },
+                        } = display()
+                        else {
+                            return false;
+                        };
+                        let Contents::NonReplaced(children) =
+                            contents.into_inner().unwrap_or_else(compute_contents)
+                        else {
+                            return false;
+                        };
+                        let rebuilt = BlockContainer::construct(
+                            layout_context,
+                            &info,
+                            children,
+                            block.propagated_data,
+                            false,
+                        );
+                        let Some(inline) = rebuilt.inline_formatting_context() else {
+                            return false;
+                        };
+                        if inline.contains_floats {
+                            return false;
+                        }
+                        block.base.set_subtree_size(rebuilt.subtree_size() + 1);
+                        block.contents = rebuilt;
+                        block.base.clear_fragments_and_dirty_fragment_cache();
+                        *block.base.cached_inline_content_size.borrow_mut() = None;
+                        block.base.repair_style(&info.style);
+                        true
+                    },
                     BlockLevelBox::Independent(independent_formatting_context) => {
                         if box_style.position.is_absolutely_positioned() ||
                             box_style.float.is_floating()
@@ -1086,7 +1129,13 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
             LayoutBox::TaffyItemBox(..) => false,
             LayoutBox::Text(..) => unreachable!("An element should never be a text node"),
             LayoutBox::Widget(..) => unreachable!("Widgets are always pseudo-elements."),
+        };
+        if rebuilt {
+            // Rebuilding in place bypasses BoxSlot::set. Restore the new children's
+            // parent links, including text underneath display: contents.
+            layout_box.attached_to_tree(layout_box.downgrade());
         }
+        rebuilt
     }
 
     fn is_absolutely_positioned(&self) -> bool {

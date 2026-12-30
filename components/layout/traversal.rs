@@ -395,7 +395,7 @@ impl<'a> ElementDamageSet<'a> {
 
                 if self
                     .node
-                    .rebuild_box_tree_from_independent_formatting_context(layout_context)
+                    .try_rebuild_box_tree(layout_context, self.on_element.is_empty())
                 {
                     // In this case, we have rebuilt the box tree from this point and we do not
                     // have to propagate rebuild box tree damage up the tree any further.

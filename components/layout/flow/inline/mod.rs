@@ -180,7 +180,7 @@ pub(crate) struct InlineFormattingContext {
     has_first_formatted_line: bool,
 
     /// Whether or not this [`InlineFormattingContext`] contains floats.
-    pub(super) contains_floats: bool,
+    pub(crate) contains_floats: bool,
 
     /// Whether or not this is an [`InlineFormattingContext`] for a single line text input's inner
     /// text container.

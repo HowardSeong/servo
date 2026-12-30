@@ -18,6 +18,7 @@ use style::logical_geometry::LogicalAxis;
 use style::properties::ComputedValues;
 use style::servo::selector_parser::PseudoElement;
 
+use crate::PropagatedBoxTreeData;
 use crate::containing_block::{ConstraintSpace, ContainingBlock};
 use crate::context::LayoutContext;
 use crate::flow::float::{Clear, ContainingBlockPositionInfo, SequentialLayoutState};
@@ -41,6 +42,7 @@ pub(crate) struct SameFormattingContextBlock {
     pub base: LayoutBoxBase,
     pub contents: BlockContainer,
     pub contains_floats: bool,
+    pub propagated_data: PropagatedBoxTreeData,
 }
 
 impl SameFormattingContextBlock {
@@ -48,11 +50,13 @@ impl SameFormattingContextBlock {
         base: LayoutBoxBase,
         contents: BlockContainer,
         contains_floats: bool,
+        propagated_data: PropagatedBoxTreeData,
     ) -> Self {
         Self {
             base,
             contents,
             contains_floats,
+            propagated_data,
         }
     }
 

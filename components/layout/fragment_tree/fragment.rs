@@ -274,7 +274,12 @@ impl Fragment {
 
     fn set_rect(&self, rect: PhysicalRect<Au>) {
         if let Some(base) = self.base() {
-            base.set_rect(rect);
+            // Overflow is cached in the containing block's coordinates. A reused
+            // sibling can move even when none of its own content has changed.
+            if base.rect() != rect {
+                self.clear_scrollable_overflow();
+                base.set_rect(rect);
+            }
         }
     }
 
