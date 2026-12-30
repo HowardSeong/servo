@@ -1187,8 +1187,9 @@ impl ScriptThread {
             // doc is render-blocked;
             document.is_render_blocked()
             // doc's visibility state is "hidden";
-            // TODO: Currently, this would mean that the script thread does nothing, since
-            // documents aren't currently correctly set to the visible state when navigating
+            // Use the same WebView throttle flag as visibility propagation.
+            // Keep dirty state until the first visible rendering opportunity.
+            || document.window().throttled()
 
             // doc's rendering is suppressed for view transitions; or
             // TODO
@@ -1326,7 +1327,9 @@ impl ScriptThread {
             .documents
             .borrow()
             .iter()
-            .any(|(_, document)| document.needs_rendering_update(no_gc));
+            .any(|(_, document)| {
+                !document.window().throttled() && document.needs_rendering_update(no_gc)
+            });
         let running_animations = self.documents.borrow().iter().any(|(_, document)| {
             document.is_fully_active() &&
                 !document.window().throttled() &&
@@ -3136,7 +3139,11 @@ impl ScriptThread {
         let window = self.documents.borrow().find_window(pipeline_id);
         match window {
             Some(window) => {
+                let was_throttled = window.throttled();
                 window.set_throttled(throttled);
+                if was_throttled && !throttled {
+                    self.set_needs_rendering_update();
+                }
                 window.Document().sync_webview_visibility(cx);
                 return;
             },
