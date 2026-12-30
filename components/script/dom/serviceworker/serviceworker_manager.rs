@@ -352,6 +352,9 @@ pub struct ServiceWorkerManager {
     registry: Option<GenericCallback<Operation>>,
     /// <https://w3c.github.io/ServiceWorker/#dfn-scope-to-registration-map>
     registrations: HashMap<ServoUrl, ServiceWorkerRegistration>,
+    // Unregistered scopes no longer match navigations. Their existing clients
+    // still dispatch to the original controller, even if the scope is reused.
+    retiring: HashMap<ServiceWorkerId, (ServoUrl, ServiceWorkerRegistration)>,
     // Never expose an unvalidated worker through scope matching.
     pending: HashMap<ServoUrl, PendingRegistration>,
     // own sender to send messages here
@@ -389,6 +392,7 @@ impl ServiceWorkerManager {
             is_private,
             registry,
             registrations: HashMap::new(),
+            retiring: HashMap::new(),
             pending: HashMap::new(),
             own_sender,
             constellation_sender,
@@ -444,9 +448,28 @@ impl ServiceWorkerManager {
         }
     }
 
+    fn registration_for_worker(
+        &self,
+        scope: &ServoUrl,
+        id: ServiceWorkerId,
+    ) -> Option<&ServiceWorkerRegistration> {
+        self.registrations
+            .get(scope)
+            .filter(|r| r.worker_by_id(id).is_some())
+            .or_else(|| {
+                self.retiring
+                    .get(&id)
+                    .filter(|(url, _)| url == scope)
+                    .map(|(_, r)| r)
+            })
+    }
+
     fn wake(&mut self, id: ServiceWorkerId) {
-        let Some((scope, registration)) =
-            self.registrations.iter_mut().find(|(_, registration)| {
+        let Some((scope, registration)) = self
+            .registrations
+            .iter_mut()
+            .chain(self.retiring.values_mut().map(|(url, r)| (&*url, r)))
+            .find(|(_, registration)| {
                 registration.dormant.is_some()
                     && registration
                         .active_worker
@@ -532,7 +555,7 @@ impl ServiceWorkerManager {
         };
         self.wake(mediator.controller);
         if serviceworker_enabled()
-            && let Some((worker, thread)) = self.registrations.values().find_map(|registration| {
+            && let Some((worker, thread)) = self.registrations.values().chain(self.retiring.values().map(|(_, r)| r)).find_map(|registration| {
                 let worker = registration.active_worker.as_ref()?;
                 if worker.id != mediator.controller { return None; }
                 Some((worker, registration.threads.get(&worker.id)?))
@@ -580,6 +603,11 @@ impl ServiceWorkerManager {
                 }
             },
             ServiceWorkerMsg::ClientExited => {
+                for (&id, (scope, registration)) in &self.retiring {
+                    if registration.is_idle(id) {
+                        self.check_controlled_clients(scope.clone(), id, None);
+                    }
+                }
                 let scopes: Vec<_> = self
                     .registrations
                     .iter()
@@ -592,18 +620,43 @@ impl ServiceWorkerManager {
             },
             ServiceWorkerMsg::EventSettled(scope, id) => {
                 if let Some(thread) = self
-                    .registrations
-                    .get(&scope)
+                    .registration_for_worker(&scope, id)
                     .and_then(|registration| registration.threads.get(&id))
                 {
                     let remaining = thread.pending_events.get() - 1;
                     thread.pending_events.set(remaining);
                     if remaining == 0 {
-                        self.try_activate_registration(scope);
+                        if self.retiring.contains_key(&id) {
+                            self.check_controlled_clients(scope, id, None);
+                        } else {
+                            self.try_activate_registration(scope);
+                        }
                     }
                 }
             },
-            ServiceWorkerMsg::NoControlledClients(scope, active, waiting) => {
+            ServiceWorkerMsg::NoControlledClients(scope, active, None) => {
+                if self
+                    .retiring
+                    .get(&active)
+                    .is_some_and(|(url, r)| url == &scope && r.is_idle(active))
+                    && let Some((_, mut registration)) = self.retiring.remove(&active)
+                {
+                    for worker in [
+                        &mut registration.active_worker,
+                        &mut registration.waiting_worker,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        update_worker_state(
+                            worker,
+                            ServiceWorkerState::Redundant,
+                            self.constellation_sender.clone(),
+                        );
+                    }
+                }
+            },
+            ServiceWorkerMsg::NoControlledClients(scope, active, Some(waiting)) => {
                 // A new event, update or unregister may have raced the client query.
                 if let Some(registration) = self.registrations.get_mut(&scope)
                     && registration.active_worker.as_ref().is_some_and(|worker| {
@@ -633,7 +686,7 @@ impl ServiceWorkerManager {
                     self.wake(msg.target);
                 }
                 if msg.origin == scope_url.origin()
-                    && let Some(registration) = self.registrations.get(&scope_url)
+                    && let Some(registration) = self.registration_for_worker(&scope_url, msg.target)
                     && let Some(worker) = registration.worker_by_id(msg.target)
                     && let Some(thread) = registration.threads.get(&msg.target)
                     && worker.forward_dom_message(msg)
@@ -643,8 +696,7 @@ impl ServiceWorkerManager {
             },
             ServiceWorkerMsg::QueryClients(scope, id, include_uncontrolled, reply) => {
                 if self
-                    .registrations
-                    .get(&scope)
+                    .registration_for_worker(&scope, id)
                     .and_then(|registration| registration.worker_by_id(id))
                     .is_none()
                     || self
@@ -752,7 +804,7 @@ impl ServiceWorkerManager {
                 source,
                 origin,
             } => {
-                let Some(registration) = self.registrations.get(&url) else {
+                let Some(registration) = self.registration_for_worker(&url, source) else {
                     warn!("No registration found for scope URL when forwarding message to worker.");
                     return true;
                 };
@@ -844,30 +896,39 @@ impl ServiceWorkerManager {
                 return;
             }
             let waiting = registration.waiting_worker.as_ref().unwrap().id;
-            let sender = self.own_sender.clone();
-            let origin = url.origin();
-            if let Ok(reply) =
-                GenericCallback::<Vec<servo_constellation_traits::ServiceWorkerClient>>::new(
-                    move |result| {
-                        if matches!(result, Ok(clients) if clients.is_empty()) {
-                            let _ = sender.send(ServiceWorkerMsg::NoControlledClients(
-                                url.clone(),
-                                active,
-                                waiting,
-                            ));
-                        }
-                    },
-                )
-            {
-                let _ = self
-                    .constellation_sender
-                    .send(ServiceWorkerManagerMsg::QueryClients(
-                        origin,
-                        self.is_private,
-                        Some(active),
-                        reply,
-                    ));
-            }
+            self.check_controlled_clients(url, active, Some(waiting));
+        }
+    }
+
+    fn check_controlled_clients(
+        &self,
+        url: ServoUrl,
+        active: ServiceWorkerId,
+        waiting: Option<ServiceWorkerId>,
+    ) {
+        let sender = self.own_sender.clone();
+        let origin = url.origin();
+        if let Ok(reply) =
+            GenericCallback::<Vec<servo_constellation_traits::ServiceWorkerClient>>::new(
+                move |result| {
+                    if matches!(result, Ok(clients) if clients.is_empty()) {
+                        let _ = sender.send(ServiceWorkerMsg::NoControlledClients(
+                            url.clone(),
+                            active,
+                            waiting,
+                        ));
+                    }
+                },
+            )
+        {
+            let _ = self
+                .constellation_sender
+                .send(ServiceWorkerManagerMsg::QueryClients(
+                    origin,
+                    self.is_private,
+                    Some(active),
+                    reply,
+                ));
         }
     }
 
@@ -901,7 +962,7 @@ impl ServiceWorkerManager {
                 )));
             return;
         }
-        if self.registrations.remove(&job.scope_url).is_none() {
+        let Some(registration) = self.registrations.remove(&job.scope_url) else {
             // Step 2: If registration is null, then:
             // Step 2.1: Invoke Resolve Job Promise with job and false.
             if job
@@ -933,7 +994,15 @@ impl ServiceWorkerManager {
         }
 
         // Step 5: Invoke Try Clear Registration with registration.
-        // TODO: Try Clear Registration.
+        if let Some(active) = registration.active_worker.as_ref() {
+            let id = active.id;
+            let idle = registration.is_idle(id);
+            self.retiring
+                .insert(id, (job.scope_url.clone(), registration));
+            if idle {
+                self.check_controlled_clients(job.scope_url, id, None);
+            }
+        }
 
         // Step 6: Invoke Finish Job with job.
         // TODO: Finish Job.

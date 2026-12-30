@@ -399,7 +399,7 @@ pub enum ServiceWorkerMsg {
     SkipWaiting(ServoUrl, ServiceWorkerId),
     ClientExited,
     EventSettled(ServoUrl, ServiceWorkerId),
-    NoControlledClients(ServoUrl, ServiceWorkerId, ServiceWorkerId),
+    NoControlledClients(ServoUrl, ServiceWorkerId, Option<ServiceWorkerId>),
     InstallSettled(
         ServoUrl,
         ServiceWorkerId,

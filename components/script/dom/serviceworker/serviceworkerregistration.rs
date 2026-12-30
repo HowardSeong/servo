@@ -298,11 +298,8 @@ impl ServiceWorkerRegistrationMethods<crate::DomTypeHolder> for ServiceWorkerReg
             &promise,
         );
 
-        // Set all workers to none.
-        // Note: not clear where the spec does this.
-        self.installing.set(None);
-        self.waiting.set(None);
-        self.active.set(None);
+        // Unregister removes the scope mapping. Existing controlled clients
+        // keep their active worker until the manager clears the registration.
 
         // Step 5: Return promise.
         promise
