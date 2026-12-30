@@ -29,12 +29,14 @@ impl TranslationScene {
     /// None means the existing scene can use the new dynamic value.
     pub fn prepare(
         previous: &mut Option<Box<Self>>,
+        last_position: &mut Option<(f32, f32)>,
         pipeline: PipelineId,
         list: BuiltDisplayList,
         next_key: impl FnOnce() -> PropertyBindingKey<LayoutTransform>,
     ) -> Option<BuiltDisplayList> {
         // Avoid copying small, cheap lists and limit retained data per active root.
         let old = previous.take();
+        let last = last_position.take();
         if !(16_384..=1_048_576).contains(&list.items_data().len())
             || !(3..=64).contains(&list.total_spatial_nodes())
         {
@@ -77,6 +79,13 @@ impl TranslationScene {
         let Some((index, value)) = translation else {
             return Some(list);
         };
+        // A static transform on a page updating other content each frame
+        // should not require retaining and re-encoding a new list each time.
+        let position = (value.m41, value.m42);
+        *last_position = Some(position);
+        if last == Some(position) {
+            return Some(list);
+        }
         if let Some(mut scene) = old
             && scene.nodes == list.total_spatial_nodes()
             && scene.clips == list.total_clip_nodes()
@@ -158,13 +167,15 @@ mod tests {
     #[test]
     fn only_translation_can_reuse_scene() {
         let mut previous = None;
+        let mut last = None;
         let initial = LayoutTransform::translation(15., 12., 0.);
         let moved = LayoutTransform::translation(16., 12., 0.);
         let key = PropertyBindingKey::new(53);
         let original = list(initial, 1, 10., 1024);
         let bytes = original.items_data().to_vec();
-        let installed = TranslationScene::prepare(&mut previous, PIPELINE, original, || key)
-            .expect("first frame needs a scene");
+        let installed =
+            TranslationScene::prepare(&mut previous, &mut last, PIPELINE, original, || key)
+                .expect("first frame needs a scene");
         assert_eq!(installed.items_data(), bytes);
         let mut transforms = Vec::new();
         installed.iter_spatial_tree(|item| {
@@ -179,20 +190,38 @@ mod tests {
             }]
         );
         assert!(
-            TranslationScene::prepare(&mut previous, PIPELINE, list(moved, 1, 10., 1024), || key)
-                .is_none()
+            TranslationScene::prepare(
+                &mut previous,
+                &mut last,
+                PIPELINE,
+                list(moved, 1, 10., 1024),
+                || key
+            )
+            .is_none()
         );
         let scene = previous.as_mut().expect("retain the original binding");
         assert_eq!(scene.binding.value, moved);
         scene.release_comparison_data();
         assert!(scene.items.is_empty() && scene.spatial.is_empty());
         assert_eq!(scene.binding.value, moved);
-        for (tag, origin) in [(1, 10.), (2, 10.), (2, 11.)] {
+        assert!(
+            TranslationScene::prepare(
+                &mut previous,
+                &mut last,
+                PIPELINE,
+                list(moved, 2, 10., 1024),
+                || key
+            )
+            .is_some()
+        );
+        assert!(previous.is_none());
+        for (matrix, tag, origin) in [(initial, 1, 10.), (moved, 2, 10.), (initial, 2, 11.)] {
             assert!(
                 TranslationScene::prepare(
                     &mut previous,
+                    &mut last,
                     PIPELINE,
-                    list(moved, tag, origin, 1024),
+                    list(matrix, tag, origin, 1024),
                     || key
                 )
                 .is_some()
@@ -210,7 +239,7 @@ mod tests {
             let mut cache = None;
             let original = list(matrix, 0, 0., count);
             assert!(
-                TranslationScene::prepare(&mut cache, PIPELINE, original, || {
+                TranslationScene::prepare(&mut cache, &mut None, PIPELINE, original, || {
                     PropertyBindingKey::new(1)
                 })
                 .is_some()

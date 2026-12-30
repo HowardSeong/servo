@@ -1070,6 +1070,7 @@ impl Painter {
         let details = webview_renderer.ensure_pipeline_details(pipeline_id.into());
         details.display_list_epoch = Some(starting_epoch);
         details.translation_scene = None;
+        details.last_translation = None;
 
         let mut txn = Transaction::new();
         txn.set_display_list(starting_epoch.into(), (pipeline_id, Default::default()));
@@ -1187,9 +1188,16 @@ impl Painter {
             Some(pipeline_id.into()) == webview_renderer.root_pipeline_id;
         let details = webview_renderer.ensure_pipeline_details(pipeline_id.into());
         let had_translation = details.translation_scene.is_some();
-        let built_display_list = if visible_root && details.animating() && display_list_info.iframes.is_empty() {
+        let built_display_list = if visible_root &&
+            details.animating() &&
+            display_list_info.iframes.is_empty()
+        {
             crate::translation_scene::TranslationScene::prepare(
-                &mut details.translation_scene, pipeline_id, built_display_list, || {
+                &mut details.translation_scene,
+                &mut details.last_translation,
+                pipeline_id,
+                built_display_list,
+                || {
                     let value = self.property_binding_key_counter.get();
                     self.property_binding_key_counter.set(value + 1);
                     PropertyBindingKey::new(value)
@@ -1197,6 +1205,7 @@ impl Painter {
             )
         } else {
             details.translation_scene = None;
+            details.last_translation = None;
             Some(built_display_list)
         };
         let update_properties = had_translation || details.translation_scene.is_some();

@@ -76,6 +76,7 @@ pub(crate) struct PipelineDetails {
     /// Note: This does not manage animations and transitions from CSS or for user input
     /// interaction.
     pub animations: PipelineAnimations,
+    pub last_translation: Option<(f32, f32)>,
     pub translation_scene: Option<Box<crate::translation_scene::TranslationScene>>,
 }
 
@@ -108,6 +109,7 @@ impl PipelineDetails {
             exited: PipelineExitSource::empty(),
             display_list_epoch: None,
             animations: Default::default(),
+            last_translation: None,
             translation_scene: None,
         }
     }
