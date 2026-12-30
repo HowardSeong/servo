@@ -20,6 +20,13 @@ dictionary CSSNumericType {
 
 [Exposed=Window]
 interface CSSNumericValue : CSSStyleValue {
+    [Throws] CSSNumericValue add(CSSNumberish... values);
+    [Throws] CSSNumericValue sub(CSSNumberish... values);
+    [Throws] CSSNumericValue mul(CSSNumberish... values);
+    [Throws] CSSNumericValue div(CSSNumberish... values);
+    [Throws] CSSNumericValue min(CSSNumberish... values);
+    [Throws] CSSNumericValue max(CSSNumberish... values);
+    boolean equals(CSSNumberish... values);
     CSSNumericType type();
     [Throws] static CSSNumericValue parse(USVString cssText);
     [Throws] CSSUnitValue to(USVString unit);

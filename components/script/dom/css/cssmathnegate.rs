@@ -26,11 +26,11 @@ impl CSSMathNegateMethods<crate::DomTypeHolder> for CSSMathNegate {
         arg: Number,
     ) -> DomRoot<Self> {
         let value = CSSMathValue::rectify(cx, window, arg);
-        let (dimension, hint) = value.dimension();
+        let dimensions = value.dimension();
         reflect_dom_object_with_proto(
             cx,
             Box::new(Self {
-                math: CSSMathValue::new_inherited(CSSMathOperator::Negate, dimension, hint),
+                math: CSSMathValue::new_inherited(CSSMathOperator::Negate, dimensions),
                 value: Dom::from_ref(&*value),
             }),
             window,
