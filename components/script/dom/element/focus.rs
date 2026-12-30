@@ -248,6 +248,16 @@ impl Element {
             .upcast::<Node>()
             .run_the_focusing_steps(cx, None, focus_trigger)
         {
+            // An unfocusable label forwards focus to its control, preserving
+            // the caller's scrolling and focus-visible options.
+            if let Some(label) =
+                self.downcast::<crate::dom::html::htmllabelelement::HTMLLabelElement>()
+                && let Some(control) = label.labeled_control(cx.no_gc())
+            {
+                control
+                    .upcast::<Element>()
+                    .focus(cx, options, focus_trigger);
+            }
             // The specification seems to imply we should scroll into view even if this element
             // is not a focusable area. No browser does this, so we return early in that case.
             // See https://github.com/whatwg/html/issues/12231.

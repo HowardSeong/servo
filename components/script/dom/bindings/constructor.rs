@@ -91,7 +91,11 @@ fn html_constructor(
     // Step 3. Let definition be the item in registry's custom element definition set with constructor
     // equal to NewTarget. If there is no such item, then throw a TypeError.
     rooted!(&in(cx) let new_target = call_args.new_target().to_object());
-    let definition = match registry.lookup_definition_by_constructor(new_target.handle()) {
+    let definition = match document
+        .custom_element_reaction_stack()
+        .active_definition(new_target.handle())
+        .or_else(|| registry.lookup_definition_by_constructor(new_target.handle()))
+    {
         Some(definition) => definition,
         None => {
             throw_dom_exception(

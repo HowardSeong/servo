@@ -250,7 +250,10 @@ impl ServoParser {
         context: &'el Element,
         input: DOMString,
         allow_declarative_shadow_roots: bool,
-    ) -> impl Iterator<Item = DomRoot<Node>> + use<'el> {
+    ) -> (
+        DomRoot<Document>,
+        impl Iterator<Item = DomRoot<Node>> + use<'el>,
+    ) {
         let context_node = context.upcast::<Node>();
         let context_document = context_node.owner_doc();
         let window = context_document.window();
@@ -328,9 +331,10 @@ impl ServoParser {
 
         // Step 14.
         let root_element = document.GetDocumentElement().expect("no document element");
-        FragmentParsingResult {
+        let children = FragmentParsingResult {
             inner: root_element.upcast::<Node>().children(),
-        }
+        };
+        (document, children)
     }
 
     pub(crate) fn parse_html_script_input(cx: &mut JSContext, document: &Document, url: ServoUrl) {
@@ -2332,6 +2336,41 @@ fn create_element_for_token(
     element
 }
 
+pub(crate) fn attach_filtered_shadow(
+    cx: &mut JSContext,
+    host: &Element,
+    template: &HTMLTemplateElement,
+) {
+    let element = template.upcast::<Element>();
+    let mode = element.get_string_attribute(&local_name!("shadowrootmode"));
+    if !mode.eq_ignore_ascii_case("open") && !mode.eq_ignore_ascii_case("closed") {
+        return;
+    }
+    let attributes: Vec<_> = [
+        local_name!("shadowrootmode"),
+        local_name!("shadowrootdelegatesfocus"),
+        local_name!("shadowrootserializable"),
+        local_name!("shadowrootclonable"),
+        local_name!("shadowrootslotassignment"),
+        LocalName::from("shadowrootreferencetarget"),
+    ]
+    .into_iter()
+    .filter_map(|name| {
+        let value = element.get_attribute_string_value(&name)?;
+        Some(Attribute {
+            name: QualName::new(None, ns!(), name),
+            value: value.as_str().into(),
+        })
+    })
+    .collect();
+    let contents = template.Content(cx);
+    if attach_declarative_shadow_inner(cx, host.upcast(), template.upcast(), &attributes) {
+        template.upcast::<Node>().remove_self(cx);
+        let shadow = template.Content(cx);
+        Node::replace_all(cx, Some(contents.upcast()), shadow.upcast());
+    }
+}
+
 fn attach_declarative_shadow_inner(
     cx: &mut JSContext,
     host: &Node,
@@ -2404,6 +2443,18 @@ fn attach_declarative_shadow_inner(
         Ok(shadow_root) => {
             // Step 8.3. Set shadow's declarative to true.
             shadow_root.set_declarative(true);
+            if attributes
+                .iter()
+                .any(|attr| &*attr.name.local == "shadowrootcustomelementregistry")
+            {
+                shadow_root.set_custom_element_registry(None);
+            }
+            if let Some(attribute) = attributes
+                .iter()
+                .find(|attr| &*attr.name.local == "shadowrootreferencetarget")
+            {
+                shadow_root.set_reference_target(Some(attribute.value.as_ref().into()));
+            }
 
             // Set 8.4. Set template's template contents property to shadow.
             let shadow = shadow_root.upcast::<DocumentFragment>();

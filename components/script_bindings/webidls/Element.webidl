@@ -97,6 +97,8 @@ dictionary ShadowRootInit {
   SlotAssignmentMode slotAssignment = "named";
   boolean clonable = false;
   boolean serializable = false;
+  DOMString? referenceTarget = null;
+  CustomElementRegistry? customElementRegistry;
 };
 
 // http://dev.w3.org/csswg/cssom-view/#extensions-to-the-element-interface
@@ -195,6 +197,10 @@ partial interface Element {
 
 // https://wicg.github.io/sanitizer-api/#sanitizer-api
 partial interface Element {
+  [CEReactions, Throws] undefined appendHTML(DOMString html, optional SetHTMLOptions options = {});
+  [CEReactions, Throws] undefined appendHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
+  [CEReactions, Throws] undefined prependHTML(DOMString html, optional SetHTMLOptions options = {});
+  [CEReactions, Throws] undefined prependHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
   [CEReactions, Throws] undefined setHTML(DOMString html, optional SetHTMLOptions options = {});
 };
 

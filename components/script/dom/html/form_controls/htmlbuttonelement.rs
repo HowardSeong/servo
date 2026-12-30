@@ -581,7 +581,10 @@ impl Activatable for HTMLButtonElement {
         // Step 4. Let target be the result of running element's get the commandfor-associated
         // element.
         // Step 5. If target is not null:
-        if let Some(target) = self.GetCommandForElement(cx) {
+        if let Some(target) = self
+            .GetCommandForElement(cx)
+            .and_then(|target| target.resolve_reference_target(cx.no_gc()))
+        {
             // Steps 5.1 Let command be element's command attribute.
             let command = self.command_state();
 

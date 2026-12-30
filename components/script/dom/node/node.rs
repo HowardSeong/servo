@@ -2744,8 +2744,9 @@ impl Node {
                 // then set inclusiveDescendant’s custom element registry to document’s
                 // effective global custom element registry.
                 //
-                // Note: `keep custom element registry null` is not yet implemented in servo.
-                if let Some(shadow_root) = descendant.downcast::<ShadowRoot>() {
+                if let Some(shadow_root) = descendant.downcast::<ShadowRoot>()
+                    && !shadow_root.keep_registry_null()
+                {
                     if shadow_root
                         .custom_element_registry()
                         .is_none_or(|registry| {
@@ -3669,6 +3670,14 @@ impl Node {
 
                 // Step 7.3 Set copy’s shadow root’s declarative to node’s shadow root’s declarative.
                 copy_shadow_root.set_declarative(shadow_root.is_declarative());
+                copy_shadow_root.set_reference_target(shadow_root.GetReferenceTarget());
+                if shadow_root.keep_registry_null() {
+                    copy_shadow_root.set_custom_element_registry(None);
+                } else if let Some(registry) = shadow_root.custom_element_registry()
+                    && registry.is_scoped()
+                {
+                    copy_shadow_root.set_custom_element_registry(Some(&registry));
+                }
 
                 // Step 7.4 For each child child of node’s shadow root, in tree order: append the result of
                 // cloning child with document and the clone children flag set, to copy’s shadow root.

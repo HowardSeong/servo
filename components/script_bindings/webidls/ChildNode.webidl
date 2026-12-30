@@ -18,6 +18,12 @@ interface mixin ChildNode {
 };
 
 interface mixin NonDocumentTypeChildNode {
+  [CEReactions, Throws] undefined beforeHTML(DOMString html, optional SetHTMLOptions options = {});
+  [CEReactions, Throws] undefined beforeHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
+  [CEReactions, Throws] undefined afterHTML(DOMString html, optional SetHTMLOptions options = {});
+  [CEReactions, Throws] undefined afterHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
+  [CEReactions, Throws] undefined replaceWithHTML(DOMString html, optional SetHTMLOptions options = {});
+  [CEReactions, Throws] undefined replaceWithHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
   [Pure]
   readonly attribute Element? previousElementSibling;
   [Pure]

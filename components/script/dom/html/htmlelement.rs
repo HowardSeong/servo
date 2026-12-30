@@ -25,7 +25,6 @@ use crate::dom::bindings::codegen::Bindings::EventHandlerBinding::{
 use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::{
     HTMLElementMethods, ShowPopoverOptions,
 };
-use crate::dom::bindings::codegen::Bindings::HTMLLabelElementBinding::HTMLLabelElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLOrSVGOrMathMLElementBinding::FocusOptions;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::Node_Binding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRoot_Binding::ShadowRootMethods;
@@ -1085,7 +1084,8 @@ impl HTMLElement {
         // 4. Let popoverElement be the result of running node's get the popovertarget-associated element.
         let popover_element = self
             .upcast::<Element>()
-            .get_attr_associated_element(cx, &local_name!("popovertarget"));
+            .get_attr_associated_element(cx, &local_name!("popovertarget"))
+            .and_then(|target| target.resolve_reference_target(cx.no_gc()));
 
         // 5. If popoverElement is null, then return null.
         let popover_element = DomRoot::downcast::<HTMLElement>(popover_element?)?;
@@ -2161,46 +2161,32 @@ impl HTMLElement {
         no_gc: &'a NoGC,
         index: u32,
     ) -> Option<UnrootedDom<'a, Node>> {
-        let element = self.as_element();
-
-        // Traverse entire tree for <label> elements that have
-        // this as their control.
-        // There is room for performance optimization, as we don't need
-        // the actual result of GetControl, only whether the result
-        // would match self.
-        // (Even more room for performance optimization: do what
-        // nodelist ChildrenList does and keep a mutation-aware cursor
-        // around; this may be hard since labels need to keep working
-        // even as they get detached into a subtree and reattached to
-        // a document.)
-        let root_element = element.root_element();
-        let root_node = root_element.upcast::<Node>();
-        root_node
-            .traverse_preorder_unrooted(no_gc, ShadowIncluding::No)
-            .filter_map(UnrootedDom::downcast::<HTMLLabelElement>)
-            .filter(|elem| match elem.GetControl(no_gc) {
-                Some(control) => &*control == self,
-                _ => false,
-            })
-            .nth(index as usize)
-            .map(UnrootedDom::upcast)
+        self.labels_iter(no_gc).nth(index as usize)
     }
 
-    /// <https://html.spec.whatwg.org/multipage/#dom-lfe-labels>
-    // This counts the labels of the element, to support NodeList::Length
     pub(crate) fn labels_count(&self, no_gc: &NoGC) -> u32 {
-        // see label_at comments about performance
-        let element = self.as_element();
-        let root_element = element.root_element();
-        let root_node = root_element.upcast::<Node>();
-        root_node
-            .traverse_preorder_unrooted(no_gc, ShadowIncluding::No)
+        self.labels_iter(no_gc).count() as u32
+    }
+
+    // A live labels list can reference an inner control from the host's
+    // tree. Only climb through hosts that forward references to this control.
+    fn labels_iter<'a>(&self, no_gc: &'a NoGC) -> impl Iterator<Item = UnrootedDom<'a, Node>> {
+        let mut root = self.upcast::<Node>().root_node_unrooted(no_gc);
+        let mut including = ShadowIncluding::No;
+        while let Some(shadow) = root.downcast::<ShadowRoot>() {
+            let host = shadow.Host();
+            if shadow.reference_target().is_none()
+                || host.resolve_reference_target(no_gc).as_deref() != Some(self.as_element())
+            {
+                break;
+            }
+            including = ShadowIncluding::Yes;
+            root = host.upcast::<Node>().root_node_unrooted(no_gc);
+        }
+        root.traverse_preorder_unrooted(no_gc, including)
             .filter_map(UnrootedDom::downcast::<HTMLLabelElement>)
-            .filter(|elem| match elem.GetControl(no_gc) {
-                Some(control) => &*control == self,
-                _ => false,
-            })
-            .count() as u32
+            .filter(move |label| label.labeled_control(no_gc).as_deref() == Some(self))
+            .map(UnrootedDom::upcast)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-directionality.>

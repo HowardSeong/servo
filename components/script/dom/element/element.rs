@@ -682,6 +682,12 @@ impl Element {
         self.ensure_rare_data(no_gc).is_value = Some(is);
     }
 
+    pub(crate) fn clear_filtered_is_value(&self) {
+        if let Some(data) = self.rare_data_mut().as_mut() {
+            data.is_value = None;
+        }
+    }
+
     /// <https://dom.spec.whatwg.org/#concept-element-is-value>
     pub(crate) fn get_is(&self) -> Option<LocalName> {
         self.rare_data().as_ref()?.is_value.clone()
@@ -1021,6 +1027,10 @@ impl Element {
             clonable,
             is_ua_widget,
         );
+
+        if document.has_browsing_context() {
+            shadow_root.set_custom_element_registry(Some(&document.window().CustomElements(cx)));
+        }
 
         // This is not in the specification, but this is where we ensure that the
         // non-shadow-tree children of `self` no longer have layout boxes as they are no
@@ -3385,7 +3395,8 @@ impl Element {
         let fragment = if let Some(fragment) = simple {
             fragment
         } else {
-            let new_children = ServoParser::parse_html_fragment(cx, self, markup, false);
+            let (_parser_document, new_children) =
+                ServoParser::parse_html_fragment(cx, self, markup, false);
             let fragment = DocumentFragment::new(cx, &context_document);
             // Step 4.
             for child in new_children {
@@ -3493,7 +3504,15 @@ impl Element {
     }
 
     pub(crate) fn explicitly_set_tab_index(&self) -> Option<i32> {
-        self.get_optional_int_attribute(&local_name!("tabindex"))
+        self.with_attribute(&ns!(), &local_name!("tabindex"), |attribute| {
+            match &*attribute.value() {
+                // The cached fallback for invalid input is also a valid negative tabindex.
+                value @ AttrValue::Int(_, -1) => style::attr::parse_integer(value.chars()).ok(),
+                AttrValue::Int(_, value) => Some(*value),
+                _ => None,
+            }
+        })
+        .flatten()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-tabindex>
@@ -3624,6 +3643,27 @@ impl Element {
             .and_then(WeakRef::root)
     }
 
+    // Resolve each hop against its own shadow tree. Each matching ID is
+    // strictly below its host, so nested targets cannot introduce a cycle.
+    // Keep reflected IDL attributes on the host side of the boundary.
+    pub(crate) fn resolve_reference_target(&self, no_gc: &NoGC) -> Option<DomRoot<Element>> {
+        let mut current = DomRoot::from_ref(self);
+        while let Some(shadow) = current.shadow_root() {
+            let Some(id) = shadow.reference_target() else {
+                break;
+            };
+            if id.is_empty() {
+                return None;
+            }
+            current =
+                shadow
+                    .upcast::<DocumentFragment>()
+                    .id_map()
+                    .get(no_gc, shadow.upcast(), &id)?;
+        }
+        Some(current)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#attr-associated-element>
     ///
     /// For now, we only handle the Element type, although the spec is written with types inheriting
@@ -3712,6 +3752,38 @@ impl Element {
 }
 
 impl ElementMethods<crate::DomTypeHolder> for Element {
+    crate::dom::security::html_insertion::html_methods!(
+        BeforeHTML,
+        BeforeHTMLUnsafe,
+        Before,
+        "Node beforeHTMLUnsafe"
+    );
+    crate::dom::security::html_insertion::html_methods!(
+        AfterHTML,
+        AfterHTMLUnsafe,
+        After,
+        "Node afterHTMLUnsafe"
+    );
+    crate::dom::security::html_insertion::html_methods!(
+        ReplaceWithHTML,
+        ReplaceWithHTMLUnsafe,
+        ReplaceWith,
+        "Node replaceWithHTMLUnsafe"
+    );
+
+    crate::dom::security::html_insertion::html_methods!(
+        AppendHTML,
+        AppendHTMLUnsafe,
+        Append,
+        "Element appendHTMLUnsafe"
+    );
+    crate::dom::security::html_insertion::html_methods!(
+        PrependHTML,
+        PrependHTMLUnsafe,
+        Prepend,
+        "Element prependHTMLUnsafe"
+    );
+
     /// <https://dom.spec.whatwg.org/#dom-element-namespaceuri>
     fn GetNamespaceURI(&self) -> Option<DOMString> {
         Node::namespace_to_string(self.namespace.clone())
@@ -5264,6 +5336,18 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         cx: &mut JSContext,
         init: &ShadowRootInit,
     ) -> Fallible<DomRoot<ShadowRoot>> {
+        let registry = init
+            .customElementRegistry
+            .as_ref()
+            .map(|value| value.as_ref().map(Dom::as_rooted));
+        if let Some(Some(registry)) = &registry
+            && !registry.is_scoped()
+            && self.owner_document().custom_element_registry().as_deref() != Some(&**registry)
+        {
+            return Err(Error::NotSupported(Some(
+                "Foreign global custom element registry".into(),
+            )));
+        }
         // Step 1. Run attach a shadow root with this, init["mode"], init["clonable"], init["serializable"],
         // init["delegatesFocus"], and init["slotAssignment"].
         let shadow_root = self.attach_shadow(
@@ -5276,6 +5360,10 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             init.slotAssignment,
         )?;
 
+        if let Some(registry) = registry {
+            shadow_root.set_custom_element_registry(registry.as_deref());
+        }
+        shadow_root.set_reference_target(init.referenceTarget.clone());
         // Step 2. Return this’s shadow root.
         Ok(shadow_root)
     }

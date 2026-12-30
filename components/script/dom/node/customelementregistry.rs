@@ -1074,7 +1074,17 @@ pub(crate) fn upgrade_element(
         .push(ConstructionStackEntry::Element(Dom::from_ref(element)));
 
     // Steps 7-8, successful case
+    // The HTML constructor must find the definition selected for this
+    // upgrade even when its registry differs from the window registry.
+    custom_element_reaction_stack
+        .upgrading_elements
+        .borrow_mut()
+        .push(Dom::from_ref(element));
     let result = run_upgrade_constructor(cx, &definition, element);
+    custom_element_reaction_stack
+        .upgrading_elements
+        .borrow_mut()
+        .pop();
 
     // "regardless of whether the above steps threw an exception" step
     definition
@@ -1305,6 +1315,7 @@ enum BackupElementQueueFlag {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::allow_unrooted_in_rc)]
 pub(crate) struct CustomElementReactionStack {
     stack: DomRefCell<Vec<ElementQueue>>,
+    upgrading_elements: DomRefCell<Vec<Dom<Element>>>,
     backup_queue: ElementQueue,
     processing_backup_element_queue: Cell<BackupElementQueueFlag>,
 }
@@ -1313,9 +1324,21 @@ impl CustomElementReactionStack {
     pub(crate) fn new() -> CustomElementReactionStack {
         CustomElementReactionStack {
             stack: DomRefCell::new(Vec::new()),
+            upgrading_elements: Default::default(),
             backup_queue: ElementQueue::new(),
             processing_backup_element_queue: Cell::new(BackupElementQueueFlag::NotProcessing),
         }
+    }
+
+    pub(crate) fn active_definition(
+        &self,
+        constructor: HandleObject,
+    ) -> Option<Rc<CustomElementDefinition>> {
+        self.upgrading_elements
+            .borrow()
+            .last()
+            .and_then(|element| element.get_custom_element_definition())
+            .filter(|definition| definition.constructor.callback() == constructor.get())
     }
 
     pub(crate) fn push_new_element_queue(&self) {

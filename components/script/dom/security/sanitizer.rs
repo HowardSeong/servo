@@ -255,6 +255,23 @@ impl Sanitizer {
         options: &impl SanitizerMember,
         safe: bool,
     ) -> ErrorResult {
+        if let Some(fragment) =
+            Self::parse_for_insertion(cx, target, context_element, html, options, safe)?
+        {
+            Node::replace_all(cx, Some(&fragment), target);
+        }
+        Ok(())
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#parse-html-for-insertion>
+    pub(crate) fn parse_for_insertion(
+        cx: &mut JSContext,
+        target: &Node,
+        context_element: &Element,
+        html: DOMString,
+        options: &impl SanitizerMember,
+        safe: bool,
+    ) -> Fallible<Option<DomRoot<Node>>> {
         // Step 1. If safe and contextElement’s local name is "script" and contextElement’s
         // namespace is the HTML namespace or the SVG namespace, then return.
         if safe &&
@@ -262,7 +279,7 @@ impl Sanitizer {
             (context_element.namespace() == &ns!(html) ||
                 context_element.namespace() == &ns!(svg))
         {
-            return Ok(());
+            return Ok(None);
         }
 
         // Step 2. Let sanitizer be the result of calling get a sanitizer instance from options with
@@ -274,14 +291,13 @@ impl Sanitizer {
             safe,
         )?;
 
-        // Step 3. Let newChildren be the result of the HTML fragment parsing algorithm given
-        // contextElement, html, and true.
-        let new_children = ServoParser::parse_html_fragment(cx, context_element, html, true);
-
-        // Step 4. Let fragment be a new DocumentFragment whose node document is contextElement’s
-        // node document.
-        let context_document = context_element.owner_document();
-        let fragment = DomRoot::upcast::<Node>(DocumentFragment::new(cx, &context_document));
+        // Keep the candidates in the inert parser document until filtering
+        // finishes. Adopting earlier could enqueue upgrades for removed nodes.
+        // With a sanitizer, attach declarative roots only after filtering the
+        // template and its attributes.
+        let (parser_document, new_children) =
+            ServoParser::parse_html_fragment(cx, context_element, html, sanitizer.is_none());
+        let fragment = DomRoot::upcast::<Node>(DocumentFragment::new(cx, &parser_document));
 
         // Step 5. For each node in newChildren, append node to fragment.
         for child in new_children {
@@ -292,17 +308,51 @@ impl Sanitizer {
 
         // Step 6. Run sanitize on fragment using sanitizer and safe.
         if let Some(sanitizer) = sanitizer {
-            sanitizer.sanitize(cx, &fragment, safe)?;
+            sanitizer.sanitize_tree(cx, &fragment, safe, FilterMode::Insertion)?;
         }
 
-        // Step 7. Replace all with fragment within target.
-        Node::replace_all(cx, Some(&fragment), target);
-
-        Ok(())
+        // Upgrade only retained elements. Queue these reactions before
+        // replacing the old children, using the destination's registry.
+        let destination = target.owner_document();
+        Node::adopt(cx, &fragment, &destination);
+        let registry = target
+            .downcast::<crate::dom::shadowroot::ShadowRoot>()
+            .and_then(|root| root.custom_element_registry())
+            .or_else(|| context_element.custom_element_registry());
+        let scoped = registry.filter(|registry| registry.is_scoped());
+        for node in fragment.traverse_preorder(crate::dom::iterators::ShadowIncluding::Yes) {
+            if let Some(element) = node.downcast::<Element>() {
+                if let Some(registry) = &scoped {
+                    element.set_custom_element_registry(Some(registry), cx.no_gc());
+                }
+                crate::dom::customelementregistry::try_upgrade_element(cx, element);
+            }
+        }
+        if !safe && options.run_scripts() {
+            for node in fragment.traverse_preorder(crate::dom::iterators::ShadowIncluding::No) {
+                if let Some(script) =
+                    node.downcast::<crate::dom::html::htmlscriptelement::HTMLScriptElement>()
+                {
+                    script.set_already_started(false);
+                    script.set_parser_inserted(false);
+                }
+            }
+        }
+        Ok(Some(fragment))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#sanitize>
     pub(crate) fn sanitize(&self, cx: &mut JSContext, node: &Node, safe: bool) -> ErrorResult {
+        self.sanitize_tree(cx, node, safe, FilterMode::Legacy)
+    }
+
+    fn sanitize_tree(
+        &self,
+        cx: &mut JSContext,
+        node: &Node,
+        safe: bool,
+        mode: FilterMode,
+    ) -> ErrorResult {
         // Step 1. Let configuration be sanitizer's configuration.
         {
             let mut configuration = self.configuration.borrow_mut();
@@ -318,8 +368,15 @@ impl Sanitizer {
 
         let configuration = self.configuration.borrow();
         // Step 4. Run the inner sanitize steps given node and configuration.
-        inner_sanitize_steps(cx, node, &configuration)
+        inner_sanitize_steps(cx, node, &configuration, mode)
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum FilterMode {
+    Legacy,
+    Insertion,
+    UnwrapHost,
 }
 
 /// <https://html.spec.whatwg.org/multipage/#inner-sanitize-steps>
@@ -327,7 +384,13 @@ fn inner_sanitize_steps(
     cx: &mut JSContext,
     node: &Node,
     configuration: &SanitizerConfig,
+    mode: FilterMode,
 ) -> ErrorResult {
+    let nested = if mode == FilterMode::Legacy {
+        mode
+    } else {
+        FilterMode::Insertion
+    };
     // Step 1. For each child of node’s children:
     for child in node.children() {
         // Step 1.1. Assert: child is a Text, Comment, Element, ProcessingInstruction, or
@@ -421,7 +484,12 @@ fn inner_sanitize_steps(
 
                     // Step 1.5.2.2. Call sanitize core on child with configuration and
                     // handleJavascriptNavigationUrls.
-                    inner_sanitize_steps(cx, child.upcast(), configuration)?;
+                    let unwrap = if mode == FilterMode::Legacy {
+                        mode
+                    } else {
+                        FilterMode::UnwrapHost
+                    };
+                    inner_sanitize_steps(cx, child.upcast(), configuration, unwrap)?;
 
                     // Step 1.5.2.3. Let fragment be the result of creating a document fragment
                     // given node's node document.
@@ -479,13 +547,13 @@ fn inner_sanitize_steps(
                         .downcast::<HTMLTemplateElement>()
                         .expect("Guaranteed by elementName's name being \"template\"")
                         .Content(cx);
-                    inner_sanitize_steps(cx, template_contents.upcast(), configuration)?;
+                    inner_sanitize_steps(cx, template_contents.upcast(), configuration, nested)?;
                 }
 
                 // Step 1.5.6. If child is a shadow host, then run the inner sanitize steps given
                 // child's shadow root and configuration.
                 if let Some(shadow_root) = child.shadow_root() {
-                    inner_sanitize_steps(cx, shadow_root.upcast(), configuration)?;
+                    inner_sanitize_steps(cx, shadow_root.upcast(), configuration, nested)?;
                 }
 
                 // Step 1.5.7. Let elementWithLocalAttributes be « [] ».
@@ -657,7 +725,19 @@ fn inner_sanitize_steps(
                 }
 
                 // Step 1.5.10. Run the inner sanitize steps given child and configuration.
-                inner_sanitize_steps(cx, child.upcast(), configuration)?;
+                inner_sanitize_steps(cx, child.upcast(), configuration, nested)?;
+                if mode != FilterMode::Legacy
+                    && child.get_is().is_some()
+                    && !child.has_attribute(&LocalName::from("is"))
+                {
+                    child.clear_filtered_is_value();
+                }
+                if mode == FilterMode::Insertion
+                    && let Some(template) = child.downcast::<HTMLTemplateElement>()
+                    && let Some(host) = node.downcast::<Element>()
+                {
+                    crate::dom::servoparser::attach_filtered_shadow(cx, host, template);
+                }
             },
         }
     }

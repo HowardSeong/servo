@@ -83,9 +83,19 @@ impl Activatable for HTMLLabelElement {
         &self,
         cx: &mut js::context::JSContext,
         _event: &Event,
-        _target: &EventTarget,
+        target: &EventTarget,
     ) {
-        if let Some(e) = self.GetControl(cx.no_gc()) {
+        // Interactive descendants and their descendants handle their own
+        // activation. In particular, don't synthesize a second control click.
+        if let Some(node) = target.downcast::<Node>()
+            && node
+                .inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::Yes)
+                .take_while(|node| &***node != self.upcast::<Node>())
+                .any(|node| node.downcast::<Element>().is_some_and(is_interactive))
+        {
+            return;
+        }
+        if let Some(e) = self.labeled_control(cx.no_gc()) {
             e.Click(cx);
         }
     }
@@ -121,7 +131,7 @@ impl HTMLLabelElementMethods<crate::DomTypeHolder> for HTMLLabelElement {
             .upcast::<Element>()
             .attribute_str_ref(&ns!(), &local_name!("for"))
         else {
-            return self.first_labelable_descendant();
+            return self.first_labelable_descendant(no_gc);
         };
 
         let for_value = for_value.value();
@@ -163,8 +173,15 @@ impl HTMLLabelElementMethods<crate::DomTypeHolder> for HTMLLabelElement {
         }?;
 
         // Only return the element matching `for` if it's labelable.
-        if let Some(for_html_element) = DomRoot::downcast::<HTMLElement>(for_element) &&
-            (*for_html_element).is_labelable_element()
+        if let Some(for_html_element) = DomRoot::downcast::<HTMLElement>(for_element)
+            && for_html_element
+                .upcast::<Element>()
+                .resolve_reference_target(no_gc)
+                .is_some_and(|target| {
+                    target
+                        .downcast::<HTMLElement>()
+                        .is_some_and(HTMLElement::is_labelable_element)
+                })
         {
             return Some(for_html_element);
         }
@@ -200,10 +217,51 @@ impl VirtualMethods for HTMLLabelElement {
 }
 
 impl HTMLLabelElement {
-    pub(crate) fn first_labelable_descendant(&self) -> Option<DomRoot<HTMLElement>> {
+    pub(crate) fn labeled_control(&self, no_gc: &NoGC) -> Option<DomRoot<HTMLElement>> {
+        DomRoot::downcast(
+            self.GetControl(no_gc)?
+                .upcast::<Element>()
+                .resolve_reference_target(no_gc)?,
+        )
+    }
+
+    fn first_labelable_descendant(&self, no_gc: &NoGC) -> Option<DomRoot<HTMLElement>> {
         self.upcast::<Node>()
             .traverse_preorder(ShadowIncluding::No)
             .filter_map(DomRoot::downcast::<HTMLElement>)
-            .find(|elem| elem.is_labelable_element())
+            .find(|elem| {
+                elem.upcast::<Element>()
+                    .resolve_reference_target(no_gc)
+                    .is_some_and(|target| {
+                        target
+                            .downcast::<HTMLElement>()
+                            .is_some_and(HTMLElement::is_labelable_element)
+                    })
+            })
+    }
+}
+
+/// <https://html.spec.whatwg.org/multipage/#interactive-content>
+fn is_interactive(element: &Element) -> bool {
+    if !element.is_html_element() {
+        return false;
+    }
+    match *element.local_name() {
+        local_name!("button")
+        | local_name!("details")
+        | local_name!("embed")
+        | local_name!("iframe")
+        | local_name!("label")
+        | local_name!("select")
+        | local_name!("textarea") => true,
+        local_name!("a") => element.has_attribute(&local_name!("href")),
+        local_name!("input") => element
+            .downcast::<HTMLElement>()
+            .is_some_and(HTMLElement::is_labelable_element),
+        local_name!("audio") | local_name!("video") => {
+            element.has_attribute(&local_name!("controls"))
+        },
+        local_name!("img") => element.has_attribute(&local_name!("usemap")),
+        _ => false,
     }
 }

@@ -71,7 +71,12 @@ impl Tokenizer {
         };
 
         let options = TreeBuilderOpts {
-            scripting_enabled: document.scripting_enabled(),
+            // The parser document is inert. Tokenization of noscript still
+            // follows the context document, not the temporary document.
+            scripting_enabled: fragment_context.as_ref().map_or_else(
+                || document.scripting_enabled(),
+                |context| context.context_element_allows_scripting,
+            ),
             iframe_srcdoc: document.url().as_str() == "about:srcdoc",
             quirks_mode,
             ..Default::default()
@@ -359,6 +364,7 @@ pub(crate) fn serialize_html_fragment<S: Serializer>(
                 // Shadow roots are serialized as template elements with a fixed set of
                 // attributes. Because these template elements don't actually exist in the DOM
                 // we have to make up a vector of attributes ourselves.
+                let reference_target = shadow_root.reference_target();
                 let mut attributes: SmallVec<[(QualName, &str); 4]> = SmallVec::new();
                 let mut push_attribute = |name, value| {
                     let qualified_name = QualName::new(None, ns!(), LocalName::from(name));
@@ -384,6 +390,16 @@ pub(crate) fn serialize_html_fragment<S: Serializer>(
                     push_attribute("shadowrootclonable", "");
                 }
 
+                if let Some(id) = &reference_target {
+                    push_attribute("shadowrootreferencetarget", &**id);
+                }
+                if shadow_root.keep_registry_null()
+                    || shadow_root
+                        .custom_element_registry()
+                        .is_some_and(|registry| registry.is_scoped())
+                {
+                    push_attribute("shadowrootcustomelementregistry", "");
+                }
                 let name = QualName::new(None, ns!(), local_name!("template"));
                 serializer.start_elem(name, attributes.iter().map(|(a, b)| (a, *b)))?;
             },

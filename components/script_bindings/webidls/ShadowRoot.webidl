@@ -14,6 +14,7 @@ interface ShadowRoot : DocumentFragment {
   readonly attribute boolean clonable;
   readonly attribute boolean serializable;
   readonly attribute Element host;
+  attribute DOMString? referenceTarget;
   attribute EventHandler onslotchange;
 };
 
@@ -33,5 +34,9 @@ partial interface ShadowRoot {
 
 // https://wicg.github.io/sanitizer-api/#sanitizer-api
 partial interface ShadowRoot {
+  [CEReactions, Throws] undefined appendHTML(DOMString html, optional SetHTMLOptions options = {});
+  [CEReactions, Throws] undefined appendHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
+  [CEReactions, Throws] undefined prependHTML(DOMString html, optional SetHTMLOptions options = {});
+  [CEReactions, Throws] undefined prependHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
   [CEReactions, Throws] undefined setHTML(DOMString html, optional SetHTMLOptions options = {});
 };

@@ -39,7 +39,6 @@ use script_bindings::codegen::GenericBindings::EventBinding::EventMethods;
 #[cfg(feature = "gamepad")]
 use script_bindings::codegen::GenericBindings::GamepadBinding::GamepadMappingType;
 use script_bindings::codegen::GenericBindings::HTMLElementBinding::HTMLElementMethods;
-use script_bindings::codegen::GenericBindings::HTMLLabelElementBinding::HTMLLabelElementMethods;
 use script_bindings::codegen::GenericBindings::TouchBinding::TouchMethods;
 use script_bindings::codegen::GenericBindings::WindowBinding::{ScrollBehavior, WindowMethods};
 use script_bindings::inheritance::Castable;
@@ -1244,7 +1243,7 @@ impl DocumentEventHandler {
                 ))
             {
                 let label = element.downcast::<HTMLLabelElement>().unwrap();
-                if let Some(control) = label.GetControl(no_gc) {
+                if let Some(control) = label.labeled_control(no_gc) {
                     return DomRoot::from_ref(control.upcast::<Element>());
                 }
             }

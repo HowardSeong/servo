@@ -101,12 +101,15 @@ pub(crate) struct ShadowRoot {
 
     /// <https://dom.spec.whatwg.org/#shadowroot-declarative>
     declarative: Cell<bool>,
+    keep_registry_null: Cell<bool>,
 
     /// <https://dom.spec.whatwg.org/#shadowroot-serializable>
     serializable: Cell<bool>,
 
     /// <https://dom.spec.whatwg.org/#shadowroot-delegates-focus>
     delegates_focus: Cell<bool>,
+    #[no_trace]
+    reference_target: DomRefCell<Option<Atom>>,
 
     /// The DOM-side adopted stylesheet list for this [ShadowRoot], including duplicates.
     /// <https://drafts.csswg.org/cssom/#dom-documentorshadowroot-adoptedstylesheets>
@@ -149,6 +152,8 @@ impl ShadowRoot {
             declarative: Cell::new(false),
             serializable: Cell::new(false),
             delegates_focus: Cell::new(false),
+            reference_target: Default::default(),
+            keep_registry_null: Cell::new(false),
             adopted_stylesheets: Default::default(),
             details_name_groups: Default::default(),
         }
@@ -371,6 +376,14 @@ impl ShadowRoot {
         self.mode
     }
 
+    pub(crate) fn set_reference_target(&self, value: Option<DOMString>) {
+        *self.reference_target.borrow_mut() = value.map(Atom::from);
+    }
+
+    pub(crate) fn reference_target(&self) -> Option<Atom> {
+        self.reference_target.borrow().clone()
+    }
+
     pub(crate) fn set_serializable(&self, serializable: bool) {
         self.serializable.set(serializable);
     }
@@ -394,12 +407,30 @@ impl ShadowRoot {
     }
 
     pub(crate) fn set_custom_element_registry(&self, registry: Option<&CustomElementRegistry>) {
+        self.keep_registry_null.set(registry.is_none());
         self.document_or_shadow_root
             .set_custom_element_registry(registry);
+    }
+
+    pub(crate) fn keep_registry_null(&self) -> bool {
+        self.keep_registry_null.get()
     }
 }
 
 impl ShadowRootMethods<crate::DomTypeHolder> for ShadowRoot {
+    crate::dom::security::html_insertion::html_methods!(
+        AppendHTML,
+        AppendHTMLUnsafe,
+        Append,
+        "ShadowRoot appendHTMLUnsafe"
+    );
+    crate::dom::security::html_insertion::html_methods!(
+        PrependHTML,
+        PrependHTMLUnsafe,
+        Prepend,
+        "ShadowRoot prependHTMLUnsafe"
+    );
+
     fn GetAnimations(&self, cx: &mut JSContext) -> Vec<DomRoot<crate::dom::animation::Animation>> {
         Element::collect_animations(cx, self.upcast::<Node>(), true, None)
     }
@@ -490,6 +521,14 @@ impl ShadowRootMethods<crate::DomTypeHolder> for ShadowRoot {
     }
 
     /// <https://dom.spec.whatwg.org/#dom-shadowroot-host>
+    fn GetReferenceTarget(&self) -> Option<DOMString> {
+        self.reference_target().map(|id| DOMString::from(&*id))
+    }
+
+    fn SetReferenceTarget(&self, value: Option<DOMString>) {
+        self.set_reference_target(value);
+    }
+
     fn Host(&self) -> DomRoot<Element> {
         self.upcast::<DocumentFragment>()
             .host()

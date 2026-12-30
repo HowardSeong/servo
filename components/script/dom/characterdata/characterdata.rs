@@ -16,6 +16,8 @@ use crate::dom::bindings::codegen::Bindings::CharacterDataBinding::CharacterData
 use crate::dom::bindings::codegen::Bindings::NodeBinding::Node_Binding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::ProcessingInstructionBinding::ProcessingInstructionMethods;
 use crate::dom::bindings::codegen::UnionTypes::NodeOrString;
+use crate::dom::bindings::codegen::Bindings::SanitizerBinding::SetHTMLOptions;
+use crate::dom::bindings::codegen::UnionTypes::{SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions, TrustedHTMLOrString};
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{DomRoot, LayoutDom};
@@ -131,6 +133,25 @@ impl CharacterData {
 }
 
 impl CharacterDataMethods<crate::DomTypeHolder> for CharacterData {
+    crate::dom::security::html_insertion::html_methods!(
+        BeforeHTML,
+        BeforeHTMLUnsafe,
+        Before,
+        "Node beforeHTMLUnsafe"
+    );
+    crate::dom::security::html_insertion::html_methods!(
+        AfterHTML,
+        AfterHTMLUnsafe,
+        After,
+        "Node afterHTMLUnsafe"
+    );
+    crate::dom::security::html_insertion::html_methods!(
+        ReplaceWithHTML,
+        ReplaceWithHTMLUnsafe,
+        ReplaceWith,
+        "Node replaceWithHTMLUnsafe"
+    );
+
     /// <https://dom.spec.whatwg.org/#dom-characterdata-data>
     fn Data(&self) -> DOMString {
         DOMString::from(self.data.borrow().clone())
