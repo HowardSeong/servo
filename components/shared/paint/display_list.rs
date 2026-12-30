@@ -701,6 +701,7 @@ impl ScrollTree {
 
     /// Find a transformation that can convert a point in the node coordinate system to a
     /// point in the root coordinate system.
+    #[inline]
     pub fn cumulative_node_to_root_transform(
         &self,
         node_id: ScrollTreeNodeId,
@@ -766,6 +767,7 @@ impl ScrollTree {
     }
 
     #[servo_tracing::instrument(name = "ScrollTree::cumulative_node_transform", skip_all)]
+    #[inline]
     fn cumulative_node_transform(
         &self,
         node_id: ScrollTreeNodeId,

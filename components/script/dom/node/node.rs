@@ -1240,9 +1240,19 @@ impl Node {
     }
 
     pub(crate) fn border_box(&self, cx: &mut JSContext) -> Option<Rect<Au, CSSPixel>> {
-        self.owner_window()
+        self.border_box_with_window(cx).1
+    }
+
+    /// Keep one owner window rooted across both layout and DOMRect creation.
+    pub(crate) fn border_box_with_window(
+        &self,
+        cx: &mut JSContext,
+    ) -> (DomRoot<Window>, Option<Rect<Au, CSSPixel>>) {
+        let window = self.owner_window();
+        let rect = window
             .box_area_query(cx, self, BoxAreaType::Border, false)
-            .or_else(|| self.outer_svg_viewport()?.graphics_client_rect(cx, self))
+            .or_else(|| self.outer_svg_viewport()?.graphics_client_rect(cx, self));
+        (window, rect)
     }
 
     pub(crate) fn border_box_without_reflow(&self) -> Option<Rect<Au, CSSPixel>> {
