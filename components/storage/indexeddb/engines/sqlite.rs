@@ -63,6 +63,7 @@ pub struct SqliteEngine {
     db_path: PathBuf,
     connection: Connection,
     idle_worker: Arc<Mutex<Option<Connection>>>,
+    writer: Option<Arc<Mutex<Option<Connection>>>>,
     read_pool: Arc<ThreadPool>,
     write_pool: Arc<ThreadPool>,
     created_db_path: bool,
@@ -100,6 +101,7 @@ impl SqliteEngine {
             connection,
             db_path,
             idle_worker: Arc::default(),
+            writer: None,
             read_pool: pool.clone(),
             write_pool: pool,
             created_db_path: created,
@@ -288,7 +290,7 @@ impl SqliteEngine {
     // transaction. Keep the previous value, key generator and secondary
     // entries intact until every unique key has been accepted.
     fn put_with_indexes(
-        connection: &Connection,
+        connection: &mut Connection,
         store: object_store_model::Model,
         key: IndexedDBKeyType,
         value: Vec<u8>,
@@ -296,10 +298,10 @@ impl SqliteEngine {
         next_number: Option<i64>,
         indexes: Vec<(Vec<u16>, Vec<IndexedDBKeyType>)>,
     ) -> Result<PutItemResult, Error> {
-        if indexes.is_empty() {
+        if indexes.is_empty() && next_number.is_none() {
             return Self::put_item(connection, store, key, value, should_overwrite, next_number);
         }
-        let transaction = connection.unchecked_transaction()?;
+        let transaction = connection.savepoint()?;
         let store_id = store.id;
         let result = Self::put_item(
             &transaction,
@@ -672,6 +674,37 @@ impl KvsEngine for SqliteEngine {
         Ok(())
     }
 
+    fn begin_write(&mut self) -> Result<(), Error> {
+        if self.writer.is_some() {
+            return Err(Error::InvalidQuery);
+        }
+        let cached = self
+            .idle_worker
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let connection = cached.map_or_else(|| Connection::open(&self.db_path), Ok)?;
+        connection.execute_batch("BEGIN DEFERRED")?;
+        self.writer = Some(Arc::new(Mutex::new(Some(connection))));
+        Ok(())
+    }
+
+    fn end_write(&mut self, commit: bool) -> Result<(), Error> {
+        let slot = self.writer.take().ok_or(Error::InvalidQuery)?;
+        let connection = slot
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .ok_or(Error::InvalidQuery)?;
+        // An I/O error may already have rolled back the SQLite transaction.
+        // Only return a clean handle to the pool after successful completion.
+        connection.execute_batch(if commit { "COMMIT" } else { "ROLLBACK" })?;
+        if let Ok(mut idle) = self.idle_worker.lock() {
+            *idle = Some(connection);
+        }
+        Ok(())
+    }
+
     fn process_transaction(
         &self,
         transaction: KvsTransaction,
@@ -683,12 +716,29 @@ impl KvsEngine for SqliteEngine {
             self.write_pool.clone()
         };
         let path = self.db_path.clone();
-        let idle_worker = self.idle_worker.clone();
+        let writer = transaction.mode == IndexedDBTxnMode::Readwrite;
+        let worker_slot = if writer {
+            let Some(slot) = self.writer.clone() else {
+                for request in transaction.requests {
+                    request.operation.notify_error(BackendError::Abort);
+                }
+                on_complete();
+                return;
+            };
+            slot
+        } else {
+            self.idle_worker.clone()
+        };
         spawning_pool.spawn(move || {
             // Reuse one connection per database, never holding the lock during
             // a query. Concurrent transactions can still open separate handles.
-            let cached = idle_worker.lock().ok().and_then(|mut slot| slot.take());
-            let connection = match cached.map_or_else(|| Connection::open(path), Ok) {
+            let cached = worker_slot.lock().ok().and_then(|mut slot| slot.take());
+            let opened = if writer {
+                cached.filter(|db| !db.is_autocommit()).ok_or(Error::InvalidQuery)
+            } else {
+                cached.map_or_else(|| Connection::open(path), Ok)
+            };
+            let mut connection = match opened {
                 Ok(connection) => connection,
                 Err(error) => {
                     for request in transaction.requests {
@@ -701,6 +751,10 @@ impl KvsEngine for SqliteEngine {
                 },
             };
             for request in transaction.requests {
+                if writer && connection.is_autocommit() {
+                    request.operation.notify_error(BackendError::Abort);
+                    continue;
+                }
                 if let AsyncOperation::Schema(AsyncSchemaOperation::CreateObjectStore {
                     callback,
                     key_path,
@@ -776,7 +830,7 @@ impl KvsEngine for SqliteEngine {
                         };
                         let _ = callback.send(
                             Self::put_with_indexes(
-                                &connection,
+                                &mut connection,
                                 object_store,
                                 key,
                                 value,
@@ -908,7 +962,7 @@ impl KvsEngine for SqliteEngine {
                     },
                 }
             }
-            if connection.is_autocommit() && let Ok(mut slot) = idle_worker.lock() {
+            if connection.is_autocommit() != writer && let Ok(mut slot) = worker_slot.lock() {
                 *slot = Some(connection);
             }
             on_complete();
@@ -1062,7 +1116,16 @@ impl MallocSizeOf for SqliteEngine {
             .ok()
             .and_then(|slot| slot.as_ref().map(connection_size))
             .unwrap_or(0);
-        self.created_db_path.size_of(ops) + connection_size(&self.connection) + idle_size
+        let writer_size = self
+            .writer
+            .as_ref()
+            .and_then(|writer| writer.try_lock().ok())
+            .and_then(|slot| slot.as_ref().map(connection_size))
+            .unwrap_or(0);
+        self.created_db_path.size_of(ops)
+            + connection_size(&self.connection)
+            + idle_size
+            + writer_size
     }
 }
 
@@ -1392,7 +1455,7 @@ mod tests {
         let (_data_directory, path, created, _proxy_map, _handle) =
             create_db("test_db".to_string());
         let thread_pool = get_pool();
-        let db = SqliteEngine::new(
+        let mut db = SqliteEngine::new(
             path,
             created,
             &IndexedDBDescription {
@@ -1417,6 +1480,7 @@ mod tests {
         let remove = get_channel();
         let clear = get_channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
+        db.begin_write().unwrap();
         db.process_transaction(
             KvsTransaction {
                 mode: IndexedDBTxnMode::Readwrite,
@@ -1531,7 +1595,8 @@ mod tests {
                 let _ = done_tx.send(());
             }),
         );
-        let _ = done_rx.recv().unwrap();
+        done_rx.recv().unwrap();
+        db.end_write(true).unwrap();
         put.1.recv().unwrap().unwrap();
         put2.1.recv().unwrap().unwrap();
         put3.1.recv().unwrap().unwrap();

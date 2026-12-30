@@ -45,6 +45,10 @@ pub trait KvsEngine: MallocSizeOf {
     #[expect(dead_code)]
     fn close_store(&self, store_name: &str) -> Result<(), Self::Error>;
 
+    /// Retain a single SQLite write transaction across request batches.
+    fn begin_write(&mut self) -> Result<(), Self::Error>;
+    fn end_write(&mut self, commit: bool) -> Result<(), Self::Error>;
+
     fn process_transaction(
         &self,
         transaction: KvsTransaction,

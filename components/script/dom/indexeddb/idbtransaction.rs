@@ -617,6 +617,13 @@ impl IDBTransaction {
             .send(IndexedDBThreadMsg::Sync(operation));
     }
 
+    pub(crate) fn finish_on_shutdown(&self) {
+        // Upgrade rollback has a separate path that restores the database schema.
+        if self.mode != IDBTransactionMode::Versionchange && !self.finished.get() {
+            self.notify_backend_transaction_finished();
+        }
+    }
+
     fn notify_backend_transaction_finished(&self) {
         let global = self.global();
         let _ = self.get_idb_thread().send(IndexedDBThreadMsg::Sync(

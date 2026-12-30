@@ -493,6 +493,10 @@ impl IDBFactory {
     }
 
     pub(crate) fn abort_pending_upgrades_and_close_databases(&self) {
+        // No further callbacks can commit or abort requests in a discarded global.
+        for transaction in self.indexeddb_transactions.borrow().values().flatten() {
+            transaction.finish_on_shutdown();
+        }
         let connections = self.connections.borrow();
         if connections.is_empty() {
             return;
