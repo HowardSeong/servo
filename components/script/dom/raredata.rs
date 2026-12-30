@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use euclid::Rect;
@@ -90,7 +91,7 @@ pub(crate) struct ElementRareData {
     /// The ShadowRoot this element is host of.
     pub(crate) shadow_root: Option<Dom<ShadowRoot>>,
     /// <https://html.spec.whatwg.org/multipage/#custom-element-reaction-queue>
-    pub(crate) custom_element_reaction_queue: Vec<CustomElementReaction>,
+    pub(crate) custom_element_reaction_queue: VecDeque<CustomElementReaction>,
     /// <https://dom.spec.whatwg.org/#concept-element-custom-element-definition>
     #[conditional_malloc_size_of]
     pub(crate) custom_element_definition: Option<Rc<CustomElementDefinition>>,

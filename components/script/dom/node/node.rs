@@ -2684,6 +2684,11 @@ impl Node {
 
     /// <https://dom.spec.whatwg.org/#concept-node-adopt>
     pub(crate) fn adopt(cx: &mut JSContext, node: &Node, document: &Document) {
+        // Detached nodes created in the destination document need neither
+        // removal nor cross-document adoption steps.
+        if !node.has_parent() && &**node.owner_document_unrooted(cx.no_gc()) == document {
+            return;
+        }
         document.add_script_and_layout_blocker();
 
         // Step 1. Let oldDocument be node’s node document.
@@ -3124,7 +3129,8 @@ impl Node {
 
                 // From <https://github.com/whatwg/dom/issues/833>:
                 // try_upgrade_element fires even for disconnected elements.
-                if let Some(element) = descendant.downcast::<Element>() &&
+                if !descendant.is_connected() &&
+                    let Some(element) = descendant.downcast::<Element>() &&
                     !element.is_custom()
                 {
                     try_upgrade_element(cx, element);

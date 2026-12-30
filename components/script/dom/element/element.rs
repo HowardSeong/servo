@@ -12,7 +12,7 @@ use std::default::Default;
 use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::{fmt, mem};
+use std::fmt;
 
 use app_units::Au;
 use atomic_refcell::{AtomicRef, AtomicRefCell};
@@ -752,7 +752,7 @@ impl Element {
     ) {
         self.ensure_rare_data(no_gc)
             .custom_element_reaction_queue
-            .push(CustomElementReaction::Callback(function.to_traced(), args));
+            .push_back(CustomElementReaction::Callback(function.to_traced(), args));
     }
 
     pub(crate) fn push_upgrade_reaction(
@@ -762,7 +762,7 @@ impl Element {
     ) {
         self.ensure_rare_data(no_gc)
             .custom_element_reaction_queue
-            .push(CustomElementReaction::Upgrade(definition));
+            .push_back(CustomElementReaction::Upgrade(definition));
     }
 
     pub(crate) fn clear_reaction_queue(&self) {
@@ -772,24 +772,19 @@ impl Element {
     }
 
     pub(crate) fn invoke_reactions(&self, cx: &mut JSContext) {
+        // A callback can synchronously invoke this element's reactions again.
+        // Leave the pending tail on the element so nested invocations observe
+        // earlier reactions before anything just enqueued by the callback.
+        rooted_vec!(let mut current);
         loop {
-            rooted_vec!(let mut reactions);
-            match *self.rare_data_mut() {
-                Some(ref mut data) => {
-                    mem::swap(&mut *reactions, &mut data.custom_element_reaction_queue)
-                },
-                None => break,
-            };
-
-            if reactions.is_empty() {
+            let Some(reaction) = self.rare_data_mut().as_mut()
+                .and_then(|data| data.custom_element_reaction_queue.pop_front())
+            else {
                 break;
-            }
-
-            for reaction in reactions.iter() {
-                reaction.invoke(cx, self);
-            }
-
-            reactions.clear();
+            };
+            current.push(reaction);
+            current[0].invoke(cx, self);
+            current.clear();
         }
     }
 
