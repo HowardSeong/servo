@@ -389,6 +389,34 @@ pub fn process_resolved_style_request(
     // We call process_resolved_style_request after performing a whole-document
     // traversal, so in the common case, the element is styled.
     let layout_element = node.as_element().unwrap();
+    if let Some(pseudo) = pseudo
+        && (matches!(pseudo, PseudoElement::ViewTransition) || pseudo.transition_name().is_some())
+    {
+        // SAFETY: the originating node remains rooted throughout this layout query.
+        #[expect(unsafe_code)]
+        let originating = unsafe { layout_element.dangerous_style_element() };
+        let captured = originating.transition_group_rule(pseudo);
+        let Some(style) = context.stylist.transition_style(
+            &context.guards,
+            originating,
+            pseudo,
+            &layout_element.style(context),
+            captured.as_ref(),
+        ) else {
+            return String::new();
+        };
+        return match property {
+            PropertyId::NonCustom(id) => match id.longhand_or_shorthand() {
+                Ok(id) => style.computed_value_to_string(PropertyDeclarationId::Longhand(
+                    id.to_physical(style.writing_mode),
+                )),
+                Err(id) => shorthand_to_css_string(id, &style),
+            },
+            PropertyId::Custom(name) => {
+                style.computed_value_to_string(PropertyDeclarationId::Custom(name))
+            },
+        };
+    }
     let layout_element = match pseudo {
         Some(pseudo_element_type) => {
             match layout_element.with_pseudo(pseudo_element_type.clone()) {

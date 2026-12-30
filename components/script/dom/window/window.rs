@@ -2180,24 +2180,6 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         element: &Element,
         pseudo: Option<DOMString>,
     ) -> DomRoot<CSSStyleProperties> {
-        if element.is_document_element()
-            && pseudo
-                .as_ref()
-                .is_some_and(|p| p.eq_ignore_ascii_case("::view-transition"))
-        {
-            let style = CSSStyleProperties::new(
-                cx,
-                self,
-                CSSStyleOwner::Element(Dom::from_ref(element)),
-                None,
-                CSSModificationAccess::Readonly,
-            );
-            style
-                .upcast::<crate::dom::cssstyledeclaration::CSSStyleDeclaration>()
-                .mark_view_transition_root();
-            return style;
-        }
-
         // Step 2: Let obj be elt.
         // We don't store CSSStyleOwner directly because it stores a `Dom` which must be
         // rooted. This avoids the rooting the value temporarily.
@@ -2217,14 +2199,24 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
                             .filter(|pseudo_name| is_css2_pseudo_element(pseudo_name))
                     })
                     .and_then(|pseudo_name| {
-                        SelectorParser {
+                        let parser = SelectorParser {
                             stylesheet_origin: StyleOrigin::Author,
                             namespaces: &Default::default(),
                             url_data: &UrlExtraData(self.Document().url().get_arc()),
                             for_supports_rule: false,
+                        };
+                        if pseudo_name.contains('(') {
+                            let mut input = cssparser::Parser::new(pseudo_name);
+                            let name = input.expect_function().ok()?.clone();
+                            let pseudo = input
+                                .parse_nested_block(|args| {
+                                    parser.parse_functional_pseudo_element(&name, args)
+                                })
+                                .ok()?;
+                            input.expect_exhausted().ok()?;
+                            return Some(pseudo);
                         }
-                        .parse_pseudo_element(pseudo_name)
-                        .ok()
+                        parser.parse_pseudo_element(pseudo_name).ok()
                     });
                 // Step 3.2: If type is failure, or is a ::slotted() or ::part()
                 // pseudo-element, let obj be null.

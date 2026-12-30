@@ -67,6 +67,19 @@ unsafe impl Send for ServoDangerousStyleElement<'_> {}
 unsafe impl Sync for ServoDangerousStyleElement<'_> {}
 
 impl<'dom> ServoDangerousStyleElement<'dom> {
+    /// Query the activated snapshot without accessing live source elements.
+    pub fn transition_group_rule(
+        &self,
+        pseudo: &PseudoElement,
+    ) -> Option<Arc<StyleLocked<PropertyDeclarationBlock>>> {
+        let name = pseudo.transition_name()?.as_ref()?;
+        let mut serialized = String::new();
+        cssparser::serialize_identifier(name, &mut serialized).ok()?;
+        let block = self.element.captured_transition_style(&serialized)?;
+        let document = self.as_node().owner_doc();
+        Some(Arc::new(document.shared_style_locks().ua_or_user.wrap(block)))
+    }
+
     /// Script-controlled transitions must remain at the transition cascade level.
     /// Feeding a seek back as a new animation would itself start another transition.
     pub(crate) fn merge_script_samples(

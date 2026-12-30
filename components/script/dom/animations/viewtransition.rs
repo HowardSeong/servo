@@ -18,6 +18,7 @@ use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::document::{AnimationFrameCallback, Document};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::iterators::ShadowIncluding;
+use crate::dom::node::NodeTraits;
 use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
 use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::dom::types::{Animation, AnimationEffect, Element, KeyframeEffect, Node};
@@ -44,7 +45,11 @@ struct Group {
 }
 
 #[derive(JSTraceable, MallocSizeOf)]
-struct CapturedBounds([f64; 4]);
+struct CapturedBounds {
+    rect: [f64; 4],
+    #[no_trace]
+    properties: style::properties::PropertyDeclarationBlock,
+}
 type Bounds = std::collections::BTreeMap<String, CapturedBounds>;
 
 #[dom_struct]
@@ -197,10 +202,28 @@ impl ViewTransition {
             if rect.Width() <= 0. || rect.Height() <= 0. {
                 continue;
             }
+            use style::properties::{Importance, LonghandId, PropertyDeclarationBlock};
+            let mut properties = PropertyDeclarationBlock::new();
+            for property in [
+                LonghandId::WritingMode,
+                LonghandId::Direction,
+                LonghandId::TextOrientation,
+                LonghandId::MixBlendMode,
+                LonghandId::ColorScheme,
+                LonghandId::BackdropFilter,
+            ] {
+                properties.push(
+                    style.computed_or_resolved_declaration(property, None),
+                    Importance::Normal,
+                );
+            }
             if bounds
                 .insert(
                     name,
-                    CapturedBounds([rect.X(), rect.Y(), rect.Width(), rect.Height()]),
+                    CapturedBounds {
+                        rect: [rect.X(), rect.Y(), rect.Width(), rect.Height()],
+                        properties,
+                    },
                 )
                 .is_some()
             {
@@ -211,8 +234,6 @@ impl ViewTransition {
     }
 
     fn start_groups(&self, cx: &mut JSContext) -> bool {
-        let duration = group_duration(&self.document).unwrap_or(250.);
-        self.duration_ms.set(duration);
         let Some(old) = self.old_bounds.borrow_mut().take() else {
             return false;
         };
@@ -222,11 +243,24 @@ impl ViewTransition {
         let Some(root) = self.document.GetDocumentElement() else {
             return true;
         };
-        for (name, CapturedBounds(from)) in old {
-            let Some(&CapturedBounds(to)) = new.get(&name) else {
+        // Activate captured rules only after the update callback settles.
+        // Entering and retained elements use the new style, exits keep the old.
+        root.ensure_rare_data(cx.no_gc()).transition_styles.groups = old
+            .iter()
+            .chain(new.iter())
+            .map(|(name, capture)| (name.clone(), capture.properties.clone()))
+            .collect();
+        let duration = group_duration(cx, &root, "root").unwrap_or(250.);
+        self.duration_ms.set(duration);
+        for (name, capture) in old {
+            let Some(new_capture) = new.get(&name) else {
                 continue;
             };
+            let from = capture.rect;
+            let to = new_capture.rect;
             let window = self.document.window();
+            let duration = group_duration(cx, &root, &name).unwrap_or(duration);
+            self.duration_ms.set(self.duration_ms.get().max(duration));
             let effect = KeyframeEffect::new(cx, window);
             effect.set_view_transition_frames(&self.document, &root, &name, from, to);
             let timing = effect.upcast::<AnimationEffect>();
@@ -432,74 +466,30 @@ impl ViewTransitionMethods<crate::DomTypeHolder> for ViewTransition {
 }
 
 // Stylo does not yet construct boxes for the transition pseudo-tree.
-// Parse the universal group duration from inline author sheets with the
-// CSS tokenizer, leaving unrelated rules and nested at-rules untouched.
-fn group_duration(document: &Document) -> Option<f64> {
-    use cssparser::{
-        AtRuleParser, ParseError, Parser, ParserState, QualifiedRuleParser, StyleSheetParser, Token,
-    };
-    use style::properties::{LonghandId, PropertyId, parse_style_attribute};
-    use style::stylesheets::CssRuleType;
-    struct Rules;
-    impl<'i> AtRuleParser<'i> for Rules {
-        type Prelude = ();
-        type AtRule = &'i str;
-        type Error = ();
+// Read the cascaded timing, including linked sheets, media rules and variables.
+fn group_duration(cx: &mut JSContext, root: &Element, name: &str) -> Option<f64> {
+    use cssparser::{Parser, Token};
+    use style::properties::{LonghandId, PropertyId};
+    use style::selector_parser::PseudoElement;
+    let node = root.upcast::<Node>();
+    let mut parser = Parser::new(name);
+    let name = style::Atom::from(parser.expect_ident().ok()?.as_ref());
+    let value = node.owner_window().resolved_style_query(
+        cx,
+        node.to_trusted_node_address(),
+        Some(PseudoElement::ViewTransitionGroup(Some(name))),
+        PropertyId::NonCustom(LonghandId::AnimationDuration.into()),
+    );
+    let view = value.str();
+    let mut parser = Parser::new(&view);
+    match parser.next().ok()? {
+        Token::Dimension { value, unit, .. } if unit.eq_ignore_ascii_case("s") => {
+            Some(f64::from(*value) * 1000.)
+        },
+        Token::Dimension { value, unit, .. } if unit.eq_ignore_ascii_case("ms") => {
+            Some(f64::from(*value))
+        },
+        Token::Ident(ident) if ident.eq_ignore_ascii_case("auto") => Some(0.),
+        _ => None,
     }
-    impl<'i> QualifiedRuleParser<'i> for Rules {
-        type Prelude = ();
-        type QualifiedRule = &'i str;
-        type Error = ();
-        fn parse_prelude(&mut self, input: &mut Parser<'i>) -> Result<(), ParseError<()>> {
-            input.expect_colon()?;
-            input.expect_colon()?;
-            input.expect_function_matching("view-transition-group")?;
-            input.parse_nested_block(|args| Ok(args.expect_delim('*')?))?;
-            input.expect_exhausted()?;
-            Ok(())
-        }
-        fn parse_block(
-            &mut self,
-            _: (),
-            _: &ParserState,
-            input: &mut Parser<'i>,
-        ) -> Result<&'i str, ParseError<()>> {
-            let start = input.position();
-            while input.next().is_ok() {}
-            Ok(input.slice_from(start))
-        }
-    }
-    let mut duration = None;
-    let url = document.url().into_url().into();
-    for node in document
-        .upcast::<Node>()
-        .traverse_preorder(ShadowIncluding::No)
-    {
-        if !node.is::<crate::dom::htmlstyleelement::HTMLStyleElement>() {
-            continue;
-        }
-        let text = node.child_text_content();
-        let view = text.str();
-        let mut parser = Parser::new(&view);
-        for rule in StyleSheetParser::new(&mut parser, &mut Rules).flatten() {
-            let block =
-                parse_style_attribute(rule, &url, None, document.quirks_mode(), CssRuleType::Style);
-            let mut value = String::new();
-            let property = PropertyId::NonCustom(LonghandId::AnimationDuration.into());
-            if block.property_value_to_css(&property, &mut value).is_err() {
-                continue;
-            }
-            if let Ok(Token::Dimension { value, unit, .. }) = Parser::new(&value).next() {
-                duration = Some(
-                    f64::from(*value)
-                        * if unit.eq_ignore_ascii_case("s") {
-                            1000.
-                        } else {
-                            1.
-                        },
-                );
-            }
-        }
-    }
-    duration
 }

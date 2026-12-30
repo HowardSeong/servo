@@ -64,6 +64,11 @@ pub(crate) struct NodeRareData {
     pub(crate) implemented_pseudo_element: Option<PseudoElement>,
 }
 
+#[derive(Default, MallocSizeOf)]
+pub(crate) struct TransitionStyles {
+    pub(crate) groups: std::collections::BTreeMap<String, style::properties::PropertyDeclarationBlock>,
+}
+
 #[derive(Default, JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct ElementRareData {
@@ -73,6 +78,8 @@ pub(crate) struct ElementRareData {
     pub(crate) relevant_animations: Vec<Dom<crate::dom::animation::Animation>>,
     #[no_trace]
     pub(crate) view_transition_types: Vec<Atom>,
+    #[no_trace]
+    pub(crate) transition_styles: TransitionStyles,
     /// Computed script animation rules in composite order, separate from inline style.
     #[no_trace]
     pub(crate) animation_samples: Vec<(u64, Option<PseudoElement>, bool, style::properties::PropertyDeclarationBlock)>,

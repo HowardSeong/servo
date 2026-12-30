@@ -465,6 +465,9 @@ impl Element {
     }
 
     pub(crate) fn set_view_transition_types(&self, no_gc: &NoGC, types: Option<Vec<Atom>>) {
+        if types.is_none() {
+            self.ensure_rare_data(no_gc).transition_styles.groups.clear();
+        }
         self.set_state(no_gc, ElementState::ACTIVE_VIEW_TRANSITION, types.is_some());
         self.ensure_rare_data(no_gc).view_transition_types = types.unwrap_or_default();
         // Type changes can affect descendants without changing the active bit.
@@ -2107,6 +2110,12 @@ impl<'dom> LayoutDom<'dom, Element> {
                 .iter()
                 .any(|name| data.view_transition_types.contains(&name.0))
         })
+    }
+
+    #[expect(unsafe_code)]
+    pub(crate) fn captured_transition_style(self, name: &str) -> Option<PropertyDeclarationBlock> {
+        let data = unsafe { self.unsafe_get().rare_data.borrow_for_layout() };
+        data.as_ref()?.transition_styles.groups.get(name).cloned()
     }
 
     #[expect(unsafe_code)]
