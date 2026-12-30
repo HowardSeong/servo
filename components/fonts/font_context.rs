@@ -116,6 +116,15 @@ impl SkrifaFontCache {
     }
 }
 
+/// A loaded script face can outlive its registration in document.fonts.
+/// Keep shared font bytes for re-registration after renderer resource cleanup.
+#[derive(Clone, MallocSizeOf)]
+pub struct ScriptFont {
+    family: LowercaseFontFamilyName,
+    template: FontTemplateRef,
+    data: Option<FontData>,
+}
+
 /// The FontContext represents the per-thread/thread state necessary for
 /// working with fonts. It is the public API used by the layout and
 /// paint code. It talks directly to the system font service where
@@ -1121,15 +1130,48 @@ impl FontContext {
         true
     }
 
-    pub fn add_template_to_font_context(
-        &self,
-        family_name: LowercaseFontFamilyName,
-        new_template: FontTemplate,
-    ) {
-        self.web_fonts
-            .write()
-            .add_new_template(family_name, new_template);
-        self.invalidate_font_groups_after_web_font_load();
+    pub fn script_font(&self, family: LowercaseFontFamilyName, template: FontTemplate) -> ScriptFont {
+        ScriptFont {
+            family,
+            data: self.get_font_data(&template.identifier),
+            template: FontTemplateRef::new(template),
+        }
+    }
+
+    pub fn add_script_font(&self, face: &ScriptFont) {
+        let mut store = self.web_fonts.write();
+        if let Some(data) = &face.data {
+            self.font_data.write()
+                .entry(face.template.identifier().clone())
+                .or_insert_with(|| data.clone());
+        }
+        store.families.entry(face.family.clone()).or_default().add_script_face(&face.template);
+        self.resolved_font_groups.write().clear();
+    }
+
+    pub fn remove_script_fonts(&self, faces: &[ScriptFont]) {
+        let mut store = self.web_fonts.write();
+        let mut removed = HashSet::new();
+        for face in faces {
+            let Some(family) = store.families.get_mut(&face.family) else {
+                continue;
+            };
+            if !family.remove_script_face(&face.template) {
+                continue;
+            }
+            if family.templates.is_empty() {
+                store.families.remove(&face.family);
+            }
+            removed.insert(face.template.identifier().clone());
+        }
+        if removed.is_empty() {
+            return;
+        }
+        // The font cache is keyed by source and descriptor. Surviving faces
+        // sharing that source must resolve to their own template on next use.
+        self.fonts.write().retain(|key, _| !removed.contains(&key.font_identifier));
+        self.resolved_font_groups.write().clear();
+        self.have_removed_web_fonts.store(true, Ordering::Relaxed);
     }
 
     pub fn construct_web_font_from_data(

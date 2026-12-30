@@ -7,7 +7,7 @@ use std::cell::{Cell, Ref, RefCell};
 use cssparser::Parser;
 use dom_struct::dom_struct;
 use fonts::{
-    FontContext, FontContextWebFontMethods, FontFaceRuleInfo, FontTemplate, LowercaseFontFamilyName,
+    FontContext, FontContextWebFontMethods, FontFaceRuleInfo, LowercaseFontFamilyName, ScriptFont,
 };
 use js::context::JSContext;
 use js::rust::HandleObject;
@@ -56,13 +56,9 @@ pub struct FontFace {
     /// `FontFaceSet` constructor is not exposed on the global scope.
     font_face_set: MutNullableDom<FontFaceSet>,
 
-    /// This holds the [`FontTemplate`] resulting from loading this `FontFace`, to be used when the
-    /// `FontFace` is added to the global `FontFaceSet` and thus the `[FontContext]`.
-    //
-    // TODO: This could potentially share the `FontTemplateRef` created by `FontContext`, rather
-    // than having its own copy of the template.
+    /// Retain the identity of the loaded face across removal and re-addition.
     #[no_trace = "Does not contain managed objects"]
-    template: RefCell<Option<(LowercaseFontFamilyName, FontTemplate)>>,
+    template: RefCell<Option<ScriptFont>>,
 
     #[no_trace = "Does not contain managed objects"]
     /// <https://drafts.csswg.org/css-font-loading/#m-fontface-urls-slot>
@@ -477,7 +473,7 @@ impl FontFace {
             // [[FontStatusPromise]] with font face, and set its status attribute to "loaded".
             self.font_status_promise.resolve_native(cx, &self);
             self.status.set(FontFaceLoadStatus::Loaded);
-            *self.template.borrow_mut() = Some(template);
+            *self.template.borrow_mut() = Some(global.font_context().script_font(template.0, template.1));
 
             // For each FontFaceSet font face is in:
             if let Some(font_face_set) = self.font_face_set.get() {
@@ -509,7 +505,13 @@ impl FontFace {
         self.font_face_set.set(Some(font_face_set));
     }
 
-    pub(super) fn template(&self) -> Option<(LowercaseFontFamilyName, FontTemplate)> {
+    pub(super) fn detach_from_set(&self, set: &FontFaceSet) {
+        if self.font_face_set.get().is_some_and(|current| &*current == set) {
+            self.font_face_set.set(None);
+        }
+    }
+
+    pub(super) fn template(&self) -> Option<ScriptFont> {
         self.template.borrow().clone()
     }
 
@@ -741,7 +743,8 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
                             // fulfill font face’s [[FontStatusPromise]] with font face and set
                             // font face’s status attribute to "loaded".
                             font_face.status.set(FontFaceLoadStatus::Loaded);
-                            let old_template = font_face.template.borrow_mut().replace((family_name, template));
+                            let face = font_face.global().font_context().script_font(family_name, template);
+                            let old_template = font_face.template.borrow_mut().replace(face);
                             debug_assert!(old_template.is_none(), "FontFace's template must be intialized only once");
                             font_face.font_status_promise.resolve_native(cx, &font_face);
                         }

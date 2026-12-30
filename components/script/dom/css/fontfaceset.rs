@@ -128,10 +128,8 @@ impl FontFaceSet {
                 // Fonts loaded from a `@font-face` rule have already been added by the font context
                 // itself, which also caused the document to be restyled.
                 let global = self.global();
-                if let Some((family_name, template)) = font_face.template() {
-                    global
-                        .font_context()
-                        .add_template_to_font_context(family_name, template);
+                if let Some(face) = font_face.template() {
+                    global.font_context().add_script_font(&face);
                     if let Some(window) = global.downcast::<Window>() {
                         window.Document().dirty_all_nodes(cx.no_gc());
                     }
@@ -245,6 +243,17 @@ impl FontFaceSet {
             .borrow()
             .iter()
             .any(|face| &**face == target)
+    }
+
+    fn unregister_script_fonts(&self, cx: &mut JSContext, faces: &[fonts::ScriptFont]) {
+        if faces.is_empty() {
+            return;
+        }
+        let global = self.global();
+        global.font_context().remove_script_fonts(faces);
+        if let Some(window) = global.downcast::<Window>() {
+            window.Document().dirty_all_nodes(cx.no_gc());
+        }
     }
 
     /// Removes a face from the set's set entries.
@@ -575,6 +584,10 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
 
         // Step 2. Let deleted be the result of removing font from the FontFaceSet’s set entries.
         let deleted = self.delete_face(to_delete);
+        if deleted {
+            to_delete.detach_from_set(self);
+            self.unregister_script_fonts(cx, to_delete.template().as_slice());
+        }
 
         // Step 3. If font is present in the FontFaceSet’s [[LoadedFonts]], or [[FailedFonts]] lists, remove it.
         self.loaded_fonts
@@ -602,11 +615,19 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
 
         // Step 1. Remove all non-CSS-connected items from the FontFaceSet’s set entries,
         // its [[LoadedFonts]] list, and its [[FailedFonts]] list.
-        for fonts in [&self.set_entries, &self.loaded_fonts, &self.failed_fonts] {
-            fonts
-                .safe_borrow_mut(cx.no_gc())
-                .retain(|face| face.is_css_connected());
+        let mut removed = Vec::new();
+        self.set_entries.safe_borrow_mut(cx.no_gc()).retain(|face| {
+            if face.is_css_connected() {
+                return true;
+            }
+            face.detach_from_set(self);
+            removed.extend(face.template());
+            false
+        });
+        for fonts in [&self.loaded_fonts, &self.failed_fonts] {
+            fonts.safe_borrow_mut(cx.no_gc()).retain(|face| face.is_css_connected());
         }
+        self.unregister_script_fonts(cx, &removed);
 
         // Step 2. If the FontFaceSet’s [[LoadingFonts]] list is non-empty, remove all items from it,
         // then switch the FontFaceSet to loaded.
@@ -725,13 +746,13 @@ impl Setlike for FontFaceSet {
     #[inline(always)]
     fn clear(&self, cx: &mut JSContext) {
         self.flush_author_font_set(cx);
-        self.set_entries.safe_borrow_mut(cx.no_gc()).clear();
+        self.Clear(cx);
     }
 
     #[inline(always)]
     fn delete(&self, cx: &mut JSContext, to_delete: Self::Key) -> bool {
         self.flush_author_font_set(cx);
-        self.delete_face(&to_delete)
+        self.Delete(cx, &to_delete)
     }
 }
 

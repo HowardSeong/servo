@@ -187,6 +187,24 @@ impl FontTemplates {
         self.update_simple_family(new_template);
     }
 
+    // Script faces have independent lifetimes, even with identical URLs and descriptors.
+    pub(crate) fn add_script_face(&mut self, face: &FontTemplateRef) {
+        if !self.templates.iter().any(|entry| Arc::ptr_eq(entry, face)) {
+            self.templates.push(face.clone());
+            self.update_simple_family(face.clone());
+        }
+    }
+
+    pub(crate) fn remove_script_face(&mut self, face: &FontTemplateRef) -> bool {
+        let Some(index) = self.templates.iter().position(|entry| Arc::ptr_eq(entry, face)) else {
+            return false;
+        };
+        self.templates.remove(index);
+        // The simple-family slots may hold the removed face.
+        self.simple_family = None;
+        true
+    }
+
     fn update_simple_family(&mut self, added_template: FontTemplateRef) {
         // If this was detected to not be a simple family before, it cannot ever be one
         // in the future.
