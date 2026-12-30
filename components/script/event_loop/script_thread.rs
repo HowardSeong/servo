@@ -1398,6 +1398,73 @@ impl ScriptThread {
         }
     }
 
+    pub(crate) fn idle_deadline(&self, limit: Instant) -> Instant {
+        let mut end = self
+            .timer_scheduler
+            .borrow()
+            .next_deadline()
+            .map_or(limit, |next| next.min(limit));
+        if self.documents.borrow().iter().any(|(_, doc)| {
+            doc.is_fully_active() && doc.has_active_request_animation_frame_callbacks()
+        }) {
+            end = end.min(Instant::now() + Duration::from_secs_f64(1.0 / 60.0));
+        }
+        end
+    }
+
+    /// Run at most one callback before returning to rendering and checking
+    /// incoming work again. Never hold a document or timer borrow across JS.
+    fn receive_task_or_run_idle_callback(
+        &self,
+        cx: &mut JSContext,
+        active: &FxHashSet<PipelineId>,
+    ) -> Option<MixedMessage> {
+        let now = Instant::now();
+        let request = self
+            .documents
+            .borrow()
+            .iter()
+            .filter(|(id, _)| active.contains(id))
+            .filter_map(|(id, document)| {
+                document
+                    .window()
+                    .next_idle_request(now)
+                    .map(|request| (request, id))
+            })
+            .min_by_key(|(request, _)| *request);
+        let receive = || {
+            self.receivers
+                .recv(&self.task_queue, &self.timer_scheduler.borrow(), active)
+        };
+        let Some(((idle, _, handle), id)) = request else {
+            return Some(receive());
+        };
+        if self.closing.load(Ordering::SeqCst) {
+            return Some(receive());
+        }
+        let deadline = if idle {
+            if let Some(message) = self.receivers.try_recv(&self.task_queue, active) {
+                return Some(message);
+            }
+            let end = self.idle_deadline(now + Duration::from_millis(50));
+            if end <= Instant::now() + Duration::from_millis(1) {
+                return Some(receive());
+            }
+            Some(end)
+        } else {
+            None
+        };
+        let document = self.documents.borrow().find_document(id)?;
+        self.profile_event(ScriptThreadEventCategory::ScriptEvent, Some(id), || {
+            let mut realm = enter_auto_realm(cx, document.window());
+            document
+                .window()
+                .invoke_idle_request(&mut realm.current_realm(), handle, deadline);
+        });
+        self.perform_a_microtask_checkpoint(cx);
+        None
+    }
+
     /// Handle incoming messages from other tasks and the task queue.
     fn handle_messages(&self, cx: &mut JSContext) -> ControlFlow<()> {
         // Prioritize rendering tasks and others, and gather all other events as `sequential`.
@@ -1409,13 +1476,9 @@ impl ScriptThread {
         // Receive at least one message so we don't spinloop.
         debug!("Waiting for event.");
         let fully_active = self.get_fully_active_document_ids();
-        let mut event = self.receivers.recv(
-            &self.task_queue,
-            &self.timer_scheduler.borrow(),
-            &fully_active,
-        );
+        let mut next = self.receive_task_or_run_idle_callback(cx, &fully_active);
 
-        loop {
+        while let Some(event) = next {
             debug!("Handling event: {event:?}");
 
             // Dispatch any completed timers, so that their tasks can be run below.
@@ -1445,10 +1508,7 @@ impl ScriptThread {
             // If any of our input sources has an event pending, we'll perform another
             // iteration and check for events. If there are no events pending, we'll move
             // on and execute the sequential events.
-            match self.receivers.try_recv(&self.task_queue, &fully_active) {
-                Some(new_event) => event = new_event,
-                None => break,
-            }
+            next = self.receivers.try_recv(&self.task_queue, &fully_active);
         }
 
         debug!("Processing {} messages", sequential.len());

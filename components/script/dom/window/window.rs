@@ -115,7 +115,7 @@ use webrender_api::units::{
 };
 
 use crate::dom::StatelessWorkletThreadPool;
-use crate::dom::bindings::callback::RootedCallback;
+use crate::dom::bindings::callback::{ExceptionHandling, RootedCallback, TracedCallback};
 use crate::dom::bindings::codegen::Bindings::AnimationFrameProviderBinding::FrameRequestCallback;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
     DocumentMethods, DocumentReadyState, NamedPropertyValue,
@@ -131,8 +131,8 @@ use crate::dom::bindings::codegen::Bindings::ReportingObserverBinding::Report;
 use crate::dom::bindings::codegen::Bindings::RequestBinding::{RequestInfo, RequestInit};
 use crate::dom::bindings::codegen::Bindings::VoidFunctionBinding::VoidFunction;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::{
-    self, DeferredRequestInit, ScrollBehavior, ScrollToOptions, WindowMethods,
-    WindowPostMessageOptions,
+    self, DeferredRequestInit, IdleRequestCallback, IdleRequestOptions, ScrollBehavior,
+    ScrollToOptions, WindowMethods, WindowPostMessageOptions,
 };
 use crate::dom::bindings::codegen::UnionTypes::{
     RequestOrUSVString, TrustedScriptOrString, TrustedScriptOrStringOrFunction,
@@ -469,6 +469,8 @@ pub(crate) struct Window {
     /// and timers will be slowed down. [`Window`]s become throttled when their [`Document`] is
     /// no longer active or when the `WebView` that contains them is hidden.
     throttled: Cell<bool>,
+    idle_handle: Cell<u32>,
+    idle_requests: DomRefCell<Vec<IdleRequest>>,
 
     /// A shared marker for the validity of any cached layout values. A value of true
     /// indicates that any such values remain valid; any new layout that invalidates
@@ -1333,6 +1335,40 @@ pub(crate) fn base64_atob(input: DOMString) -> Fallible<DOMString> {
 }
 
 impl WindowMethods<crate::DomTypeHolder> for Window {
+    fn RequestIdleCallback(
+        &self,
+        callback: RootedCallback<IdleRequestCallback>,
+        options: &IdleRequestOptions,
+    ) -> u32 {
+        let mut requests = self.idle_requests.borrow_mut();
+        let mut handle = self.idle_handle.get();
+        loop {
+            handle = handle.wrapping_add(1);
+            if handle != 0 && !requests.iter().any(|request| request.handle == handle) {
+                break;
+            }
+        }
+        self.idle_handle.set(handle);
+        let queued = Instant::now();
+        let expires = options
+            .timeout
+            .filter(|&ms| ms > 0)
+            .map(|ms| queued + Duration::from_millis(ms.into()));
+        requests.push(IdleRequest {
+            handle,
+            queued,
+            expires,
+            callback: callback.to_traced(),
+        });
+        handle
+    }
+
+    fn CancelIdleCallback(&self, handle: u32) {
+        self.idle_requests
+            .borrow_mut()
+            .retain(|request| request.handle != handle);
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-alert>
     fn Alert_(&self) {
         // Step 2: If the method was invoked with no arguments, then let message be the
@@ -4496,6 +4532,8 @@ impl Window {
             user_scripts,
             player_context,
             throttled: Cell::new(false),
+            idle_handle: Cell::new(0),
+            idle_requests: Default::default(),
             layout_marker: DomRefCell::new(Rc::new(Cell::new(true))),
             current_event: MutNullableDom::new(None),
             trusted_types: Default::default(),
@@ -4790,5 +4828,56 @@ impl WindowHelpers for Window {
 impl HasOrigin for Window {
     fn origin(&self) -> MutableOrigin {
         Window::origin(self)
+    }
+}
+
+#[derive(JSTraceable, MallocSizeOf)]
+struct IdleRequest {
+    handle: u32,
+    #[ignore_malloc_size_of = "Monotonic timestamp"]
+    queued: Instant,
+    #[ignore_malloc_size_of = "Monotonic timestamp"]
+    expires: Option<Instant>,
+    callback: TracedCallback<IdleRequestCallback>,
+}
+
+impl Window {
+    pub(crate) fn next_idle_request(&self, now: Instant) -> Option<(bool, Instant, u32)> {
+        self.idle_requests
+            .borrow()
+            .iter()
+            .map(|request| {
+                let expired = request.expires.is_some_and(|end| end <= now);
+                (
+                    !expired,
+                    if expired {
+                        request.expires.unwrap()
+                    } else {
+                        request.queued
+                    },
+                    request.handle,
+                )
+            })
+            .min()
+    }
+
+    pub(crate) fn invoke_idle_request(
+        &self,
+        cx: &mut JSContext,
+        handle: u32,
+        deadline: Option<Instant>,
+    ) {
+        let callback = {
+            let mut requests = self.idle_requests.borrow_mut();
+            let Some(index) = requests.iter().position(|request| request.handle == handle) else {
+                return;
+            };
+            let callback = requests[index].callback.root(cx);
+            requests.remove(index);
+            callback
+        };
+        let deadline =
+            crate::dom::idledeadline::IdleDeadline::new(cx, self.as_global_scope(), deadline);
+        let _ = callback.Call__(cx, &deadline, ExceptionHandling::Report);
     }
 }
