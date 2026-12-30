@@ -669,7 +669,7 @@ impl Painter {
     fn add_dynamic_properties_to_transaction(&self, transaction: &mut Transaction) {
         transaction.reset_dynamic_properties();
         let colors = self.web_content_animator.values(&self.webview_renderers);
-        let transforms: Vec<_> = self
+        let mut transforms: Vec<_> = self
             .webview_renderers
             .values()
             .filter_map(|webview_renderer| {
@@ -682,6 +682,11 @@ impl Painter {
                 })
             })
             .collect();
+        for view in self.webview_renderers.values() {
+            transforms.extend(view.pipelines.values().filter_map(|details| {
+                details.translation_scene.as_ref().map(|scene| scene.binding)
+            }));
+        }
         transaction.append_dynamic_properties(DynamicProperties {
             transforms,
             floats: Vec::new(),
@@ -1064,6 +1069,7 @@ impl Painter {
         let starting_epoch = Epoch(0);
         let details = webview_renderer.ensure_pipeline_details(pipeline_id.into());
         details.display_list_epoch = Some(starting_epoch);
+        details.translation_scene = None;
 
         let mut txn = Transaction::new();
         txn.set_display_list(starting_epoch.into(), (pipeline_id, Default::default()));
@@ -1177,7 +1183,22 @@ impl Painter {
 
         let old_scale = webview_renderer.device_pixels_per_page_pixel();
         let pipeline_id = display_list_info.pipeline_id;
+        let root = Some(pipeline_id.into()) == webview_renderer.root_pipeline_id;
         let details = webview_renderer.ensure_pipeline_details(pipeline_id.into());
+        let had_translation = details.translation_scene.is_some();
+        let built_display_list = if root && details.animating() && display_list_info.iframes.is_empty() {
+            crate::translation_scene::TranslationScene::prepare(
+                &mut details.translation_scene, pipeline_id, built_display_list, || {
+                    let value = self.property_binding_key_counter.get();
+                    self.property_binding_key_counter.set(value + 1);
+                    PropertyBindingKey::new(value)
+                },
+            )
+        } else {
+            details.translation_scene = None;
+            Some(built_display_list)
+        };
+        let update_properties = had_translation || details.translation_scene.is_some();
 
         details.install_new_scroll_tree_and_iframes(
             display_list_info.scroll_tree,
@@ -1231,7 +1252,14 @@ impl Painter {
             self.send_root_pipeline_display_list_in_transaction(&mut transaction);
         }
 
-        transaction.set_display_list(epoch, (pipeline_id, built_display_list));
+        if let Some(list) = built_display_list {
+            transaction.set_display_list(epoch, (pipeline_id, list));
+        } else {
+            transaction.update_epoch(pipeline_id, epoch);
+        }
+        if update_properties {
+            self.add_dynamic_properties_to_transaction(&mut transaction);
+        }
 
         self.update_transaction_with_all_scroll_offsets(&mut transaction);
         self.send_transaction(transaction);
