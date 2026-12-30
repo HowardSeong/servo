@@ -254,7 +254,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                 // If this box establishes a stacking context or stacking container, do not paint
                 // it during this phase. Instead it is painted when the stacking context or container
                 // is processed.
-                if box_fragment.stacking_context_type().is_some() {
+                if !box_fragment.paints_in_parent() {
                     return false;
                 }
 
@@ -287,7 +287,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                 }
             },
             Fragment::Float(float_box_fragment) => {
-                if float_box_fragment.stacking_context_type().is_none() {
+                if float_box_fragment.paints_in_parent() {
                     self.floats
                         .push((state.without_text_decorations(), float_box_fragment.clone()));
                 }
@@ -373,7 +373,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                 // If this box establishes a stacking context or stacking container, do not paint
                 // it during this phase. Instead it is painted when the stacking context or container
                 // is processed.
-                if box_fragment.stacking_context_type().is_some() {
+                if !box_fragment.paints_in_parent() {
                     return;
                 }
                 self.traverse_line_boxes_and_replaced_for_box(
@@ -450,7 +450,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         // If this box establishes a stacking context or stacking container, do not paint
         // it during this phase. Instead it is painted when the stacking context or container
         // is processed.
-        if !at_stacking_context_root && box_fragment.stacking_context_type().is_some() {
+        if !at_stacking_context_root && !box_fragment.paints_in_parent() {
             return;
         }
 

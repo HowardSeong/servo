@@ -692,8 +692,8 @@ struct OverflowFrameData {
     scroll_frame_data: Option<ScrollFrameData>,
 }
 
-impl BoxFragment {
-    pub(crate) fn stacking_context_type(&self) -> Option<StackingContextType> {
+impl BoxFragmentWithStyle<'_> {
+    fn stacking_context_type(&self) -> Option<StackingContextType> {
         let flags = self.base.flags;
         let style = self.style();
         if flags.contains(FragmentFlags::IS_SVG_FOREIGN_OBJECT) || style.establishes_stacking_context(flags) {
@@ -707,7 +707,9 @@ impl BoxFragment {
 
         None
     }
+}
 
+impl BoxFragment {
     fn build_stacking_context_tree(
         self: &Arc<Self>,
         stacking_context_tree: &mut StackingContextTree,
@@ -762,6 +764,8 @@ impl BoxFragment {
         // > If a transform function causes the current transformation matrix of an object
         // > to be non-invertible, the object and its content do not get displayed.
         if !reference_frame_data.transform.is_invertible() {
+            // This fragment may have painted normally in the preceding tree.
+            self.set_paints_in_parent(false);
             self.clear_stacking_context_tree_traversal_data_recursively();
             return;
         }
@@ -832,7 +836,9 @@ impl BoxFragment {
     ) {
         let with_style = &self.with_style();
         let style = with_style.style();
-        let Some(stacking_context_type) = self.stacking_context_type() else {
+        let context_type = with_style.stacking_context_type();
+        self.set_paints_in_parent(context_type.is_none());
+        let Some(stacking_context_type) = context_type else {
             with_style.build_stacking_context_tree_for_children(
                 stacking_context_tree,
                 containing_block,

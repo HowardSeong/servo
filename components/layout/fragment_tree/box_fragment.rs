@@ -215,6 +215,10 @@ pub(crate) struct BoxFragment {
     scrollable_overflow: SyncPhysicalRectAu,
     scrollable_overflow_is_up_to_date: AtomicBool,
 
+    /// Set when constructing the stacking tree. Both hit testing and painting
+    /// traverse this exact tree, including on repaint-only updates.
+    paints_in_parent: AtomicBool,
+
     pub background_mode: BackgroundMode,
 
     /// Rare data that not all kinds of [`BoxFragment`] would have.
@@ -291,6 +295,7 @@ impl BoxFragment {
             baselines: Baselines::default(),
             scrollable_overflow: Default::default(),
             scrollable_overflow_is_up_to_date: AtomicBool::new(false),
+            paints_in_parent: AtomicBool::new(false),
             background_mode: BackgroundMode::Normal,
             rare_data,
             block_level_layout_info: None,
@@ -394,6 +399,14 @@ impl BoxFragment {
         AtomicRef::filter_map(rare_data, |rare_data| {
             rare_data.specific_layout_info.as_ref()
         })
+    }
+
+    pub(crate) fn paints_in_parent(&self) -> bool {
+        self.paints_in_parent.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_paints_in_parent(&self, value: bool) {
+        self.paints_in_parent.store(value, Ordering::Relaxed);
     }
 
     pub(crate) fn clear_stacking_context_tree_traversal_data(&self) {
