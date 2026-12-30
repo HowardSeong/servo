@@ -96,8 +96,9 @@ bitflags! {
 
 /// A single in-flow box needs only ancestor content origins when no scroll
 /// offsets or spatial transforms apply. Require the actual fragment chain
-/// to match every parent edge, including the root. Anonymous wrappers,
-/// fragmentation and out-of-flow placement use the general query instead.
+/// to match every parent edge, including the root. Only a single anonymous
+/// line box may intervene. Fragmentation and out-of-flow placement still
+/// use the general query.
 pub(crate) fn in_flow_border_box(
     tree: &FragmentTree,
     mut node: ServoLayoutNode<'_>,
@@ -134,10 +135,33 @@ pub(crate) fn in_flow_border_box(
 
         node = node.offset_parent_candidate()?;
         let parent = single_box(node)?;
-        if !parent.children.iter().any(|child| {
+        let is_current = |child: &Fragment| {
             matches!(child, Fragment::Box(fragment) if Arc::ptr_eq(fragment, &current))
-        }) {
-            return None;
+        };
+        // PositioningFragment::build_stacking_context_tree passes through
+        // the containing scroll node and adds the physical line origin.
+        // Check identity even for inline boxes whose DOM and layout parents
+        // can differ, e.g. after anonymous block construction.
+        if !parent.children.last().is_some_and(is_current) {
+            let mut found = false;
+            for child in &parent.children {
+                if is_current(child) {
+                    found = true;
+                    break;
+                }
+                if let Fragment::Positioning(line) = child &&
+                    line.is_line_box() &&
+                    line.base.is_anonymous() &&
+                    line.children.iter().any(is_current)
+                {
+                    rect = rect.translate(line.base.rect().origin.to_vector());
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return None;
+            }
         }
         rect = rect.translate(parent.content_rect().origin.to_vector());
         current = parent;

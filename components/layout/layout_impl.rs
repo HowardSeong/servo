@@ -478,9 +478,12 @@ impl Layout for LayoutThread {
         with_layout_state(|| {
             let tree = self.fragment_tree.borrow();
             let tree = tree.as_ref()?;
-            if tree.tried_in_flow_border_box.replace(true) {
+            const MAX_DIRECT_QUERIES: u8 = 4;
+            let queries = tree.in_flow_border_box_queries.get();
+            if queries >= MAX_DIRECT_QUERIES {
                 return None;
             }
+            tree.in_flow_border_box_queries.set(queries + 1);
             let node = unsafe { ServoLayoutNode::new(&node) };
             crate::query::in_flow_border_box(tree, node)
         })
