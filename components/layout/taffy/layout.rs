@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::sync::Arc;
+
 use app_units::Au;
 use atomic_refcell::{AtomicRef, AtomicRefCell};
 use style::logical_geometry::LogicalAxis;
@@ -141,9 +143,10 @@ impl TaffyContainerContext<'_> {
                 ..input
             },
         );
-        let Some(SpecificLayoutInfo::Grid(mut info)) = pass.specific_layout_info else {
+        let Some(SpecificLayoutInfo::Grid(info)) = pass.specific_layout_info else {
             return None;
         };
+        let mut info = Arc::unwrap_or_clone(info);
         // A subgridded axis has no implicit tracks. Resolve named lines,
         // spans and auto placement first, then clip the occupied area to
         // inherited lines, retaining at least the nearest track.
@@ -1116,7 +1119,7 @@ impl taffy::LayoutGridContainer for TaffyContainerContext<'_> {
             info.inherited_columns = grid.columns.as_ref().map(|axis| axis.list.values.len());
             info.inherited_rows = grid.rows.as_ref().map(|axis| axis.list.values.len());
         }
-        self.specific_layout_info = Some(SpecificLayoutInfo::Grid(Box::new(info)));
+        self.specific_layout_info = Some(SpecificLayoutInfo::Grid(Arc::new(info)));
     }
 }
 
@@ -1589,6 +1592,7 @@ impl TaffyContainer {
             grid.has_clamped_tracks() &&
             let Some(SpecificLayoutInfo::Grid(details)) = &mut container_ctx.specific_layout_info
         {
+            let details = Arc::make_mut(details);
             if let Some(columns) = &grid.columns {
                 columns.restore_edges(&mut details.info.columns, !writing_mode.is_bidi_ltr());
             }

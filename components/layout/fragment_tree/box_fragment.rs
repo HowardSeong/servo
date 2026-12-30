@@ -59,7 +59,9 @@ pub(crate) struct ExtraBackground {
 
 #[derive(Clone, Debug, MallocSizeOf)]
 pub(crate) enum SpecificLayoutInfo {
-    Grid(Box<SpecificTaffyGridInfo>),
+    // The layout cache and its fragments read the same finalized tracks.
+    // Cloning a cache hit must not copy all track, gutter and item vectors.
+    Grid(#[conditional_malloc_size_of] Arc<SpecificTaffyGridInfo>),
     TableCellWithCollapsedBorders,
     TableGridWithCollapsedBorders(Box<SpecificTableGridInfo>),
     TableWrapper,
