@@ -252,7 +252,12 @@ def getSlotIndex(member: IDLAttribute, descriptor: Descriptor) -> int:
 def instanceReservedSlotBase(descriptor: Descriptor) -> str:
     if descriptor.isGlobal():
         return "JSCLASS_GLOBAL_SLOT_COUNT + 1"
-    if descriptor.weakReferenceable:
+    # Subclasses must preserve the slot offsets of inherited cached getters.
+    if descriptor.weakReferenceable or any(
+        descriptor.getDescriptor(parent).weakReferenceable
+        and descriptor.getDescriptor(parent).cachedStringGetters
+        for parent in descriptor.prototypeChain[:-1]
+    ):
         return "2"
     return "1"
 
@@ -5362,15 +5367,40 @@ true
         # needs a JS string, whose lifetime and invalidation belong to the DOM.
         if nativeName in self.descriptor.cachedStringGetters:
             assert self.attr.type.isDOMString() and not self.attr.type.nullable()
+            assert self.attr.getExtendedAttribute("Cached")
             return CGGeneric(
                 fill(
                     """
+use crate::reflector::DomObject;
+use js::rust::{get_context_realm, get_object_realm};
 let mut cx = JSContext::from_ptr(ptr::NonNull::new(cx).unwrap());
 let this = &*(this as *const ${nativeType});
-this.${name}ToJS(&mut cx, MutableHandleValue::from_raw(args.rval()));
+let obj = this.reflector().get_jsobject();
+let mut out = MutableHandleValue::from_raw(args.rval());
+// Never store a foreign string or index a legacy platform object's proxy slots.
+if crate::conversions::is_dom_proxy(obj.get()) ||
+    get_object_realm(obj.get()) != get_context_realm(cx.raw_cx_no_gc()) {
+    this.${name}().to_jsval(&mut cx, out);
+    return true;
+}
+let repeated = this.Mark${name}Read();
+if repeated {
+    let mut value = UndefinedValue();
+    JS_GetReservedSlot(obj.get(), ${slot}, &mut value);
+    if value.is_string() {
+        out.set(value);
+        return true;
+    }
+}
+let text = this.${name}();
+text.to_jsval(&mut cx, out.reborrow());
+if repeated && text.len_utf8_or_latin1() <= 1024 {
+    JS_SetReservedSlot(obj.get(), ${slot}, &out.get());
+}
 true
                     """,
                     nativeType=self.descriptor.concreteType,
+                    slot=memberReservedSlot(self.attr, self.descriptor),
                     name=nativeName,
                 )
             )
@@ -7957,9 +7987,9 @@ class CGInterfaceTrait(CGThing):
                     if name in descriptor.cachedStringGetters:
                         assert infallible and not m.isStatic() and context == Context.NoContext
                         yield (
-                            name + "ToJS",
-                            [("cx", "&mut JSContext"), ("out", "MutableHandleValue")],
-                            "()",
+                            "Mark" + name + "Read",
+                            [],
+                            "bool",
                             False,
                         )
 
@@ -8187,6 +8217,20 @@ class CGDescriptor(CGThing):
                     assert descriptor.interface.hasInterfaceObject()
                     cgThings.append(CGStaticGetter(descriptor, m))
                 elif not descriptor.interface.isCallback():
+                    if CGSpecializedGetter.makeNativeName(descriptor, m) in descriptor.cachedStringGetters:
+                        cgThings.append(CGGeneric(f"""
+pub fn clear_{m.identifier.name}_cache<D: DomTypes>(this: &{descriptor.concreteType}) {{
+    use crate::reflector::DomObject;
+    let obj = this.reflector().get_jsobject();
+    // SAFETY: Native reflectors reserve this inherited [Cached] slot.
+    // Proxy reflectors never cache, and have a separate layout.
+    unsafe {{
+        if !obj.get().is_null() && !crate::conversions::is_dom_proxy(obj.get()) {{
+            JS_SetReservedSlot(obj.get(), {memberReservedSlot(m, descriptor)}, &UndefinedValue());
+        }}
+    }}
+}}
+"""))
                     cgThings.append(CGSpecializedGetter(descriptor, m))
                     if m.type.isPromise():
                         cgThings.append(CGGetterPromiseWrapper(descriptor, m))

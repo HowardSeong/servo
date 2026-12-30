@@ -25,7 +25,7 @@ interface Element : Node {
   [Pure]
   readonly attribute DOMString tagName;
 
-  [CEReactions, Pure]
+  [CEReactions, Pure, Cached]
            attribute DOMString id;
   [CEReactions, Pure]
            attribute DOMString className;
