@@ -14,6 +14,7 @@
 
 [Exposed=Window]
 interface Element : Node {
+  StylePropertyMapReadOnly computedStyleMap();
   [Constant]
   readonly attribute DOMString? namespaceURI;
   [Constant]

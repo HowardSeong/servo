@@ -320,6 +320,78 @@ impl CSSStyleDeclaration {
         self.readonly && !matches!(self.owner, CSSStyleOwner::CSSRule(..))
     }
 
+    pub(super) fn length_without_reflow(&self, no_gc: &NoGC) -> u32 {
+        if self.is_empty(no_gc) {
+            return 0;
+        }
+
+        if self.is_computed_style() {
+            // Readonly style declarations are used for getComputedStyle.
+            return (ENABLED_LONGHAND_PROPERTIES.len() +
+                self.computed_custom_names(no_gc).len()) as u32;
+        }
+        self.owner.with_block(|pdb| match pdb {
+            CSSPropertyDeclarationBlockRef::PropertyDeclarationBlock(pdb_inner) => {
+                pdb_inner.declarations().len() as u32
+            },
+            CSSPropertyDeclarationBlockRef::FontFaceRule(rule_inner) => {
+                rule_inner.descriptors.len() as u32
+            },
+        })
+    }
+
+    fn flush_computed_style(&self, cx: &mut JSContext) {
+        if self.is_computed_style() && !self.is_empty(cx.no_gc())
+            && let CSSStyleOwner::Element(element) = &self.owner
+        {
+            let _ = element.style(cx);
+        }
+    }
+
+    /// Computed maps enumerate valid custom properties after ordinary longhands.
+    fn computed_custom_names(&self, no_gc: &NoGC) -> Vec<String> {
+        if self.is_computed_style()
+            && !self.is_empty(no_gc)
+            && let CSSStyleOwner::Element(element) = &self.owner
+            && let Some(style) = element.style_without_reflow()
+        {
+            let custom = style.custom_properties();
+            return custom
+                .inherited
+                .iter()
+                .chain(custom.non_inherited.iter())
+                .filter(|(_, value)| value.is_some())
+                .map(|(name, _)| format!("--{name}"))
+                .collect();
+        }
+        Vec::new()
+    }
+
+    /// Typed OM preserves computed percentages and auto sizes instead of
+    /// resolving them to the used pixel sizes returned by getComputedStyle.
+    pub(super) fn typed_property_value(&self, cx: &mut JSContext, id: PropertyId) -> DOMString {
+        use style::properties::PropertyDeclarationId;
+        if self.is_computed_style()
+            && let CSSStyleOwner::Element(element) = &self.owner
+        {
+            if self.is_empty(cx.no_gc()) {
+                return DOMString::new();
+            }
+            if let Err(property) = id.as_shorthand()
+                && let Some(style) = element.style(cx)
+            {
+                let property = match property {
+                    PropertyDeclarationId::Longhand(longhand) => {
+                        PropertyDeclarationId::Longhand(longhand.to_physical(style.writing_mode))
+                    },
+                    custom => custom,
+                };
+                return style.computed_value_to_string(property).into();
+            }
+        }
+        self.get_property_value(cx, id)
+    }
+
     fn get_computed_style(&self, cx: &mut JSContext, property: PropertyId) -> DOMString {
         match self.owner {
             CSSStyleOwner::CSSRule(..) => {
@@ -558,29 +630,14 @@ enum PotentiallyParsedPropertyId {
 
 impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
     /// <https://dev.w3.org/csswg/cssom/#dom-cssstyledeclaration-length>
-    fn Length(&self, no_gc: &NoGC) -> u32 {
-        if self.is_empty(no_gc) {
-            return 0;
-        }
-
-        if self.is_computed_style() {
-            // Readonly style declarations are used for getComputedStyle.
-            // TODO: include custom properties whose computed value is not the guaranteed-invalid value.
-            return ENABLED_LONGHAND_PROPERTIES.len() as u32;
-        }
-        self.owner.with_block(|pdb| match pdb {
-            CSSPropertyDeclarationBlockRef::PropertyDeclarationBlock(pdb_inner) => {
-                pdb_inner.declarations().len() as u32
-            },
-            CSSPropertyDeclarationBlockRef::FontFaceRule(rule_inner) => {
-                rule_inner.descriptors.len() as u32
-            },
-        })
+    fn Length(&self, cx: &mut JSContext) -> u32 {
+        self.flush_computed_style(cx);
+        self.length_without_reflow(cx.no_gc())
     }
 
     /// <https://dev.w3.org/csswg/cssom/#dom-cssstyledeclaration-item>
-    fn Item(&self, no_gc: &NoGC, index: u32) -> DOMString {
-        self.IndexedGetter(no_gc, index).unwrap_or_default()
+    fn Item(&self, cx: &mut JSContext, index: u32) -> DOMString {
+        self.IndexedGetter(cx, index).unwrap_or_default()
     }
 
     /// <https://dev.w3.org/csswg/cssom/#dom-cssstyledeclaration-getpropertyvalue>
@@ -679,7 +736,8 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-item>
-    fn IndexedGetter(&self, no_gc: &NoGC, index: u32) -> Option<DOMString> {
+    fn IndexedGetter(&self, cx: &mut JSContext, index: u32) -> Option<DOMString> {
+        let no_gc = cx.no_gc();
         // > The item(index) method must return the property name of
         // > the CSS declaration at position index. If there is no indexth object
         // > in the collection, then the method must return the empty string.
@@ -688,9 +746,16 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
         }
         if self.is_computed_style() {
             // Readonly style declarations are used for getComputedStyle.
-            // TODO: include custom properties whose computed value is not the guaranteed-invalid value.
-            let longhand = ENABLED_LONGHAND_PROPERTIES.get(index as usize)?;
-            return Some(DOMString::from(longhand.name()));
+            if let Some(longhand) = ENABLED_LONGHAND_PROPERTIES.get(index as usize) {
+                return Some(DOMString::from(longhand.name()));
+            }
+            self.flush_computed_style(cx);
+            let mut names = self.computed_custom_names(cx.no_gc());
+            names.sort_unstable_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+            return names
+                .into_iter()
+                .nth(index as usize - ENABLED_LONGHAND_PROPERTIES.len())
+                .map(DOMString::from);
         }
         self.owner.with_block(|pdb| match pdb {
             CSSPropertyDeclarationBlockRef::PropertyDeclarationBlock(pdb_inner) => {

@@ -73,6 +73,8 @@ pub(crate) struct TransitionStyles {
 #[derive(Default, JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct ElementRareData {
+    pub(crate) computed_style_map: Option<Dom<crate::dom::types::StylePropertyMapReadOnly>>,
+    pub(crate) inline_style_map: Option<Dom<crate::dom::types::StylePropertyMap>>,
     /// CSS-generated objects stay stable across queries, including canceled playback.
     pub(crate) css_animations: Vec<Dom<crate::dom::animation::Animation>>,
     /// Relevant animations can include empty effects or effects still in their delay.

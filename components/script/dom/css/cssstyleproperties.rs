@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
-use js::context::{JSContext, NoGC};
+use js::context::JSContext;
 use script_bindings::reflector::reflect_dom_object;
 use style::properties::{LonghandId, PropertyId, ShorthandId};
 use style::selector_parser::PseudoElement;
@@ -87,12 +87,12 @@ impl CSSStylePropertiesMethods<crate::DomTypeHolder> for CSSStyleProperties {
         )
     }
 
-    fn IndexedGetter(&self, no_gc: &NoGC, index: u32) -> Option<DOMString> {
-        self.style_declaration.IndexedGetter(no_gc, index)
+    fn IndexedGetter(&self, cx: &mut JSContext, index: u32) -> Option<DOMString> {
+        self.style_declaration.IndexedGetter(cx, index)
     }
 
     fn Length(&self, cx: &JSContext) -> u32 {
-        self.style_declaration.Length(cx.no_gc())
+        self.style_declaration.length_without_reflow(cx.no_gc())
     }
 
     // https://drafts.csswg.org/cssom/#dom-cssstyleproperties-camel-cased-attribute

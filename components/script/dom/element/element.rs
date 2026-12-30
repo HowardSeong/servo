@@ -1347,6 +1347,23 @@ impl Element {
         document.finish_handle_scroll_event(self.upcast());
     }
 
+    pub(crate) fn inline_style_map(
+        &self,
+        cx: &mut JSContext,
+        declaration: &crate::dom::types::CSSStyleDeclaration,
+    ) -> DomRoot<crate::dom::types::StylePropertyMap> {
+        if let Some(map) = self
+            .rare_data()
+            .as_ref()
+            .and_then(|data| data.inline_style_map.as_ref())
+        {
+            return map.as_rooted();
+        }
+        let map = crate::dom::types::StylePropertyMap::new(cx, &self.owner_window(), declaration);
+        self.ensure_rare_data(cx.no_gc()).inline_style_map = Some(Dom::from_ref(&*map));
+        map
+    }
+
     pub(crate) fn style(&self, cx: &mut JSContext) -> Option<ServoArc<ComputedValues>> {
         self.owner_window().layout_reflow(cx, QueryMsg::StyleQuery);
         self.style_without_reflow()
@@ -5630,6 +5647,28 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             return part;
         };
         part
+    }
+
+    fn ComputedStyleMap(
+        &self,
+        cx: &mut JSContext,
+    ) -> DomRoot<crate::dom::types::StylePropertyMapReadOnly> {
+        if let Some(map) = self
+            .rare_data()
+            .as_ref()
+            .and_then(|data| data.computed_style_map.as_ref())
+        {
+            return map.as_rooted();
+        }
+        let window = self.owner_window();
+        let declaration = window.GetComputedStyle(cx, self, None);
+        let map = crate::dom::types::StylePropertyMapReadOnly::computed(
+            cx,
+            &window,
+            declaration.upcast(),
+        );
+        self.ensure_rare_data(cx.no_gc()).computed_style_map = Some(Dom::from_ref(&*map));
+        map
     }
 
     fn GetAnimations(

@@ -475,10 +475,10 @@ impl CSSPositionTryDescriptorsMethods<crate::DomTypeHolder> for CSSPositionTryDe
     );
 
     fn Length(&self, cx: &JSContext) -> u32 {
-        self.style_declaration.Length(cx.no_gc())
+        self.style_declaration.length_without_reflow(cx.no_gc())
     }
 
     fn IndexedGetter(&self, cx: &mut JSContext, index: u32) -> Option<DOMString> {
-        self.style_declaration.IndexedGetter(cx.no_gc(), index)
+        self.style_declaration.IndexedGetter(cx, index)
     }
 }

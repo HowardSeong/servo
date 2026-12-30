@@ -1202,6 +1202,15 @@ impl HTMLElement {
 }
 
 impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
+    fn AttributeStyleMap(
+        &self,
+        cx: &mut JSContext,
+    ) -> DomRoot<crate::dom::types::StylePropertyMap> {
+        let declaration = self.Style(cx);
+        self.upcast::<Element>()
+            .inline_style_map(cx, declaration.upcast())
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#the-style-attribute>
     fn Style(&self, cx: &mut JSContext) -> DomRoot<CSSStyleProperties> {
         self.style_decl.or_init(|| {
