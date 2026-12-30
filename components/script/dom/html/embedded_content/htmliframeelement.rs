@@ -46,6 +46,7 @@ use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element, reflect_referrer_policy_attribute};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::html::htmlelement::HTMLElement;
+use crate::dom::html::htmlobjectelement::HTMLObjectElement;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{BindContext, Node, NodeDamage, NodeTraits, UnbindContext};
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
@@ -766,6 +767,11 @@ impl HTMLIFrameElement {
         }
 
         self.pipeline_id.set(Some(new_pipeline_id));
+        // An object's private frame has no independent layout box. Invalidate
+        // the host so its display list stops referring to the blank pipeline.
+        if let Some(object) = self.object_owner() {
+            object.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
+        }
 
         // Only terminate the load blocker if the pipeline id was updated due to a traversal.
         // The load blocker will be terminated for a navigation in iframe_load_event_steps.
@@ -899,6 +905,11 @@ impl HTMLIFrameElement {
         }
     }
 
+    fn object_owner(&self) -> Option<DomRoot<HTMLObjectElement>> {
+        use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRoot_Binding::ShadowRootMethods;
+        DomRoot::downcast::<HTMLObjectElement>(self.containing_shadow_root()?.Host())
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#iframe-load-event-steps>
     pub(crate) fn run_iframe_load_event_steps(&self, cx: &mut JSContext) {
         // TODO 1. Assert: element's content navigable is not null.
@@ -920,8 +931,11 @@ impl HTMLIFrameElement {
         // Step 4. If element's pending resource-timing start time is not null, then:
         // TODO
 
-        // Step 6. Fire an event named load at element.
-        self.upcast::<EventTarget>().fire_event(cx, atom!("load"));
+        if let Some(object) = self.object_owner() {
+            object.upcast::<EventTarget>().fire_event(cx, atom!("load"));
+        } else {
+            self.upcast::<EventTarget>().fire_event(cx, atom!("load"));
+        }
 
         let blocker = &self.load_blocker;
         LoadBlocker::terminate(cx, blocker);

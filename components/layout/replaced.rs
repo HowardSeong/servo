@@ -201,6 +201,27 @@ impl ReplacedContents {
                     ReplacedContentKind::Canvas(canvas_info),
                     NaturalSizes::from_natural_size_in_dots(natural_size_in_dots),
                 )
+            } else if node.is_root_of_user_agent_widget()
+                && node.as_html_element().is_some_and(|e| e.local_name() == &local_name!("object"))
+                && let Some(frame) = node.flat_tree_children().next()
+                && let Some(info) = frame.as_iframe()
+                && let Some(element) = frame.as_element()
+            {
+                // The private frame owns the navigable, but the object owns
+                // the replaced CSS box, including its size and hit target.
+                let dimension = |name| element.attribute_as_str(&web_atoms::ns!(), &name)
+                    .and_then(|v| v.parse::<f32>().ok());
+                let width = dimension(local_name!("width"));
+                let height = dimension(local_name!("height"));
+                let size = match (width, height) {
+                    (Some(w), Some(h)) => NaturalSizes::from_width_and_height(w, h),
+                    _ => NaturalSizes {
+                        width: width.map(Au::from_f32_px),
+                        height: height.map(Au::from_f32_px),
+                        ratio: None,
+                    },
+                };
+                (ReplacedContentKind::IFrame(info), size)
             } else if let Some(iframe_info) = node.as_iframe() {
                 (
                     ReplacedContentKind::IFrame(iframe_info),

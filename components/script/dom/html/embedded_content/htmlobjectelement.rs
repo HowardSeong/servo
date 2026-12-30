@@ -98,17 +98,85 @@ impl HTMLObjectElement {
 }
 
 impl HTMLObjectElement {
-    fn invalidate_resource(&self) {
+    fn invalidate_resource(&self, cx: &mut JSContext) {
         self.generation.set(self.generation.get().wrapping_add(1));
         self.svg_document.set(None);
         if let Some(mut controller) = self.controller.take() {
             controller.abort();
         }
+        if let Some(root) = self.upcast::<Element>().shadow_root() {
+            // Expose the original fallback children while the next resource loads.
+            let slot = self.create_internal_element(cx, local_name!("slot"));
+            Node::replace_all(cx, Some(slot.upcast()), root.upcast());
+        }
     }
 
-    // Initial support is limited to inactive same-origin SVG documents.
+    fn create_internal_element(&self, cx: &mut JSContext, name: LocalName) -> DomRoot<Element> {
+        use crate::dom::element::{CustomElementCreationMode, ElementCreator};
+        Element::create(
+            cx,
+            html5ever::QualName::new(None, ns!(html), name),
+            None,
+            &self.owner_document(),
+            ElementCreator::ScriptCreated,
+            CustomElementCreationMode::Asynchronous,
+            None,
+        )
+    }
+
+    // Keep data documents in their own opaque origin. Never expose a parsed
+    // copy owned by the embedding document through contentDocument.
+    fn display_svg_data(&self, cx: &mut JSContext, url: &ServoUrl, payload: &[u8]) -> Option<()> {
+        use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::{
+            ShadowRootMode, SlotAssignmentMode,
+        };
+        use crate::dom::shadowroot::IsUserAgentWidget;
+        let xml = resvg::usvg::roxmltree::Document::parse(str::from_utf8(payload).ok()?).ok()?;
+        let svg = xml.root_element();
+        if !svg.has_tag_name(("http://www.w3.org/2000/svg", "svg")) {
+            return None;
+        }
+        let host = self.upcast::<Element>();
+        let frame = self.create_internal_element(cx, local_name!("iframe"));
+        for name in [local_name!("width"), local_name!("height")] {
+            let dimension = svg.attribute(&*name).and_then(|raw| {
+                let raw = raw.trim();
+                let value = raw.strip_suffix("px").unwrap_or(raw).parse::<f32>().ok()?;
+                (value.is_finite() && value >= 0.).then(|| value.to_string())
+            });
+            if let Some(value) = dimension {
+                frame.set_attribute(cx, &name, AttrValue::from_dimension(value));
+            }
+        }
+        frame.set_attribute(
+            cx,
+            &local_name!("src"),
+            AttrValue::String(url.as_str().into()),
+        );
+        let root = match host.shadow_root() {
+            Some(root) => root,
+            None => {
+                let root = host
+                    .attach_shadow(
+                        cx,
+                        IsUserAgentWidget::Yes,
+                        ShadowRootMode::Closed,
+                        false,
+                        false,
+                        false,
+                        SlotAssignmentMode::Named,
+                    )
+                    .ok()?;
+                root.upcast::<Node>().mark_in_ua_widget();
+                root
+            },
+        };
+        Node::replace_all(cx, Some(frame.upcast()), root.upcast());
+        Some(())
+    }
+
     fn process_data_url(&self, cx: &mut JSContext) {
-        self.invalidate_resource();
+        self.invalidate_resource(cx);
         if !self
             .upcast::<Node>()
             .is_connected_with_browsing_context(cx.no_gc())
@@ -131,7 +199,14 @@ impl HTMLObjectElement {
         let Ok(url) = document.base_url().join(&data) else {
             return;
         };
-        if !matches!(url.scheme(), "http" | "https")
+        if url.scheme() == "data" {
+            let Ok(data) = data_url::DataUrl::process(url.as_str()) else {
+                return;
+            };
+            if !data.mime_type().matches("image", "svg+xml") {
+                return;
+            }
+        } else if !matches!(url.scheme(), "http" | "https")
             || document.origin().immutable() != &url.origin()
         {
             return;
@@ -188,7 +263,8 @@ impl FetchResponseListener for ObjectDocumentListener {
         let mime: mime::Mime = content_type.into_inner().into();
         if metadata.status.is_success()
             && mime.essence_str() == "image/svg+xml"
-            && self.url.origin() == metadata.final_url.origin()
+            && (self.url.origin() == metadata.final_url.origin()
+                || (self.url.scheme() == "data" && self.url == metadata.final_url))
         {
             self.svg_url = Some(metadata.final_url.clone());
         }
@@ -221,6 +297,21 @@ impl FetchResponseListener for ObjectDocumentListener {
         }
         element.controller.take();
         let document = element.owner_document();
+        if self.url.scheme() == "data" {
+            // Successful child navigations dispatch load after parsing. The
+            // data URL must never enter the same-origin document path below.
+            if status.is_err()
+                || self.svg_url.is_none()
+                || element
+                    .display_svg_data(cx, &self.url, &self.payload)
+                    .is_none()
+            {
+                element
+                    .upcast::<EventTarget>()
+                    .fire_event(cx, atom!("error"));
+            }
+            return;
+        }
         let svg = self
             .svg_url
             .filter(|url| {
@@ -392,7 +483,7 @@ impl VirtualMethods for HTMLObjectElement {
     }
 
     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
-        self.invalidate_resource();
+        self.invalidate_resource(cx);
         self.super_type().unwrap().unbind_from_tree(cx, context);
     }
 
