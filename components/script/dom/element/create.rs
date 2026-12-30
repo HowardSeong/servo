@@ -209,6 +209,14 @@ fn create_html_element(
 ) -> DomRoot<Element> {
     assert_eq!(name.ns, ns!(html));
 
+    // Without an "is" value only autonomous custom elements can match.
+    // Ordinary elements also need no registry for the state in step 5.3.
+    if is.is_none() && !is_valid_custom_element_name(&name.local) {
+        let result = create_native_html_element(cx, name, prefix, document, creator, proto);
+        result.set_initial_custom_element_state_to_uncustomized();
+        return result;
+    }
+
     // Step 2. If registry is "default", then set registry
     // to the result of looking up a custom element registry given document.
     // TODO: We don't pass in any other value than "default" atm
@@ -319,26 +327,13 @@ fn create_html_element(
     // namespace set to namespace, namespace prefix set to prefix, local name set to localName,
     // custom element state set to "uncustomized", custom element definition set to null,
     // is value set to is, and node document set to document.
-    let result = create_native_html_element(cx, name.clone(), prefix, document, creator, proto);
-    // Step 5.3. If namespace is the HTML namespace, and either localName is a valid custom element name or
-    // is is non-null, then set result’s custom element state to "undefined".
-    match is {
-        Some(is) => {
-            result.set_is(is, cx.no_gc());
-            result.set_custom_element_state(CustomElementState::Undefined, cx.no_gc());
-            result.set_custom_element_registry(registry.as_deref(), cx.no_gc());
-        },
-        None => {
-            if is_valid_custom_element_name(&name.local) {
-                result.set_custom_element_state(CustomElementState::Undefined, cx.no_gc());
-                result.set_custom_element_registry(registry.as_deref(), cx.no_gc());
-            } else {
-                // Note: This is a performance optimization. See the doc comment of the method for
-                // more information.
-                result.set_initial_custom_element_state_to_uncustomized();
-            }
-        },
-    };
+    let result = create_native_html_element(cx, name, prefix, document, creator, proto);
+    // Step 5.3. Only valid custom names or a non-null "is" reach this point.
+    if let Some(is) = is {
+        result.set_is(is, cx.no_gc());
+    }
+    result.set_custom_element_state(CustomElementState::Undefined, cx.no_gc());
+    result.set_custom_element_registry(registry.as_deref(), cx.no_gc());
 
     // Step 6. Return result.
     result

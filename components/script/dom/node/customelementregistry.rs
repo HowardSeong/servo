@@ -1609,10 +1609,10 @@ pub(crate) fn is_valid_custom_element_name(name: &str) -> bool {
     // - name does not contain any ASCII upper alphas;
     // - name contains a U+002D (-); and
     // - name is not one of the following: [see list below]
-    is_valid_element_local_name(name) &&
+    name.contains('-') &&
+        is_valid_element_local_name(name) &&
         name.starts_with(|c: char| c.is_ascii_lowercase()) &&
         !name.contains(|c: char| c.is_ascii_uppercase()) &&
-        name.contains('-') &&
         !matches!(
             name,
             "annotation-xml" |
