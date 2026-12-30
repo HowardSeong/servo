@@ -4954,7 +4954,7 @@ impl ScriptThread {
         let cx = &mut realm.current_realm();
 
         #[cfg(feature = "v8-native")]
-        if script == "/* rook-v8-fixture-v1 */" {
+        if script == "/* rook-v8-fixture-v2 */" {
             let value = crate::v8_native::run(cx, &window.Document());
             let _ = self.senders.pipeline_to_constellation_sender.send((
                 webview_id,
