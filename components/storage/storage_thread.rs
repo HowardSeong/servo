@@ -60,11 +60,12 @@ fn new_storage_thread_group(
         StorageThreadType::Private => None,
     };
     let web_storage: GenericSender<WebStorageThreadMsg> = WebStorageThreadFactory::new(
-        storage_dir,
+        storage_dir.clone(),
         mem_profiler_chan,
         format!("storage-reporter-{label}"),
     );
-    let cache_storage: CacheStorageThreadHandle = CacheStorageThreadFactory::new();
+    let cache_storage: CacheStorageThreadHandle =
+        CacheStorageThreadFactory::with_directory(storage_dir);
 
     StorageThreads::new(
         client_storage.into(),

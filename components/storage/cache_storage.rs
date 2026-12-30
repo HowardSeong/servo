@@ -27,10 +27,12 @@ use storage_traits::cache_storage::{
 use storage_traits::client_storage::StorageProxyMap;
 use url::Position;
 
+mod disk;
+
 trait CacheStorageEngine {
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-match>
     fn match_cache(
-        &self,
+        &mut self,
         origin: &ImmutableOrigin,
         cache_name: Option<&CacheName>,
         request: &RequestBuilder,
@@ -73,8 +75,16 @@ trait CacheStorageEngine {
 
 /// <https://w3c.github.io/ServiceWorker/#dfn-request-response-list>
 struct RequestResponseList {
+    loaded: bool,
+    key: Option<i64>,
     /// A list of tuples consisting of a request (a request) and a response (a response)
-    list: Vec<(RequestBuilder, CachedResponse)>,
+    list: Vec<CacheEntry>,
+}
+
+#[derive(Clone)]
+struct CacheEntry {
+    key: Option<i64>,
+    pair: Arc<(RequestBuilder, CachedResponse)>,
 }
 
 /// <https://w3c.github.io/ServiceWorker/#request-matches-cached-item-algorithm>
@@ -128,6 +138,22 @@ fn request_matches_cached_item(
 }
 
 impl RequestResponseList {
+    // Opening a profile restores names only. Read a cache on first use, before
+    // handing out handles, so an unrelated damaged record cannot block startup.
+    fn ensure_loaded(&mut self, store: Option<&disk::Store>) -> Result<(), CacheMatchError> {
+        if !self.loaded {
+            let Some((store, key)) = store.zip(self.key) else {
+                return Err(CacheMatchError::Storage("Missing cache storage".into()));
+            };
+            self.list = store.read(key).map_err(|error| {
+                error!("Failed to read cache: {error}");
+                CacheMatchError::Storage("Cache Storage read failed".into())
+            })?;
+            self.loaded = true;
+        }
+        Ok(())
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#query-cache-algorithm>
     fn query_cache<'a>(
         &'a self,
@@ -137,9 +163,8 @@ impl RequestResponseList {
         // Step 3: If the optional argument targetStorage is omitted, set storage to the
         // relevant request response list.
         // Step 5: For each requestResponse of storage:
-        self.list
-            .iter()
-            .filter(move |(cached_request, cached_response)| {
+        self.list.iter().map(|entry| entry.pair.as_ref()).filter(
+            move |(cached_request, cached_response)| {
                 // Step 5.3: If Request Matches Cached Item with requestQuery, cachedRequest,
                 // cachedResponse, and options returns true, then:
                 request.is_none_or(|query| {
@@ -210,7 +235,8 @@ impl RequestResponseList {
         // Step 4.2.5.1: Set requestResponses to the result of running Query Cache with
         // operation’s request and operation’s options.
         // Step 4.2.5.2.1: Remove the item whose value matches requestResponse from cache.
-        self.list.retain(|(cached_request, cached_response)| {
+        self.list.retain(|entry| {
+            let (cached_request, cached_response) = entry.pair.as_ref();
             !request_matches_cached_item(
                 request,
                 cached_request,
@@ -238,7 +264,10 @@ impl RequestResponseList {
         // Step 4.2.6.7.1: Remove the item whose value matches requestResponse from cache.
         self.remove_matching(&request, &CacheQueryOptions::default());
         // Step 4.2.6.8: Append operation’s request/operation’s response to cache.
-        self.list.push((request, response));
+        self.list.push(CacheEntry {
+            key: None,
+            pair: Arc::new((request, response)),
+        });
     }
 
     /// <https://w3c.github.io/ServiceWorker/#batch-cache-operations-algorithm>
@@ -269,8 +298,19 @@ impl RequestResponseList {
     }
 
     /// Applies the operation to this list and sends the result back to script.
-    fn run(&mut self, operation: CacheOperation) {
-        let (callback, response) = match operation {
+    fn run(&mut self, operation: CacheOperation, store: Option<&mut disk::Store>) {
+        let mutation = matches!(
+            &operation,
+            CacheOperation::AddAll { .. }
+                | CacheOperation::Put { .. }
+                | CacheOperation::Delete { .. }
+        );
+        let pending = self
+            .key
+            .zip(store)
+            .filter(|_| mutation)
+            .map(|(key, store)| (key, store, self.list.clone()));
+        let (callback, mut response) = match operation {
             CacheOperation::Match {
                 mode,
                 request,
@@ -332,6 +372,25 @@ impl RequestResponseList {
                 (callback, CacheOperationResponse::DeleteResult(Ok(deleted)))
             },
         };
+        if let Some((key, store, previous)) = pending
+            && let Err(error) = store.commit(key, &previous, &mut self.list)
+        {
+            self.list = previous;
+            error!("Failed to commit cache entries: {error}");
+            let message = "Cache Storage write failed".to_string();
+            response = match response {
+                CacheOperationResponse::AddAllResult(_) => {
+                    CacheOperationResponse::AddAllResult(Err(CacheBatchError::Internal(message)))
+                },
+                CacheOperationResponse::DeleteResult(_) => {
+                    CacheOperationResponse::DeleteResult(Err(message))
+                },
+                CacheOperationResponse::PutResult(_) => {
+                    CacheOperationResponse::PutResult(Err(message))
+                },
+                other => other,
+            };
+        }
         if callback.send(response).is_err() {
             error!("Failed to send Cache operation response to script.");
         }
@@ -430,7 +489,9 @@ fn cache_database_name(cache_name: &[u16]) -> String {
     name
 }
 
-pub struct MemCacheStorageEngine {
+struct StorageEngine {
+    store: Option<disk::Store>,
+    unavailable: bool,
     /// “A name to cache map is an ordered map”
     /// <https://w3c.github.io/ServiceWorker/#dfn-name-to-cache-map>
     caches_by_origin: HashMap<ImmutableOrigin, IndexMap<CacheName, Arc<CacheReference>>>,
@@ -439,12 +500,12 @@ pub struct MemCacheStorageEngine {
     events: Sender<CacheEvent>,
 }
 
-impl CacheStorageEngine for MemCacheStorageEngine {
+impl CacheStorageEngine for StorageEngine {
     type Error = ();
 
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-match>
     fn match_cache(
-        &self,
+        &mut self,
         origin: &ImmutableOrigin,
         cache_name: Option<&CacheName>,
         request: &RequestBuilder,
@@ -452,6 +513,9 @@ impl CacheStorageEngine for MemCacheStorageEngine {
         client_origin: ImmutableOrigin,
         client: &RequestClient,
     ) -> Result<Vec<CachedResponse>, CacheMatchError> {
+        if self.unavailable {
+            return Err(CacheMatchError::Storage("Cache Storage unavailable".into()));
+        }
         let Some(names) = self.caches_by_origin.get(origin) else {
             return Ok(Vec::new());
         };
@@ -461,7 +525,12 @@ impl CacheStorageEngine for MemCacheStorageEngine {
             if cache_name.is_some_and(|requested| requested != name) {
                 continue;
             }
-            let responses = self.caches[&reference.id].match_all(
+            let cache = self
+                .caches
+                .get_mut(&reference.id)
+                .ok_or_else(|| CacheMatchError::Storage("Missing cache".into()))?;
+            cache.ensure_loaded(self.store.as_ref())?;
+            let responses = cache.match_all(
                 CacheMatchMode::First,
                 Some(request),
                 options,
@@ -480,7 +549,7 @@ impl CacheStorageEngine for MemCacheStorageEngine {
         match event {
             CacheEvent::Operation(id, ref mut operation) => {
                 if let Some(cache) = self.caches.get_mut(&id) {
-                    cache.run(operation.take().unwrap());
+                    cache.run(operation.take().unwrap(), self.store.as_mut());
                 }
             },
             CacheEvent::Released(id) => {
@@ -516,6 +585,9 @@ impl CacheStorageEngine for MemCacheStorageEngine {
     ) -> Result<CacheHandle, CacheStorageError<Self::Error>> {
         // Step 2.1: For each key → value of the relevant name to cache map:
         // Step 2.1.1: If cacheName matches key, then:
+        if self.unavailable || matches!(origin, ImmutableOrigin::Opaque(_)) {
+            return Err(CacheStorageError::Internal(()));
+        }
         if let Some(cache) = self
             .caches_by_origin
             .get(&origin)
@@ -524,6 +596,11 @@ impl CacheStorageEngine for MemCacheStorageEngine {
             // Step 2.1.1.1: Resolve promise with a new Cache object that represents value.
             // Note: promise resolved in script.
             // Step 2.1.1.2: Abort these steps.
+            self.caches
+                .get_mut(&cache.id)
+                .ok_or(CacheStorageError::Internal(()))?
+                .ensure_loaded(self.store.as_ref())
+                .map_err(|_| CacheStorageError::Internal(()))?;
             return cache.handle();
         }
 
@@ -535,7 +612,6 @@ impl CacheStorageEngine for MemCacheStorageEngine {
             events: self.events.clone(),
         });
         let handle = cache.handle()?;
-        let list = RequestResponseList { list: Vec::new() };
 
         // Step 2.3: Set the relevant name to cache map[cacheName] to cache.
         // If this cache write operation failed due to exceeding the granted quota limit,
@@ -551,7 +627,23 @@ impl CacheStorageEngine for MemCacheStorageEngine {
         if response.is_err() {
             return Err(CacheStorageError::Internal(()));
         }
-        self.caches.insert(id, list);
+        let key = self
+            .store
+            .as_ref()
+            .map(|store| store.create(&origin, &cache_name))
+            .transpose()
+            .map_err(|error| {
+                error!("Failed to create cache: {error}");
+                CacheStorageError::Internal(())
+            })?;
+        self.caches.insert(
+            id,
+            RequestResponseList {
+                key,
+                loaded: true,
+                list: Vec::new(),
+            },
+        );
         self.caches_by_origin
             .entry(origin)
             .or_default()
@@ -595,38 +687,51 @@ impl CacheStorageEngine for MemCacheStorageEngine {
 
         // Step 2.3: Run the following substeps in parallel:
         // Step 2.3.1: Remove the relevant name to cache map[cacheName].
-        let has = caches.shift_remove(cache_name).is_some();
+        let Some(reference) = caches.get(cache_name) else {
+            return Ok(false);
+        };
+        let cache = self
+            .caches
+            .get_mut(&reference.id)
+            .ok_or(CacheStorageError::Internal(()))?;
+        proxy
+            .handle
+            .delete_database(proxy.bottle_id, cache_database_name(cache_name))
+            .recv()
+            .map_err(|_| CacheStorageError::Internal(()))?
+            .map_err(|_| CacheStorageError::Internal(()))?;
+        if let (Some(store), Some(key)) = (&self.store, cache.key) {
+            store.delete(key).map_err(|error| {
+                error!("Failed to delete cache: {error}");
+                CacheStorageError::Internal(())
+            })?;
+            // Handles that outlive deletion must never update a reused name.
+            cache.key = None;
+        }
+        caches.shift_remove(cache_name);
         if caches.is_empty() {
             self.caches_by_origin.remove(&origin);
         }
 
-        if has {
-            let Ok(response) = proxy
-                .handle
-                .delete_database(proxy.bottle_id, cache_database_name(cache_name))
-                .recv()
-            else {
-                return Err(CacheStorageError::Internal(()));
-            };
-            if response.is_err() {
-                return Err(CacheStorageError::Internal(()));
-            }
-        }
-
         // Step 2.3.2: Resolve cacheJobPromise with true.
         // Note: promise resolved in script.
-        Ok(has)
+        Ok(true)
     }
 }
 
 pub trait CacheStorageThreadFactory {
-    fn new() -> Self;
+    fn new() -> Self
+    where
+        Self: Sized,
+    {
+        Self::with_directory(None)
+    }
+    fn with_directory(directory: Option<std::path::PathBuf>) -> Self;
 }
 
 impl CacheStorageThreadFactory for CacheStorageThreadHandle {
     /// <https://html.spec.whatwg.org/multipage/#starting-a-new-parallel-queue>
-    fn new() -> CacheStorageThreadHandle {
-        // Current memory-only implementation needs no tempdir or config dir.
+    fn with_directory(directory: Option<std::path::PathBuf>) -> CacheStorageThreadHandle {
         let (generic_sender, generic_receiver) = generic_channel::channel().unwrap();
         let sender_clone = generic_sender.clone();
         // Step 1: Let parallelQueue be a new parallel queue.
@@ -635,12 +740,25 @@ impl CacheStorageThreadFactory for CacheStorageThreadHandle {
         thread::Builder::new()
             .name("CacheStorageThread".to_owned())
             .spawn(move || {
-                let engine = MemCacheStorageEngine {
+                let mut engine = StorageEngine {
+                    store: None,
+                    unavailable: false,
                     caches_by_origin: Default::default(),
                     caches: HashMap::new(),
                     next_cache_id: 0,
                     events: events_sender,
                 };
+                if let Some(path) = directory {
+                    match disk::Store::open(&path, &mut engine) {
+                        Ok(store) => engine.store = Some(store),
+                        Err(error) => {
+                            error!("Failed to open cache storage: {error}");
+                            engine.unavailable = true;
+                            engine.caches_by_origin.clear();
+                            engine.caches.clear();
+                        },
+                    }
+                }
                 let mut cache_storage_thread = CacheStorageThread::new(
                     sender_clone,
                     generic_receiver,
