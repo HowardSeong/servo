@@ -417,6 +417,14 @@ impl Node {
         }
     }
 
+    // Only for newly-created inert nodes in a private parser fragment. There
+    // are no observers, live ranges, slots or custom element callbacks yet.
+    pub(crate) fn append_inert_parser_child(&self, cx: &mut JSContext, child: &Node) {
+        debug_assert!(!self.is_connected() && !self.is_in_a_shadow_tree());
+        debug_assert!(!child.has_parent() && child.children_count() == 0);
+        self.add_child(cx, MoveOrInsert::Insert, child, None);
+    }
+
     /// Clean up flags and runs steps 11-14 of remove a node.
     /// <https://dom.spec.whatwg.org/#concept-node-remove>
     pub(crate) fn complete_remove_subtree(

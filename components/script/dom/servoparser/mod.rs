@@ -108,6 +108,7 @@ mod async_html;
 pub(crate) mod encoding;
 pub(crate) mod html;
 mod prefetch;
+pub(crate) mod simple_fragment;
 mod xml;
 pub(crate) mod xml_serialization;
 

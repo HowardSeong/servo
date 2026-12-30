@@ -3370,7 +3370,6 @@ impl Element {
     ) -> Fallible<DomRoot<DocumentFragment>> {
         // Steps 1-2.
         // TODO(#11995): XML case.
-        let new_children = ServoParser::parse_html_fragment(cx, self, markup, false);
         // Step 3.
         // See https://github.com/w3c/DOM-Parsing/issues/61.
         let context_document = {
@@ -3380,11 +3379,20 @@ impl Element {
                 self.owner_document()
             }
         };
-        let fragment = DocumentFragment::new(cx, &context_document);
-        // Step 4.
-        for child in new_children {
-            fragment.upcast::<Node>().AppendChild(cx, &child).unwrap();
-        }
+        let simple = crate::dom::servoparser::simple_fragment::parse(
+            cx, self, &context_document, &markup.str(),
+        );
+        let fragment = if let Some(fragment) = simple {
+            fragment
+        } else {
+            let new_children = ServoParser::parse_html_fragment(cx, self, markup, false);
+            let fragment = DocumentFragment::new(cx, &context_document);
+            // Step 4.
+            for child in new_children {
+                fragment.upcast::<Node>().AppendChild(cx, &child).unwrap();
+            }
+            fragment
+        };
 
         // Ad-hoc workaround for applying the sanitizer config and run scripts option.
         // FIXME: Implement the new spec for fragment parsing
