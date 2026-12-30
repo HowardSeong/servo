@@ -1777,7 +1777,15 @@ impl Painter {
         }
     }
 
-    pub(crate) fn webviews_needing_repaint(&self) -> Vec<WebViewId> {
+    pub(crate) fn webviews_needing_repaint(&mut self) -> Vec<WebViewId> {
+        // A display-link tick can arrive without a new display list. Advance
+        // callbacks without requesting a redundant WebRender composite.
+        if self.needs_repaint.get().is_empty() &&
+            self.refresh_driver.frame_ready() &&
+            self.rendering_context.refresh_driver().is_some()
+        {
+            self.refresh_driver.clone().notify_will_paint(self);
+        }
         if self.needs_repaint() {
             self.webview_renderers
                 .values()

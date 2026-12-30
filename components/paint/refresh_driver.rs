@@ -51,6 +51,11 @@ impl BaseRefreshDriver {
         }
     }
 
+    /// A frame was requested and its callback has already woken the embedder.
+    pub(crate) fn frame_ready(&self) -> bool {
+        !self.waiting_for_frame.load(Ordering::Relaxed) && !self.observers.borrow().is_empty()
+    }
+
     pub(crate) fn add_observer(&self, observer: Rc<dyn RefreshDriverObserver>) {
         let mut observers = self.observers.borrow_mut();
         observers.push(observer);
