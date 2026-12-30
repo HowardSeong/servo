@@ -18,6 +18,13 @@ use super::clipboarditem::Representation;
 use crate::dom::bindings::codegen::Bindings::ClipboardBinding::{
     ClipboardMethods, PresentationStyle,
 };
+use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
+    DocumentMethods, DocumentVisibilityState,
+};
+use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::{
+    PermissionName, PermissionState,
+};
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::refcounted::TrustedPromise;
 use crate::dom::bindings::reflector::DomGlobal;
@@ -26,6 +33,7 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::blob::Blob;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::permissions::{descriptor_permission_state, request_permission_to_use};
 use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
 use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::dom::window::Window;
@@ -96,6 +104,16 @@ impl Clipboard {
     }
 }
 
+// Embedded documents need an explicit delegation policy before they can
+// access the system clipboard. Never grant reads on activation alone.
+fn active_clipboard_window(window: &Window) -> bool {
+    let document = window.Document();
+    window.is_top_level()
+        && document.is_fully_active()
+        && document.HasFocus()
+        && document.VisibilityState() == DocumentVisibilityState::Visible
+}
+
 impl ClipboardMethods<crate::DomTypeHolder> for Clipboard {
     /// <https://w3c.github.io/clipboard-apis/#dom-clipboard-readtext>
     fn ReadText(&self, realm: &mut CurrentRealm) -> RootedPromise {
@@ -107,14 +125,19 @@ impl ClipboardMethods<crate::DomTypeHolder> for Clipboard {
 
         // Step 3 Run the following steps in parallel:
 
-        // TODO Step 3.1 Let r be the result of running check clipboard read permission.
-        // Step 3.2 If r is false, then:
-        // Step 3.2.1 Queue a global task on the permission task source, given realm’s global object,
-        // to reject p with "NotAllowedError" DOMException in realm.
-        // Step 3.2.2 Abort these steps.
+        let window = global.as_window();
+        if !active_clipboard_window(window) || !window.has_transient_activation() {
+            p.reject_error(realm, Error::NotAllowed(None));
+            return p;
+        }
+        if request_permission_to_use(PermissionName::Clipboard_read, &global)
+            != PermissionState::Granted
+        {
+            p.reject_error(realm, Error::NotAllowed(None));
+            return p;
+        }
 
         // Step 3.3 Let data be a copy of the system clipboard data.
-        let window = global.as_window();
         let callback = callback_promise(&p, self, global.task_manager().clipboard_task_source());
         window.send_to_embedder(EmbedderMsg::GetClipboardText(window.webview_id(), callback));
 
@@ -134,12 +157,16 @@ impl ClipboardMethods<crate::DomTypeHolder> for Clipboard {
 
         // Step 3 Run the following steps in parallel:
 
-        // TODO write permission could be removed from spec
-        // Step 3.1 Let r be the result of running check clipboard write permission.
-        // Step 3.2 If r is false, then:
-        // Step 3.2.1 Queue a global task on the permission task source, given realm’s global object,
-        // to reject p with "NotAllowedError" DOMException in realm.
-        // Step 3.2.2 Abort these steps.
+        let window = global.as_window();
+        if !active_clipboard_window(window)
+            || !window.has_transient_activation()
+            || descriptor_permission_state(PermissionName::Clipboard_write, Some(&global))
+                == PermissionState::Denied
+        {
+            p.reject_error(realm, Error::NotAllowed(None));
+            return p;
+        }
+        window.consume_user_activation();
 
         let trusted_promise = TrustedPromise::from(&p);
         let bytes = Vec::from(data);
@@ -150,6 +177,11 @@ impl ClipboardMethods<crate::DomTypeHolder> for Clipboard {
             task!(write_to_system_clipboard: move |cx| {
                 let promise = trusted_promise.root(cx);
                 let global = promise.global();
+
+                if !active_clipboard_window(global.as_window()) {
+                    promise.reject_error(cx, Error::NotAllowed(None));
+                    return;
+                }
 
                 // Step 3.3.1 Let itemList be an empty sequence<Blob>.
                 let mut item_list = Vec::new();
@@ -189,7 +221,14 @@ impl RoutedPromiseListener<crate::DomTypeHolder, Result<String, String>> for Cli
         promise: &RootedPromise,
     ) {
         let global = self.global();
-        let text = response.unwrap_or_default();
+        let Ok(text) = response else {
+            promise.reject_error(cx, Error::NotAllowed(None));
+            return;
+        };
+        if !active_clipboard_window(global.as_window()) {
+            promise.reject_error(cx, Error::NotAllowed(None));
+            return;
+        }
 
         // Step 3.4.1 For each systemClipboardItem in data:
         // Step 3.4.1.1 For each systemClipboardRepresentation in systemClipboardItem:

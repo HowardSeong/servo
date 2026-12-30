@@ -108,6 +108,16 @@ pub(super) struct Representation {
 
 impl js::gc::Rootable for Representation {}
 
+impl Representation {
+    fn serialized_type(&self) -> String {
+        if self.is_custom {
+            format!("{}{}", CUSTOM_FORMAT_PREFIX, self.mime_type)
+        } else {
+            self.mime_type.to_string()
+        }
+    }
+}
+
 #[dom_struct]
 pub(crate) struct ClipboardItem {
     reflector_: Reflector,
@@ -224,27 +234,11 @@ impl ClipboardItemMethods<crate::DomTypeHolder> for ClipboardItem {
         self.frozen_types.get_or_init(
             cx,
             || {
-                // Step 5 Let types be a list of DOMString.
-                let mut types = Vec::new();
-
                 self.representations
                     .borrow()
                     .iter()
-                    .for_each(|representation| {
-                        // Step 6.11 Let mimeTypeString be the result of serializing a MIME type with mimeType.
-                        let mime_type_string = representation.mime_type.to_string();
-
-                        // Step 6.12 If isCustom is true, prefix mimeTypeString with `"web "`.
-                        let mime_type_string = if representation.is_custom {
-                            format!("{}{}", CUSTOM_FORMAT_PREFIX, mime_type_string)
-                        } else {
-                            mime_type_string
-                        };
-
-                        // Step 6.13 Add mimeTypeString to types.
-                        types.push(DOMString::from(mime_type_string));
-                    });
-                types
+                    .map(|item| DOMString::from(item.serialized_type()))
+                    .collect::<Vec<_>>()
             },
             retval,
         );
@@ -287,7 +281,7 @@ impl ClipboardItemMethods<crate::DomTypeHolder> for ClipboardItem {
                 // Step 8.1.2 React to representationDataPromise:
                 rooted!(&in(realm) let mut fulfillment_handler = Some(RepresentationDataPromiseFulfillmentHandler {
                     promise: p.to_traced(),
-                    type_: representation.mime_type.to_string(),
+                    type_: representation.serialized_type(),
                 }));
                 rooted!(&in(realm) let mut rejection_handler = Some(RepresentationDataPromiseRejectionHandler {
                     promise: p.to_traced(),
