@@ -6,4 +6,14 @@
 [Exposed=Window]
 interface HighlightRegistry {
     maplike<DOMString, Highlight>;
+    sequence<HighlightHitResult> highlightsFromPoint(float x, float y, optional HighlightsFromPointOptions options = {});
+};
+
+dictionary HighlightsFromPointOptions {
+    sequence<ShadowRoot> shadowRoots = [];
+};
+
+dictionary HighlightHitResult {
+    required Highlight highlight;
+    required sequence<AbstractRange> ranges;
 };

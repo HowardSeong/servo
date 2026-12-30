@@ -393,49 +393,8 @@ impl Range {
             return vec![];
         }
 
-        let rects_for_node = |cx: &mut JSContext, node: &Node| {
-            let Some(data) = node.downcast::<CharacterData>() else {
-                return node.border_boxes(cx);
-            };
-            if node.is::<Text>()
-                && let Some(parent) = node.GetParentNode()
-                && let Some(svg) = parent.outer_svg_viewport()
-            {
-                let from = if node == &*start {
-                    self.start_offset()
-                } else {
-                    0
-                };
-                let to = if node == &*end {
-                    self.end_offset()
-                } else {
-                    data.Length()
-                };
-                if let Some(rect) = svg.text_range_rect(cx, node, from, to) {
-                    return vec![rect];
-                }
-            }
-            let range = {
-                let text = data.data();
-                let start_offset = (node == &*start)
-                    .then(|| Utf16CodeUnits(self.start_offset()).to_utf32_code_units_in(&text));
-                // CSSOM View includes the entire scalar when a range ends
-                // between the leading and trailing surrogate.
-                let end_offset = (node == &*end).then(|| {
-                    let offset = self.end_offset();
-                    if offset == 0 {
-                        Utf32CodeUnits(0)
-                    } else {
-                        Utf16CodeUnits(offset - 1).to_utf32_code_units_in(&text) + Utf32CodeUnits(1)
-                    }
-                });
-                RangeAny::new(start_offset, end_offset)
-            };
-            node.owner_window()
-                .box_areas_query(cx, node, BoxAreaType::TextRange(range))
-        };
         if start == end && start.is::<CharacterData>() {
-            return rects_for_node(cx, &start);
+            return self.abstract_range().client_rects_for_node(cx, &start);
         }
         if self.collapsed() {
             return vec![];
@@ -464,7 +423,7 @@ impl Range {
 
         nodes
             .iter()
-            .flat_map(|node| rects_for_node(cx, node))
+            .flat_map(|node| self.abstract_range().client_rects_for_node(cx, node))
             .collect()
     }
 
@@ -1766,5 +1725,56 @@ impl Document {
                 range.set_end_without_reporting(parent, range.end_offset() + 1);
             }
         });
+    }
+}
+
+impl AbstractRange {
+    /// Use identical UTF-16 boundaries and fragment geometry for live and static ranges.
+    pub(crate) fn client_rects_for_node(
+        &self,
+        cx: &mut JSContext,
+        node: &Node,
+    ) -> Vec<Rect<Au, CSSPixel>> {
+        let start = self.StartContainer();
+        let end = self.EndContainer();
+        let Some(data) = node.downcast::<CharacterData>() else {
+            return node.border_boxes(cx);
+        };
+        if node.is::<Text>()
+            && let Some(parent) = node.GetParentNode()
+            && let Some(svg) = parent.outer_svg_viewport()
+        {
+            let from = if node == &*start {
+                self.StartOffset()
+            } else {
+                0
+            };
+            let to = if node == &*end {
+                self.EndOffset()
+            } else {
+                data.Length()
+            };
+            if let Some(rect) = svg.text_range_rect(cx, node, from, to) {
+                return vec![rect];
+            }
+        }
+        let range = {
+            let text = data.data();
+            let start_offset = (node == &*start)
+                .then(|| Utf16CodeUnits(self.StartOffset()).to_utf32_code_units_in(&text));
+            // CSSOM View includes the entire scalar when a range ends
+            // between the leading and trailing surrogate.
+            let end_offset = (node == &*end).then(|| {
+                let offset = self.EndOffset();
+                if offset == 0 {
+                    Utf32CodeUnits(0)
+                } else {
+                    Utf16CodeUnits(offset - 1).to_utf32_code_units_in(&text) + Utf32CodeUnits(1)
+                }
+            });
+            RangeAny::new(start_offset, end_offset)
+        };
+        node.owner_window()
+            .box_areas_query(cx, node, BoxAreaType::TextRange(range))
     }
 }

@@ -11,8 +11,11 @@ use js::context::NoGC;
 use rustc_hash::FxHashMap;
 use style::dom::OpaqueNode;
 
-use crate::dom::bindings::codegen::Bindings::HighlightRegistryBinding::HighlightRegistryMethods;
+use crate::dom::bindings::codegen::Bindings::HighlightRegistryBinding::{
+    HighlightHitResult, HighlightRegistryMethods, HighlightsFromPointOptions,
+};
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
@@ -21,9 +24,11 @@ use crate::dom::highlight::{Highlight, InsertionOrder};
 use dom_struct::dom_struct;
 use indexmap::IndexMap;
 use js::context::JSContext;
+use layout_api::HitTestFlags;
 use script_bindings::cell::DomRefCell;
 use script_bindings::like::Maplike;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
+use script_bindings::trace::RootedTraceableBox;
 
 #[dom_struct]
 pub(crate) struct HighlightRegistry {
@@ -54,6 +59,94 @@ impl HighlightRegistry {
     }
 }
 impl HighlightRegistryMethods<crate::DomTypeHolder> for HighlightRegistry {
+    /// <https://drafts.csswg.org/css-highlight-api-1/#interactions>
+    fn HighlightsFromPoint(
+        &self,
+        cx: &mut JSContext,
+        x: Finite<f32>,
+        y: Finite<f32>,
+        options: &HighlightsFromPointOptions,
+    ) -> Vec<RootedTraceableBox<HighlightHitResult>> {
+        let global = self.global();
+        let window = global.as_window();
+        let viewport = window.viewport_details().size;
+        if !window.Document().has_browsing_context()
+            || *x < 0.0
+            || *y < 0.0
+            || *x >= viewport.width
+            || *y >= viewport.height
+        {
+            return vec![];
+        }
+        let point = euclid::Point2D::new(*x, *y);
+        let Some(hit) =
+            window.hit_test_from_point_in_viewport(cx, HitTestFlags::IncludeDomPosition, point)
+        else {
+            return vec![];
+        };
+        let node = hit
+            .dom_position_for_selection
+            .map_or(hit.node, |boundary| boundary.container);
+        if !node.is::<Text>() && !node.is::<HTMLImageElement>() {
+            return vec![];
+        }
+        if let Some(root) = node.containing_shadow_root()
+            && !options.shadowRoots.iter().any(|allowed| **allowed == *root)
+        {
+            return vec![];
+        }
+
+        // Snapshot before querying layout. Equal priorities use reverse registration order.
+        let mut layers: Vec<_> = self
+            .entries
+            .borrow()
+            .values()
+            .map(|h| DomRoot::from_ref(&**h))
+            .collect();
+        layers.sort_by_key(|highlight| highlight.Priority());
+        let mut results = Vec::new();
+        for highlight in layers.into_iter().rev() {
+            let candidates: Vec<_> = highlight
+                .ranges()
+                .iter()
+                .map(|r| DomRoot::from_ref(&**r))
+                .collect();
+            let mut ranges = Vec::new();
+            for range in candidates {
+                let start = range.start().node().get();
+                let end = range.end().node().get();
+                let from = range.start().offset().0;
+                let to = range.end().offset().0;
+                let no_gc = cx.no_gc();
+                if from > start.len()
+                    || to > end.len()
+                    || start.root_node_unrooted(no_gc) != node.root_node_unrooted(no_gc)
+                    || end.root_node_unrooted(no_gc) != node.root_node_unrooted(no_gc)
+                    || !bp_position(no_gc, &start, from, &end, to).is_lt()
+                    || !bp_position(no_gc, &start, from, &node, node.len()).is_lt()
+                    || !bp_position(no_gc, &node, 0, &end, to).is_lt()
+                {
+                    continue;
+                }
+                if range.client_rects_for_node(cx, &node).iter().any(|rect| {
+                    *x >= rect.min_x().to_f32_px()
+                        && *x < rect.max_x().to_f32_px()
+                        && *y >= rect.min_y().to_f32_px()
+                        && *y < rect.max_y().to_f32_px()
+                }) {
+                    ranges.push(range);
+                }
+            }
+            if !ranges.is_empty() {
+                results.push(RootedTraceableBox::new(HighlightHitResult {
+                    highlight: Dom::from_ref(&*highlight),
+                    ranges: ranges.iter().map(|range| Dom::from_ref(&**range)).collect(),
+                }));
+            }
+        }
+        results
+    }
+
     fn Size(&self) -> u32 {
         self.entries.borrow().len() as u32
     }
