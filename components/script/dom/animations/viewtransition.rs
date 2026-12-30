@@ -2,10 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use crate::dom::bindings::codegen::Bindings::AnimationBinding::AnimationMethods;
-use crate::dom::bindings::codegen::Bindings::AnimationEffectBinding::{
-    FillMode, PlaybackDirection,
-};
 use crate::dom::bindings::codegen::Bindings::DOMRectBinding::DOMRectMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::ElementBinding::ElementMethods;
@@ -18,16 +14,16 @@ use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::document::{AnimationFrameCallback, Document};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::iterators::ShadowIncluding;
-use crate::dom::node::NodeTraits;
 use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
 use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
-use crate::dom::types::{Animation, AnimationEffect, Element, KeyframeEffect, Node};
+use crate::dom::types::{Animation, Element, Node};
 use crate::dom::viewtransitiontypeset::ViewTransitionTypeSet;
 use crate::event_loop::timers::{OneshotTimerCallback, OneshotTimerHandle};
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::realm::CurrentRealm;
 use js::rust::HandleValue;
+use paint_api::ViewTransitionFrame;
 use script_bindings::callback::{ExceptionHandling, HasCallbackHolder, TracedCallback};
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
@@ -35,11 +31,12 @@ use script_bindings::root::{Dom, DomRoot};
 use script_bindings::str::DOMString;
 use std::cell::Cell;
 use std::time::Duration;
+use style::selector_parser::PseudoElement;
 use style_traits::ToCss;
 
 #[derive(JSTraceable, MallocSizeOf)]
 struct Group {
-    animation: Dom<Animation>,
+    name: String,
     from: [f64; 4],
     to: [f64; 4],
 }
@@ -63,10 +60,9 @@ pub(crate) struct ViewTransition {
     finished: TracedPromise,
     update_complete: Cell<bool>,
     skipped: Cell<bool>,
-    start: Cell<Option<f64>>,
-    duration_ms: Cell<f64>,
     update_timer: Cell<Option<OneshotTimerHandle>>,
     old_bounds: DomRefCell<Option<Bounds>>,
+    generated_names: DomRefCell<Vec<Dom<Element>>>,
     groups: DomRefCell<Vec<Group>>,
     animation_complete: Cell<bool>,
     pending: Cell<usize>,
@@ -91,7 +87,7 @@ impl Callback for Settlement {
         transition.cancel_timer();
         if self.rejected {
             if !transition.skipped.get() {
-                transition.paint(Some(1.));
+                transition.paint(ViewTransitionFrame::Release);
             }
             transition.document.clear_view_transition(cx, transition);
             transition.done.set(true);
@@ -143,10 +139,9 @@ impl ViewTransition {
                 finished: finished.to_traced(),
                 update_complete: Cell::new(false),
                 skipped: Cell::new(false),
-                start: Cell::new(None),
-                duration_ms: Cell::new(250.),
                 update_timer: Cell::new(None),
                 old_bounds: Default::default(),
+                generated_names: Default::default(),
                 groups: Default::default(),
                 animation_complete: Cell::new(false),
                 pending: Cell::new(0),
@@ -194,12 +189,40 @@ impl ViewTransition {
             if *name == style::values::computed::ViewTransitionName::none() {
                 continue;
             }
-            let name = name.to_css_string();
-            if name == "match-element" {
-                continue;
+            let mut name = name.to_css_string();
+            if name == "match-element" || name == "auto" {
+                if name == "auto"
+                    && let Some(id) = element.get_id()
+                {
+                    name.clear();
+                    cssparser::serialize_identifier(&format!("-ua-id-{id}"), &mut name).ok()?;
+                } else {
+                    // Use a transition-local identity instead of exposing a DOM address.
+                    let mut nodes = self.generated_names.borrow_mut();
+                    let index = nodes
+                        .iter()
+                        .position(|node| &**node == element)
+                        .unwrap_or_else(|| {
+                            nodes.push(Dom::from_ref(element));
+                            nodes.len() - 1
+                        });
+                    name = format!("-ua-element-{index:010}");
+                }
             }
             let rect = element.GetBoundingClientRect(cx);
-            if rect.Width() <= 0. || rect.Height() <= 0. {
+            let bounds_rect = if element.is_document_element() {
+                use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+                let window = self.document.window();
+                [
+                    0.,
+                    0.,
+                    f64::from(window.InnerWidth()),
+                    f64::from(window.InnerHeight()),
+                ]
+            } else {
+                [rect.X(), rect.Y(), rect.Width(), rect.Height()]
+            };
+            if bounds_rect[2] <= 0. || bounds_rect[3] <= 0. {
                 continue;
             }
             use style::properties::{Importance, LonghandId, PropertyDeclarationBlock};
@@ -221,7 +244,7 @@ impl ViewTransition {
                 .insert(
                     name,
                     CapturedBounds {
-                        rect: [rect.X(), rect.Y(), rect.Width(), rect.Height()],
+                        rect: bounds_rect,
                         properties,
                     },
                 )
@@ -243,73 +266,127 @@ impl ViewTransition {
         let Some(root) = self.document.GetDocumentElement() else {
             return true;
         };
-        // Activate captured rules only after the update callback settles.
-        // Entering and retained elements use the new style, exits keep the old.
-        root.ensure_rare_data(cx.no_gc()).transition_styles.groups = old
-            .iter()
-            .chain(new.iter())
-            .map(|(name, capture)| (name.clone(), capture.properties.clone()))
-            .collect();
-        let duration = group_duration(cx, &root, "root").unwrap_or(250.);
-        self.duration_ms.set(duration);
+        // Build the pseudo tree in paint order before starting any animations.
+        let mut pseudos = vec![PseudoElement::ViewTransition];
+        let mut groups = std::collections::BTreeMap::new();
+        let url = self.document.url().into_url().into();
+        for name in old.keys().chain(new.keys()) {
+            if groups.contains_key(name) {
+                continue;
+            }
+            let Ok(ident) = cssparser::Parser::new(name).expect_ident().cloned() else {
+                continue;
+            };
+            let argument = Some(style::Atom::from(ident.as_ref()));
+            pseudos.push(PseudoElement::ViewTransitionGroup(argument.clone()));
+            pseudos.push(PseudoElement::ViewTransitionImagePair(argument.clone()));
+            if old.contains_key(name) {
+                pseudos.push(PseudoElement::ViewTransitionOld(argument.clone()));
+            }
+            if new.contains_key(name) {
+                pseudos.push(PseudoElement::ViewTransitionNew(argument));
+            }
+            let capture = new.get(name).unwrap_or_else(|| &old[name]);
+            let mut properties = capture.properties.clone();
+            let [x, y, width, height] = old.get(name).unwrap_or(capture).rect;
+            let [tx, ty, tw, th] = capture.rect;
+            let geometry = format!(
+                "--ua-vt-width:{width}px;--ua-vt-height:{height}px;--ua-vt-transform:translate({x}px,{y}px);width:{tw}px;height:{th}px;transform:translate({tx}px,{ty}px)"
+            );
+            let block = style::properties::parse_style_attribute(
+                &geometry,
+                &url,
+                None,
+                self.document.quirks_mode(),
+                style::stylesheets::CssRuleType::Style,
+            );
+            for (decl, importance) in block.declaration_importance_iter() {
+                properties.push(decl.clone(), importance);
+            }
+            groups.insert(name.clone(), properties);
+        }
+        {
+            let mut data = root.ensure_rare_data(cx.no_gc());
+            data.transition_styles.groups = groups;
+            data.transition_styles.pseudos = pseudos;
+        }
+        self.refresh_animations(cx, &root);
+        Animation::sync_css(cx, &root);
         for (name, capture) in old {
             let Some(new_capture) = new.get(&name) else {
                 continue;
             };
-            let from = capture.rect;
-            let to = new_capture.rect;
-            let window = self.document.window();
-            let duration = group_duration(cx, &root, &name).unwrap_or(duration);
-            self.duration_ms.set(self.duration_ms.get().max(duration));
-            let effect = KeyframeEffect::new(cx, window);
-            effect.set_view_transition_frames(&self.document, &root, &name, from, to);
-            let timing = effect.upcast::<AnimationEffect>();
-            timing.set_css_timing(
-                0.,
-                Some(duration / 1000.),
-                1.,
-                FillMode::Both,
-                PlaybackDirection::Normal,
-            );
-            let animation = Animation::Constructor(cx, window, None, Some(timing), None);
-            if animation.Play(cx).is_ok() {
-                self.groups.borrow_mut().push(Group {
-                    animation: Dom::from_ref(&animation),
-                    from,
-                    to,
-                });
+            if name == "root" {
+                continue;
             }
+            self.groups.borrow_mut().push(Group {
+                name,
+                from: capture.rect,
+                to: new_capture.rect,
+            });
         }
         true
     }
 
-    fn clear_groups(&self, cx: &mut JSContext) {
-        let groups = std::mem::take(&mut *self.groups.borrow_mut());
-        for group in groups {
-            group.animation.Cancel(cx);
+    pub(crate) fn refresh_animations(&self, cx: &mut JSContext, root: &Element) {
+        let pseudos = root
+            .rare_data()
+            .as_ref()
+            .map(|data| data.transition_styles.pseudos.clone())
+            .unwrap_or_default();
+        if pseudos.is_empty() {
+            return;
         }
+        self.document
+            .window()
+            .layout()
+            .update_view_transition_animations(
+                root.upcast::<Node>().to_trusted_node_address(),
+                &pseudos,
+                self.document.animation_manager().sets(),
+                self.document.current_animation_timeline_value(),
+                false,
+            );
+        self.document.update_animations_post_reflow(cx);
     }
 
-    fn paint(&self, progress: Option<f32>) {
+    fn clear_groups(&self, cx: &mut JSContext) {
+        self.generated_names.borrow_mut().clear();
+        self.groups.borrow_mut().clear();
+        let Some(root) = self.document.GetDocumentElement() else {
+            return;
+        };
+        let pseudos =
+            std::mem::take(&mut root.ensure_rare_data(cx.no_gc()).transition_styles.pseudos);
+        if pseudos.is_empty() {
+            return;
+        }
+        let sets = self.document.animation_manager().sets();
+        for pseudo in pseudos {
+            let key = style::animation::AnimationSetKey::new_for_pseudo(
+                root.upcast::<Node>().to_opaque(),
+                pseudo,
+            );
+            sets.cancel_all_animations_for_key(&key);
+        }
+        self.document.update_animations_post_reflow(cx);
+        Animation::sync_css(cx, &root);
+    }
+
+    fn paint(&self, frame: ViewTransitionFrame) {
+        self.paint_groups(frame, Vec::new());
+    }
+
+    fn paint_groups(
+        &self,
+        frame: ViewTransitionFrame,
+        groups: Vec<paint_api::ViewTransitionGroup>,
+    ) {
         let window = self.document.window();
-        let groups = self
-            .groups
-            .borrow()
-            .iter()
-            .filter_map(|group| {
-                let fraction = group.animation.GetEffect()?.sample_progress()?;
-                Some(paint_api::ViewTransitionGroup {
-                    from: group.from.map(|v| v as f32),
-                    current: std::array::from_fn(|i| {
-                        (group.from[i] + (group.to[i] - group.from[i]) * fraction) as f32
-                    }),
-                })
-            })
-            .collect();
         window.paint_api().view_transition(
             window.webview_id(),
             window.pipeline_id(),
-            progress,
+            frame,
             groups,
         );
     }
@@ -319,7 +396,7 @@ impl ViewTransition {
         if !self.skipped.get() {
             if let Some(bounds) = self.capture_bounds(cx) {
                 *self.old_bounds.borrow_mut() = Some(bounds);
-                self.paint(None);
+                self.paint(ViewTransitionFrame::Capture);
                 self.update_timer.set(Some(self.global().schedule_callback(
                     OneshotTimerCallback::ViewTransitionTimeout(Dom::from_ref(self)),
                     Duration::from_secs(4),
@@ -372,19 +449,100 @@ impl ViewTransition {
             });
     }
 
-    pub(crate) fn tick(&self, _cx: &mut JSContext, now: f64) {
+    pub(crate) fn tick(&self, _cx: &mut JSContext, _now: f64) {
         if self.done.get() || self.skipped.get() {
             return;
         }
-        let start = self.start.get().unwrap_or(now);
-        self.start.set(Some(start));
-        if now - start < self.duration_ms.get() {
-            self.paint(Some(((now - start) / self.duration_ms.get()) as f32));
+        // Only the actual overlay effects hold the snapshot. Pausing or
+        // seeking one must not race a separate wall-clock timeout.
+        let root = self.document.GetDocumentElement();
+        let running = root.as_ref().is_some_and(|root| {
+            root.rare_data().as_ref().is_some_and(|data| {
+                data.relevant_animations
+                    .iter()
+                    .any(|animation| animation.holds_view_transition())
+            })
+        });
+        if running && let Some(root) = root {
+            use style::values::computed::Size;
+            let pseudos = root
+                .rare_data()
+                .as_ref()
+                .unwrap()
+                .transition_styles
+                .pseudos
+                .clone();
+            let samples = self
+                .document
+                .window()
+                .layout()
+                .update_view_transition_animations(
+                    root.upcast::<Node>().to_trusted_node_address(),
+                    &pseudos,
+                    self.document.animation_manager().sets(),
+                    self.document.current_animation_timeline_value(),
+                    true,
+                );
+            let mut opacity = 0.;
+            let mut layers = Vec::new();
+            for group in self.groups.borrow().iter() {
+                layers.push(paint_api::ViewTransitionGroup {
+                    from: group.from.map(|v| v as f32),
+                    current: group.to.map(|v| v as f32),
+                    opacity: 0.,
+                });
+            }
+            for (pseudo, style) in samples {
+                let Some(Some(atom)) = pseudo.transition_name() else {
+                    continue;
+                };
+                let mut name = String::new();
+                let _ = cssparser::serialize_identifier(&atom.to_string(), &mut name);
+                if name == "root" && matches!(pseudo, PseudoElement::ViewTransitionOld(_)) {
+                    opacity = style.slow_clone_opacity();
+                    continue;
+                }
+                let Some(index) = self
+                    .groups
+                    .borrow()
+                    .iter()
+                    .position(|group| group.name == name)
+                else {
+                    continue;
+                };
+                let layer = &mut layers[index];
+                match pseudo {
+                    PseudoElement::ViewTransitionOld(_) => {
+                        layer.opacity = style.slow_clone_opacity()
+                    },
+                    PseudoElement::ViewTransitionGroup(_) => {
+                        if let Ok((matrix, _)) =
+                            style.get_box().transform.to_transform_3d_matrix(None)
+                        {
+                            layer.current[0] = matrix.m41;
+                            layer.current[1] = matrix.m42;
+                        }
+                        let position = style.get_position();
+                        for (value, size) in layer.current[2..]
+                            .iter_mut()
+                            .zip([position.get_width(), position.get_height()])
+                        {
+                            if let Size::LengthPercentage(length) = size
+                                && let Some(px) = length.0.to_length()
+                            {
+                                *value = px.px();
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            self.paint_groups(ViewTransitionFrame::Blend(opacity), layers);
             self.request_frame();
         } else {
             self.animation_complete.set(true);
             // A waitUntil promise can outlive the visual animation.
-            self.paint(Some(1.));
+            self.paint(ViewTransitionFrame::Release);
             let target = crate::dom::bindings::refcounted::Trusted::new(self);
             self.global()
                 .task_manager()
@@ -419,7 +577,7 @@ impl ViewTransition {
         self.cancel_timer();
         self.old_bounds.borrow_mut().take();
         self.clear_groups(cx);
-        self.paint(Some(1.));
+        self.paint(ViewTransitionFrame::Release);
         self.document.clear_view_transition(cx, self);
         if !self.update_complete.get() {
             self.ready.reject_error(cx, reason);
@@ -466,30 +624,3 @@ impl ViewTransitionMethods<crate::DomTypeHolder> for ViewTransition {
 }
 
 // Stylo does not yet construct boxes for the transition pseudo-tree.
-// Read the cascaded timing, including linked sheets, media rules and variables.
-fn group_duration(cx: &mut JSContext, root: &Element, name: &str) -> Option<f64> {
-    use cssparser::{Parser, Token};
-    use style::properties::{LonghandId, PropertyId};
-    use style::selector_parser::PseudoElement;
-    let node = root.upcast::<Node>();
-    let mut parser = Parser::new(name);
-    let name = style::Atom::from(parser.expect_ident().ok()?.as_ref());
-    let value = node.owner_window().resolved_style_query(
-        cx,
-        node.to_trusted_node_address(),
-        Some(PseudoElement::ViewTransitionGroup(Some(name))),
-        PropertyId::NonCustom(LonghandId::AnimationDuration.into()),
-    );
-    let view = value.str();
-    let mut parser = Parser::new(&view);
-    match parser.next().ok()? {
-        Token::Dimension { value, unit, .. } if unit.eq_ignore_ascii_case("s") => {
-            Some(f64::from(*value) * 1000.)
-        },
-        Token::Dimension { value, unit, .. } if unit.eq_ignore_ascii_case("ms") => {
-            Some(f64::from(*value))
-        },
-        Token::Ident(ident) if ident.eq_ignore_ascii_case("auto") => Some(0.),
-        _ => None,
-    }
-}

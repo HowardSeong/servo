@@ -338,6 +338,13 @@ impl AnimationManager {
             let rooted_nodes = self.rooted_animation_nodes.borrow();
             for (key, set) in sets.iter_mut() {
                 if rooted_nodes.get(&NoTrace(key.node)).is_some_and(|node| {
+                    // Overlay pseudos are rendered by Paint without a layout fragment.
+                    if key.pseudo_element.as_ref().is_some_and(|pseudo| {
+                        matches!(pseudo, PseudoElement::ViewTransition)
+                            || pseudo.transition_name().is_some()
+                    }) {
+                        return !node.is_connected();
+                    }
                     !node.is_being_rendered_or_delegates_rendering(key.pseudo_element.clone())
                         && !(key.pseudo_element.is_none() && Self::rendered_by_svg_viewport(node))
                 }) {

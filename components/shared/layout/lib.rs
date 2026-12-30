@@ -430,6 +430,15 @@ pub trait Layout {
         node: Option<TrustedNodeAddress>,
         flags: ScrollContainerQueryFlags,
     ) -> Option<ScrollContainerResponse>;
+    fn update_view_transition_animations(
+        &self,
+        root: TrustedNodeAddress,
+        pseudos: &[PseudoElement],
+        animations: DocumentAnimationSet,
+        now: f64,
+        sample: bool,
+    ) -> Vec<(PseudoElement, ServoArc<ComputedValues>)>;
+
     fn query_resolved_style(
         &self,
         node: TrustedNodeAddress,

@@ -41,12 +41,16 @@ fn snapshot(owner: &Element) -> Vec<CssEffect> {
     let sets = node.owner_doc().animation_manager().sets();
     let sets = sets.sets.read();
     let mut effects = Vec::new();
-    for pseudo in [
+    let mut pseudos = vec![
         None,
         Some(PseudoElement::Marker),
         Some(PseudoElement::Before),
         Some(PseudoElement::After),
-    ] {
+    ];
+    if let Some(data) = owner.rare_data().as_ref() {
+        pseudos.extend(data.transition_styles.pseudos.iter().cloned().map(Some));
+    }
+    for pseudo in pseudos {
         let key = AnimationSetKey::new(node.to_opaque(), pseudo.clone());
         let Some(set) = sets.get(&key) else { continue };
         let first_transition = effects.len();

@@ -66,6 +66,7 @@ pub(crate) struct NodeRareData {
 
 #[derive(Default, MallocSizeOf)]
 pub(crate) struct TransitionStyles {
+    pub(crate) pseudos: Vec<PseudoElement>,
     pub(crate) groups: std::collections::BTreeMap<String, style::properties::PropertyDeclarationBlock>,
 }
 

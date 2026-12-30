@@ -498,9 +498,9 @@ impl Paint {
                     painter.update_epoch(webview_id, pipeline_id, epoch);
                 }
             },
-            PaintMessage::ViewTransition(webview_id, pipeline_id, progress, groups) => {
+            PaintMessage::ViewTransition(webview_id, pipeline_id, frame, groups) => {
                 if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
-                    painter.view_transition(webview_id, pipeline_id, progress, groups);
+                    painter.view_transition(webview_id, pipeline_id, frame, groups);
                 }
             },
             PaintMessage::SendDisplayList {

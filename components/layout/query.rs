@@ -370,6 +370,40 @@ pub fn process_node_scroll_area_request(
     .to_i32()
 }
 
+// From <https://drafts.csswg.org/css-transforms-2/#serialization-of-the-computed-value>
+fn serialize_transform_value(
+    style: &ComputedValues,
+    box_fragment: Option<&BoxFragment>,
+) -> Result<String, ()> {
+    let transform_list = &style.get_box().transform;
+
+    // > When the computed value is a <transform-list>, the resolved value is one
+    // > <matrix()> function or one <matrix3d()> function computed by the following
+    // > algorithm:
+    if transform_list.0.is_empty() {
+        return Ok("none".into());
+    }
+
+    // > 1. Let transform be a 4x4 matrix initialized to the identity matrix. The
+    // >    elements m11, m22, m33 and m44 of transform must be set to 1; all other
+    // >    elements of transform must be set to 0.
+    // > 2. Post-multiply all <transform-function>s in <transform-list> to transform.
+    let length_rect = box_fragment
+        .map(|box_fragment| au_rect_to_length_rect(&box_fragment.border_rect()).to_untyped());
+    let (transform, is_3d) = transform_list.to_transform_3d_matrix(length_rect.as_ref())?;
+
+    // > 3. Chose between <matrix()> or <matrix3d()> serialization:
+    // >   ↪ If transform is a 2D matrix: Serialize transform to a <matrix()> function.
+    // >   ↪ Otherwise: Serialize transform to a <matrix3d()> function. Chose between
+    // >     <matrix()> or <matrix3d()> serialization:
+    let matrix = Matrix3D::from(transform);
+    if !is_3d {
+        Ok(matrix.into_2d()?.to_css_string())
+    } else {
+        Ok(matrix.to_css_string())
+    }
+}
+
 /// Return the resolved value of property for a given (pseudo)element.
 /// <https://drafts.csswg.org/cssom/#resolved-value>
 pub fn process_resolved_style_request(
@@ -396,7 +430,7 @@ pub fn process_resolved_style_request(
         #[expect(unsafe_code)]
         let originating = unsafe { layout_element.dangerous_style_element() };
         let captured = originating.transition_group_rule(pseudo);
-        let Some(style) = context.stylist.transition_style(
+        let Some(mut style) = context.stylist.transition_style(
             &context.guards,
             originating,
             pseudo,
@@ -405,8 +439,18 @@ pub fn process_resolved_style_request(
         ) else {
             return String::new();
         };
+        let key = style::animation::AnimationSetKey::new_for_pseudo(node.opaque(), pseudo.clone());
+        if let Some(set) = context.animations.sets.read().get(&key) {
+            set.apply_active_animations(context, &mut style);
+        }
         return match property {
             PropertyId::NonCustom(id) => match id.longhand_or_shorthand() {
+                Ok(LonghandId::Transform) => serialize_transform_value(&style, None)
+                    .unwrap_or_else(|_| {
+                        style.computed_value_to_string(PropertyDeclarationId::Longhand(
+                            LonghandId::Transform,
+                        ))
+                    }),
                 Ok(id) => style.computed_value_to_string(PropertyDeclarationId::Longhand(
                     id.to_physical(style.writing_mode),
                 )),
@@ -450,37 +494,6 @@ pub fn process_resolved_style_request(
     }
     .to_physical(style.writing_mode);
 
-    // From <https://drafts.csswg.org/css-transforms-2/#serialization-of-the-computed-value>
-    let serialize_transform_value = |box_fragment: Option<&BoxFragment>| -> Result<String, ()> {
-        let transform_list = &style.get_box().transform;
-
-        // > When the computed value is a <transform-list>, the resolved value is one
-        // > <matrix()> function or one <matrix3d()> function computed by the following
-        // > algorithm:
-        if transform_list.0.is_empty() {
-            return Ok("none".into());
-        }
-
-        // > 1. Let transform be a 4x4 matrix initialized to the identity matrix. The
-        // >    elements m11, m22, m33 and m44 of transform must be set to 1; all other
-        // >    elements of transform must be set to 0.
-        // > 2. Post-multiply all <transform-function>s in <transform-list> to transform.
-        let length_rect = box_fragment
-            .map(|box_fragment| au_rect_to_length_rect(&box_fragment.border_rect()).to_untyped());
-        let (transform, is_3d) = transform_list.to_transform_3d_matrix(length_rect.as_ref())?;
-
-        // > 3. Chose between <matrix()> or <matrix3d()> serialization:
-        // >   ↪ If transform is a 2D matrix: Serialize transform to a <matrix()> function.
-        // >   ↪ Otherwise: Serialize transform to a <matrix3d()> function. Chose between
-        // >     <matrix()> or <matrix3d()> serialization:
-        let matrix = Matrix3D::from(transform);
-        if !is_3d {
-            Ok(matrix.into_2d()?.to_css_string())
-        } else {
-            Ok(matrix.to_css_string())
-        }
-    };
-
     let computed_style = |fragment: Option<&Fragment>| match longhand_id {
         LonghandId::MinWidth
             if style.get_min_width() == &Size::Auto &&
@@ -494,7 +507,7 @@ pub fn process_resolved_style_request(
         {
             String::from("0px")
         },
-        LonghandId::Transform => match serialize_transform_value(None) {
+        LonghandId::Transform => match serialize_transform_value(style, None) {
             Ok(value) => value,
             Err(..) => style.computed_value_to_string(PropertyDeclarationId::Longhand(longhand_id)),
         },
@@ -580,7 +593,7 @@ pub fn process_resolved_style_request(
         // serialization of the value.
         if let Some(box_fragment) = fragment.retrieve_box_fragment() &&
             longhand_id == LonghandId::Transform &&
-            let Ok(string) = serialize_transform_value(Some(&box_fragment))
+            let Ok(string) = serialize_transform_value(style, Some(&box_fragment))
         {
             return string;
         }

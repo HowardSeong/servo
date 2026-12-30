@@ -561,3 +561,25 @@ input:is(
   animation-direction: inherit;
   animation-play-state: inherit;
 }
+
+:root { view-transition-name: root; }
+@keyframes -ua-view-transition-group {
+  from {
+    width: var(--ua-vt-width);
+    height: var(--ua-vt-height);
+    transform: var(--ua-vt-transform);
+  }
+}
+@keyframes -ua-view-transition-fade-out { to { opacity: 0; } }
+@keyframes -ua-view-transition-fade-in { from { opacity: 0; } }
+@keyframes -ua-view-transition-blend {
+  from { mix-blend-mode: plus-lighter; }
+  to { mix-blend-mode: plus-lighter; }
+}
+::view-transition-group(*) { animation-name: -ua-view-transition-group; }
+::view-transition-old(*) {
+  animation-name: -ua-view-transition-fade-out, -ua-view-transition-blend;
+}
+::view-transition-new(*) {
+  animation-name: -ua-view-transition-fade-in, -ua-view-transition-blend;
+}

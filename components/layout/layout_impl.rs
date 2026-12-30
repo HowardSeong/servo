@@ -588,6 +588,93 @@ impl Layout for LayoutThread {
         })
     }
 
+    fn update_view_transition_animations(
+        &self,
+        root: TrustedNodeAddress,
+        pseudos: &[PseudoElement],
+        animations: DocumentAnimationSet,
+        now: f64,
+        sample: bool,
+    ) -> Vec<(PseudoElement, ServoArc<ComputedValues>)> {
+        use style::animation::AnimationSetKey;
+        use style::context::{StyleContext, ThreadLocalStyleContext};
+        use style::style_resolver::{PseudoElementResolution, StyleResolverForElement};
+        use style::stylist::RuleInclusion;
+
+        with_layout_state(|| {
+            let node = unsafe { ServoLayoutNode::new(&root) };
+            let document = unsafe { node.dangerous_style_node() }.owner_doc();
+            let shared_locks = document.shared_style_locks();
+            let guards = StylesheetGuards {
+                author: &shared_locks.author.read(),
+                ua_or_user: &shared_locks.ua_or_user.read(),
+            };
+            let snapshots = SnapshotMap::new();
+            let shared = self.build_shared_style_context(
+                guards,
+                &snapshots,
+                now,
+                &animations,
+                TraversalFlags::empty(),
+            );
+            let mut samples = Vec::new();
+            let Some(layout) = node.as_element().filter(|e| e.style_data().is_some()) else {
+                return samples;
+            };
+            let element = unsafe { layout.dangerous_style_element() };
+            let mut local = ThreadLocalStyleContext::new();
+            local.current_dom_depth = element.as_node().depth();
+            let mut context = StyleContext {
+                shared: &shared,
+                thread_local: &mut local,
+            };
+            let mut hidden = Vec::new();
+            for pseudo in pseudos {
+                let key = AnimationSetKey::new_for_pseudo(node.opaque(), pseudo.clone());
+                let captured = element.transition_group_rule(pseudo);
+                let Some(mut style) = shared.stylist.transition_style(
+                    &shared.guards,
+                    element,
+                    pseudo,
+                    &layout.style(&shared),
+                    captured.as_ref(),
+                ) else {
+                    continue;
+                };
+                if sample {
+                    if let Some(set) = animations.sets.read().get(&key) {
+                        set.apply_active_animations(&shared, &mut style);
+                    }
+                    samples.push((pseudo.clone(), style));
+                    continue;
+                }
+                let mut set = animations.sets.write().remove(&key).unwrap_or_default();
+                if layout.style(&shared).get_box().display.is_none()
+                    || style.get_box().display.is_none()
+                    || pseudo
+                        .transition_parent()
+                        .is_some_and(|parent| hidden.contains(&parent))
+                {
+                    hidden.push(pseudo.clone());
+                    set.cancel_all_animations();
+                } else {
+                    let mut resolver = StyleResolverForElement::new(
+                        element,
+                        &mut context,
+                        RuleInclusion::All,
+                        PseudoElementResolution::IfApplicable,
+                    );
+                    set.update_animations_for_new_style(element, &shared, &style, &mut resolver);
+                }
+                if !set.is_empty() {
+                    element.set_may_have_animations();
+                    animations.sets.write().insert(key, set);
+                }
+            }
+            samples
+        })
+    }
+
     #[servo_tracing::instrument(skip_all)]
     fn query_resolved_style(
         &self,

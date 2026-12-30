@@ -190,67 +190,33 @@ impl KeyframeEffect {
                             .filter(|name| is_css2_pseudo_element(name))
                     })
                     .ok_or(Error::Syntax(None))?;
-                if name.contains('(') {
-                    return AnimationPseudo::parse_function(name);
-                }
-                SelectorParser {
+                let parser = SelectorParser {
                     stylesheet_origin: Origin::Author,
                     namespaces: &Default::default(),
                     url_data: &UrlExtraData(document.url().get_arc()),
                     for_supports_rule: false,
+                };
+                if name.contains('(') {
+                    let mut input = Parser::new(name);
+                    let function = input
+                        .expect_function()
+                        .map_err(|_| Error::Syntax(None))?
+                        .clone();
+                    if let Ok(pseudo) = input.parse_nested_block(|args| {
+                        parser.parse_functional_pseudo_element(&function, args)
+                    }) && pseudo.transition_name().is_some()
+                    {
+                        input.expect_exhausted().map_err(|_| Error::Syntax(None))?;
+                        return Ok(AnimationPseudo::Styled(pseudo));
+                    }
+                    return AnimationPseudo::parse_function(name);
                 }
-                .parse_pseudo_element(name)
-                .map(AnimationPseudo::Styled)
-                .map_err(|_| Error::Syntax(None))
+                parser
+                    .parse_pseudo_element(name)
+                    .map(AnimationPseudo::Styled)
+                    .map_err(|_| Error::Syntax(None))
             })
             .transpose()
-    }
-
-    pub(crate) fn set_view_transition_frames(
-        &self,
-        document: &Document,
-        target: &Element,
-        name: &str,
-        from: [f64; 4],
-        to: [f64; 4],
-    ) {
-        let url = document.url().into_url().into();
-        let mut context =
-            parser_context_for_document(document, CssRuleType::Style, ParsingMode::DEFAULT, &url);
-        self.target_element.set(Some(target));
-        *self.pseudo.borrow_mut() = Some(AnimationPseudo::Functional(format!(
-            "::view-transition-group({name})"
-        )));
-        *self.keyframes.borrow_mut() = [from, to]
-            .into_iter()
-            .enumerate()
-            .map(|(index, [x, y, width, height])| {
-                let offset = Finite::wrap(index as f64);
-                let values = [
-                    (LonghandId::Width, format!("{width}px")),
-                    (LonghandId::Height, format!("{height}px")),
-                    (LonghandId::Transform, format!("translate({x}px, {y}px)")),
-                ];
-                let declarations = values
-                    .into_iter()
-                    .filter_map(|(id, value)| {
-                        parse_single_property_declaration(
-                            PropertyId::NonCustom(id.into()),
-                            &value,
-                            &mut context,
-                        )
-                    })
-                    .collect();
-                Keyframe {
-                    offset: Some(offset),
-                    named_offset: None,
-                    computed_offset: offset,
-                    easing_function: DOMString::from("linear"),
-                    composite: CompositeOperationOrAuto::Auto,
-                    declarations,
-                }
-            })
-            .collect();
     }
 
     pub(crate) fn set_css_frames(
@@ -326,6 +292,11 @@ impl KeyframeEffect {
             }
         }
         properties
+    }
+
+    pub(crate) fn is_transition_overlay(&self) -> bool {
+        matches!(self.pseudo.borrow().as_ref(), Some(AnimationPseudo::Styled(pseudo))
+            if matches!(pseudo, PseudoElement::ViewTransition) || pseudo.transition_name().is_some())
     }
 
     pub(crate) fn same_pseudo(&self, other: &Self) -> bool {

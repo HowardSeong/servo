@@ -780,7 +780,7 @@ impl Painter {
                     };
                     let old = bounds(group.from);
                     let current = bounds(group.current);
-                    if old.is_empty() || current.is_empty() || old == current {
+                    if old.is_empty() || current.is_empty() {
                         continue;
                     }
                     let Some(clip) = current.intersection(&rect) else {
@@ -803,14 +803,14 @@ impl Painter {
                             webrender_api::ClipMode::ClipOut,
                         ),
                     ));
-                    layers.push((clip, mapped));
+                    layers.push((clip, mapped, group.opacity));
                 }
                 let root_chain = if exclusions.is_empty() {
                     clip_chain_id
                 } else {
                     builder.define_clip_chain(Some(clip_chain_id), exclusions)
                 };
-                let mut draw = |clip_rect, image, chain| {
+                let mut draw = |clip_rect, image, chain, opacity| {
                     let common = webrender_api::CommonItemProperties {
                         clip_rect,
                         spatial_id: root_reference_frame,
@@ -826,9 +826,9 @@ impl Painter {
                         ColorF::new(1., 1., 1., opacity),
                     );
                 };
-                draw(rect, rect, root_chain);
-                for (clip, mapped) in layers {
-                    draw(clip, mapped, clip_chain_id);
+                draw(rect, rect, root_chain, opacity);
+                for (clip, mapped, alpha) in layers {
+                    draw(clip, mapped, clip_chain_id, alpha);
                 }
             }
         }
@@ -1447,7 +1447,7 @@ impl Painter {
         &mut self,
         id: WebViewId,
         pipeline: PipelineId,
-        progress: Option<f32>,
+        frame: paint_api::ViewTransitionFrame,
         groups: Vec<paint_api::ViewTransitionGroup>,
     ) {
         let Some(view) = self.webview_renderers.get(&id) else {
@@ -1457,15 +1457,15 @@ impl Painter {
             return;
         }
         let mut txn = Transaction::new();
-        if let Some(progress) = progress {
+        if !matches!(frame, paint_api::ViewTransitionFrame::Capture) {
             let Some(snapshot) = self.view_transitions.get_mut(&id) else {
                 return;
             };
             if snapshot.owner != pipeline {
                 return;
             }
-            if progress < 1. {
-                snapshot.opacity = 1. - progress.clamp(0., 1.);
+            if let paint_api::ViewTransitionFrame::Blend(opacity) = frame {
+                snapshot.opacity = opacity.clamp(0., 1.);
                 snapshot.groups = groups;
             } else if let Some(TransitionSnapshot { key, .. }) = self.view_transitions.remove(&id) {
                 txn.delete_image(key);

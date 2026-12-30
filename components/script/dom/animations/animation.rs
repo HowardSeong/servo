@@ -462,6 +462,18 @@ impl Animation {
         self.resample(cx);
     }
 
+    pub(crate) fn holds_view_transition(&self) -> bool {
+        self.GetEffect().is_some_and(|effect| {
+            effect
+                .downcast::<KeyframeEffect>()
+                .is_some_and(|effect| effect.is_transition_overlay())
+        }) && (self.has_pending_action()
+            || matches!(
+                self.play_state(),
+                AnimationPlayState::Running | AnimationPlayState::Paused
+            ))
+    }
+
     fn play_state(&self) -> AnimationPlayState {
         let Some(time) = self.local_time() else {
             if self.uses_scroll_clock() && self.has_pending_action() && !self.pending_play.get() {

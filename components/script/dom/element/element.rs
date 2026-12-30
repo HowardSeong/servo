@@ -505,6 +505,12 @@ impl Element {
     ) -> Vec<DomRoot<Animation>> {
         use script_bindings::codegen::GenericBindings::AnimationBinding::AnimationMethods;
         root.owner_window().layout_reflow(cx, QueryMsg::StyleQuery);
+        let document = root.owner_doc();
+        if let Some(transition) = document.GetActiveViewTransition()
+            && let Some(origin) = document.GetDocumentElement()
+        {
+            transition.refresh_animations(cx, &origin);
+        }
         let mut result = Vec::new();
         let mut owners = rustc_hash::FxHashMap::default();
         for (tree_index, node) in root
