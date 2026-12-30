@@ -117,13 +117,18 @@ static STYLE_THREAD_POOL: Mutex<&LazyLock<style::global_style_data::StyleThreadP
 
 /// Bound the preflight walk in both depth and total visits. The scheduling
 /// decision must not require a complete walk of a large document.
-fn fits_serial_layout_budget(node: ServoLayoutNode<'_>, remaining: &mut usize) -> bool {
+fn fits_serial_layout_budget(node: impl TNode, remaining: &mut usize) -> bool {
     if *remaining == 0 {
         return false;
     }
     *remaining -= 1;
-    node.flat_tree_children()
-        .all(|child| fits_serial_layout_budget(child, remaining))
+    // Stylo's traversal iterator borrows assigned nodes by index. The layout
+    // iterator would first copy the entire list for a wide slot.
+    node.as_element().is_none_or(|element| {
+        element
+            .traversal_children()
+            .all(|child| fits_serial_layout_budget(child, remaining))
+    })
 }
 
 /// A CSS file to style the user agent stylesheet.
@@ -1602,16 +1607,16 @@ impl LayoutThread {
 
         let rayon_pool = STYLE_THREAD_POOL.lock();
         let rayon_pool = rayon_pool.pool();
+        let dangerous_root_element = unsafe { root_element.dangerous_style_element() };
         // For a small flat tree the traversal and damage phases can each
         // enqueue a worker just to wait for it, with no parallel work. Use
         // the existing serial path for all phases, including container queries.
         let rayon_pool = rayon_pool.as_ref().filter(|_| {
             let mut remaining = 16;
-            !fits_serial_layout_budget(root_element.as_node(), &mut remaining)
+            !fits_serial_layout_budget(dangerous_root_element.as_node(), &mut remaining)
         });
 
         let device_has_changed = std::mem::replace(&mut self.device_has_changed, false);
-        let dangerous_root_element = unsafe { root_element.dangerous_style_element() };
         if device_has_changed {
             let sheet_origins_affected_by_device_change = self
                 .stylist
