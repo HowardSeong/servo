@@ -318,6 +318,10 @@ pub(crate) struct OverflowDirection {
 // Layout and paint containment apply to atomic boxes and table cells,
 // but not to ordinary inline boxes or internal table tracks.
 fn layout_or_paint_containment(style: &ComputedValues, flags: FragmentFlags) -> Contain {
+    let containment = *style.get_box().get_contain() & (Contain::LAYOUT | Contain::PAINT);
+    if containment.is_empty() {
+        return containment;
+    }
     let display = style.get_box().display;
     if style.is_inline_box(flags) ||
         (display.outside() == stylo::DisplayOutside::InternalTable &&
@@ -325,7 +329,7 @@ fn layout_or_paint_containment(style: &ComputedValues, flags: FragmentFlags) -> 
     {
         return Contain::empty();
     }
-    *style.get_box().get_contain() & (Contain::LAYOUT | Contain::PAINT)
+    containment
 }
 
 pub(crate) trait ComputedValuesExt {
@@ -374,6 +378,7 @@ pub(crate) trait ComputedValuesExt {
     fn establishes_stacking_context(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_scroll_container(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_or_extends_3d_rendering_context(&self, fragment_flags: FragmentFlags) -> bool;
+    fn position_establishes_containing_block(&self) -> bool;
     fn establishes_containing_block_for_absolute_descendants(
         &self,
         fragment_flags: FragmentFlags,
@@ -608,14 +613,14 @@ impl ComputedValuesExt for ComputedValues {
     /// it applies to this element.
     #[inline]
     fn has_effective_transform_or_perspective(&self, fragment_flags: FragmentFlags) -> bool {
-        self.is_transformable(fragment_flags) && self.has_transform_or_perspective_style()
+        self.has_transform_or_perspective_style() && self.is_transformable(fragment_flags)
     }
 
     /// Returns true if this style has the transform property set, and it applies to this
     /// element.
     #[inline]
     fn has_effective_transform(&self, fragment_flags: FragmentFlags) -> bool {
-        self.is_transformable(fragment_flags) && self.has_transform_style()
+        self.has_transform_style() && self.is_transformable(fragment_flags)
     }
 
     /// Whether the `z-index` property applies to this fragment.
@@ -668,6 +673,11 @@ impl ComputedValuesExt for ComputedValues {
             if overflow.y == Overflow::Visible {
                 overflow.y = Overflow::Clip;
             }
+        }
+
+        // Replaced elements and boxes ignoring overflow both preserve visible.
+        if overflow.x == Overflow::Visible && overflow.y == Overflow::Visible {
+            return overflow;
         }
 
         // From <https://www.w3.org/TR/css-overflow-4/#overflow-control>:
@@ -821,8 +831,8 @@ impl ComputedValuesExt for ComputedValues {
         // > value for transform-style is preserve-3d and which itself is not part of a 3D
         // > rendering context. An element that establishes a 3D rendering context also
         // > participates in that context.
-        self.is_transformable(fragment_flags) &&
-            self.used_transform_style(fragment_flags) == ComputedTransformStyle::Preserve3d
+        self.used_transform_style(fragment_flags) == ComputedTransformStyle::Preserve3d &&
+            self.is_transformable(fragment_flags)
     }
 
     /// Returns true if this fragment establishes a new stacking context and false otherwise.
@@ -869,12 +879,10 @@ impl ComputedValuesExt for ComputedValues {
         // From <https://www.w3.org/TR/css-transforms-2/#transform-style-property>
         // > A computed value of `preserve-3d` for `transform-style` on a transformable element
         // > establishes both a stacking context and a containing block for all descendants.
-        if self.is_transformable(fragment_flags) &&
-            (self.has_transform_or_perspective_style() ||
-                self.used_transform_style(fragment_flags) ==
-                    ComputedTransformStyle::Preserve3d ||
-                will_change_bits
-                    .intersects(WillChangeBits::TRANSFORM | WillChangeBits::PERSPECTIVE))
+        if (self.has_transform_or_perspective_style() ||
+            self.used_transform_style(fragment_flags) == ComputedTransformStyle::Preserve3d ||
+            will_change_bits.intersects(WillChangeBits::TRANSFORM | WillChangeBits::PERSPECTIVE)) &&
+            self.is_transformable(fragment_flags)
         {
             return true;
         }
@@ -956,10 +964,11 @@ impl ComputedValuesExt for ComputedValues {
         &self,
         fragment_flags: FragmentFlags,
     ) -> bool {
-        if self.establishes_containing_block_for_all_descendants(fragment_flags) {
-            return true;
-        }
+        self.position_establishes_containing_block() ||
+            self.establishes_containing_block_for_all_descendants(fragment_flags)
+    }
 
+    fn position_establishes_containing_block(&self) -> bool {
         // From <https://www.w3.org/TR/css-will-change/#valdef-will-change-custom-ident>:
         // > If any non-initial value of a property would cause the element to
         // > generate a containing block for absolutely positioned elements, specifying that property in
@@ -1010,12 +1019,10 @@ impl ComputedValuesExt for ComputedValues {
         // From <https://drafts.csswg.org/css-transforms-2/#transform-style-property>:
         // > A computed value of `preserve-3d` for `transform-style` on a transformable element
         // > establishes both a stacking context and a containing block for all descendants.
-        if self.is_transformable(fragment_flags) &&
-            (self.has_transform_or_perspective_style() ||
-                self.used_transform_style(fragment_flags) ==
-                    ComputedTransformStyle::Preserve3d ||
-                will_change_bits
-                    .intersects(WillChangeBits::TRANSFORM | WillChangeBits::PERSPECTIVE))
+        if (self.has_transform_or_perspective_style() ||
+            self.used_transform_style(fragment_flags) == ComputedTransformStyle::Preserve3d ||
+            will_change_bits.intersects(WillChangeBits::TRANSFORM | WillChangeBits::PERSPECTIVE)) &&
+            self.is_transformable(fragment_flags)
         {
             return true;
         }

@@ -933,10 +933,6 @@ impl BoxFragmentWithStyle<'_> {
         parent_info: &StackingContextParentInfo,
     ) {
         let style = self.style();
-        let establishes_containing_block_for_all_descendants =
-            style.establishes_containing_block_for_all_descendants(self.base.flags);
-        let establishes_containing_block_for_absolute_descendants =
-            style.establishes_containing_block_for_absolute_descendants(self.base.flags);
 
         let original_scroll_node_id = containing_block.scroll_node_id;
         let mut new_scroll_node_id = original_scroll_node_id;
@@ -995,10 +991,12 @@ impl BoxFragmentWithStyle<'_> {
         // Create a new `ContainingBlockInfo` for descendants depending on
         // whether or not this fragment establishes a containing block for
         // absolute and fixed descendants.
-        let new_containing_block_info = if establishes_containing_block_for_all_descendants {
+        let new_containing_block_info = if style
+            .establishes_containing_block_for_all_descendants(self.base.flags)
+        {
             containing_block_info
                 .new_for_absolute_and_fixed_descendants(&containing_block_for_descendants)
-        } else if establishes_containing_block_for_absolute_descendants {
+        } else if style.position_establishes_containing_block() {
             containing_block_info.new_for_absolute_descendants(&containing_block_for_descendants)
         } else {
             containing_block_info
