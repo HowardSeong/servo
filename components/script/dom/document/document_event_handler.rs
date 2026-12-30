@@ -13,7 +13,7 @@ use embedder_traits::{
     InputEventOutcome, InputEventResult, KeyboardEvent as EmbedderKeyboardEvent, MouseButton,
     MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent,
     TouchEvent as EmbedderTouchEvent, TouchEventType, TouchId, TouchPointerType,
-    UntrustedNodeAddress, WheelEvent as EmbedderWheelEvent,
+    UntrustedNodeAddress, WheelEvent as EmbedderWheelEvent, WheelMode,
 };
 #[cfg(feature = "gamepad")]
 use embedder_traits::{
@@ -2362,6 +2362,12 @@ impl DocumentEventHandler {
                     }),
         );
         // https://w3c.github.io/uievents/#event-wheelevents
+        // The compositor scrolls in device pixels. DOM_DELTA_PIXEL exposes CSS
+        // pixels, while line and page counts are independent of display scale.
+        let delta_scale = match event.delta.mode {
+            WheelMode::DeltaPixel => f64::from(self.window.device_pixel_ratio().get()),
+            WheelMode::DeltaLine | WheelMode::DeltaPage => 1.0,
+        };
         let dom_event = WheelEvent::new(
             cx,
             &self.window,
@@ -2384,9 +2390,9 @@ impl DocumentEventHandler {
             // https://docs.rs/winit-gtk/latest/winit/event/enum.MouseScrollDelta.html
             // This is the opposite of wheel delta in uievents
             // https://w3c.github.io/uievents/#dom-wheeleventinit-deltaz
-            Finite::wrap(-event.delta.x),
-            Finite::wrap(-event.delta.y),
-            Finite::wrap(-event.delta.z),
+            Finite::wrap(-event.delta.x / delta_scale),
+            Finite::wrap(-event.delta.y / delta_scale),
+            Finite::wrap(-event.delta.z / delta_scale),
             event.delta.mode as u32,
         );
 
