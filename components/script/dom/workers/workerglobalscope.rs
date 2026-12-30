@@ -432,6 +432,56 @@ pub(crate) struct WorkerGlobalScope {
 }
 
 impl WorkerGlobalScope {
+    /// Use the same request, CSP, response status and MIME checks for importScripts
+    /// and the byte comparison performed by a service worker update.
+    pub(crate) fn fetch_classic_import(
+        &self,
+        cx: &mut JSContext,
+        url: net_traits::blob_url_store::UrlWithBlobClaim,
+    ) -> Result<(ServoUrl, Vec<u8>, bool), Error> {
+        let global_scope = self.upcast::<GlobalScope>();
+        let request =
+            RequestBuilder::new(global_scope.webview_id(), url, global_scope.get_referrer())
+                .destination(Destination::Script)
+                .credentials_mode(CredentialsMode::Include)
+                .parser_metadata(ParserMetadata::NotParserInserted)
+                .use_url_credentials(true)
+                .with_global_scope(global_scope);
+
+        // https://html.spec.whatwg.org/multipage/#fetch-a-classic-worker-imported-script
+        let (url, bytes, muted_errors) = match load_whole_resource(
+            request,
+            &global_scope.resource_threads().sender(),
+            global_scope,
+            &WorkerCspProcessor {
+                global_scope: DomRoot::from_ref(global_scope),
+            },
+            cx,
+        ) {
+            Err(_) => return Err(Error::Network(None)),
+            Ok((metadata, bytes, muted_errors)) => {
+                // Step 7: Check if response status is not an ok status
+                if !metadata.status.is_success() {
+                    return Err(Error::Network(None));
+                }
+
+                // Step 7: Check if the MIME type is not a JavaScript MIME type
+                let not_a_javascript_mime_type =
+                    !metadata.content_type.is_some_and(|content_type| {
+                        let mime: Mime = content_type.into_inner().into();
+                        SCRIPT_JS_MIMES.contains(&mime.essence_str())
+                    });
+                if not_a_javascript_mime_type {
+                    return Err(Error::Network(None));
+                }
+
+                (metadata.final_url, bytes, muted_errors)
+            },
+        };
+
+        Ok((url, bytes, muted_errors))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_inherited(
         init: WorkerGlobalScopeInit,
@@ -936,7 +986,6 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
         }
 
         for url in urls {
-            let global_scope = self.upcast::<GlobalScope>();
             let service_worker =
                 self.downcast::<crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope>();
             let request_url = url.url();
@@ -947,47 +996,7 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
             let (url, bytes, muted_errors) = if let Some(script) = cached {
                 (script.response_url, script.bytes, script.muted_errors)
             } else {
-                let request = RequestBuilder::new(
-                    global_scope.webview_id(),
-                    url,
-                    global_scope.get_referrer(),
-                )
-                .destination(Destination::Script)
-                .credentials_mode(CredentialsMode::Include)
-                .parser_metadata(ParserMetadata::NotParserInserted)
-                .use_url_credentials(true)
-                .with_global_scope(global_scope);
-
-                // https://html.spec.whatwg.org/multipage/#fetch-a-classic-worker-imported-script
-                let (url, bytes, muted_errors) = match load_whole_resource(
-                    request,
-                    &global_scope.resource_threads().sender(),
-                    global_scope,
-                    &WorkerCspProcessor {
-                        global_scope: DomRoot::from_ref(global_scope),
-                    },
-                    cx,
-                ) {
-                    Err(_) => return Err(Error::Network(None)),
-                    Ok((metadata, bytes, muted_errors)) => {
-                        // Step 7: Check if response status is not an ok status
-                        if !metadata.status.is_success() {
-                            return Err(Error::Network(None));
-                        }
-
-                        // Step 7: Check if the MIME type is not a JavaScript MIME type
-                        let not_a_javascript_mime_type =
-                            !metadata.content_type.is_some_and(|content_type| {
-                                let mime: Mime = content_type.into_inner().into();
-                                SCRIPT_JS_MIMES.contains(&mime.essence_str())
-                            });
-                        if not_a_javascript_mime_type {
-                            return Err(Error::Network(None));
-                        }
-
-                        (metadata.final_url, bytes, muted_errors)
-                    }
-                };
+                let (url, bytes, muted_errors) = self.fetch_classic_import(cx, url)?;
 
                 // Record successful fetches before evaluation, including nested imports.
                 if let Some(worker) = service_worker {

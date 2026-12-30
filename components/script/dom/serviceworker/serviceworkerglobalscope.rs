@@ -242,6 +242,10 @@ pub(crate) struct ServiceWorkerGlobalScope {
     #[no_trace]
     imports:
         script_bindings::cell::DomRefCell<Vec<storage_traits::worker_registry::ImportedScript>>,
+    /// Validated responses, promoted only when the new worker imports them.
+    #[no_trace]
+    checked_imports:
+        script_bindings::cell::DomRefCell<Vec<storage_traits::worker_registry::ImportedScript>>,
     imports_frozen: std::cell::Cell<bool>,
     clients: MutNullableDom<super::clients::Clients>,
 }
@@ -288,7 +292,45 @@ impl WorkerEventLoopMethods for ServiceWorkerGlobalScope {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct ScriptSnapshot {
+    pub(crate) source: Arc<Vec<u8>>,
+    pub(crate) imports: Arc<Vec<storage_traits::worker_registry::ImportedScript>>,
+}
+
 impl ServiceWorkerGlobalScope {
+    // Check the previous graph only until the first change. Replay the validated
+    // prefix during evaluation, and let the new code determine the rest of the graph.
+    fn imports_unchanged(
+        &self,
+        cx: &mut JSContext,
+        previous: &ScriptSnapshot,
+    ) -> Result<bool, JobError> {
+        for old in previous.imports.iter() {
+            let url = crate::url::ensure_blob_referenced_by_url_is_kept_alive(
+                self.upcast(),
+                old.request_url.clone(),
+            );
+            let (response_url, bytes, muted_errors) = self
+                .upcast::<WorkerGlobalScope>()
+                .fetch_classic_import(cx, url)
+                .map_err(|_| JobError::TypeError)?;
+            let unchanged = bytes == old.bytes;
+            self.checked_imports.borrow_mut().push(
+                storage_traits::worker_registry::ImportedScript {
+                    request_url: old.request_url.clone(),
+                    response_url,
+                    bytes,
+                    muted_errors,
+                },
+            );
+            if !unchanged {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new_inherited(
         init: WorkerGlobalScopeInit,
@@ -339,6 +381,7 @@ impl ServiceWorkerGlobalScope {
             image_cache,
             cookie_store: Default::default(),
             imports: Default::default(),
+            checked_imports: Default::default(),
             imports_frozen: Default::default(),
             clients: Default::default(),
         }
@@ -416,7 +459,7 @@ impl ServiceWorkerGlobalScope {
         image_cache: Arc<dyn ImageCache>,
         worker_id: ServiceWorkerId,
         installed_source: Option<storage_traits::worker_registry::InstalledScript>,
-        previous_source: Option<Arc<Vec<u8>>>,
+        previous_source: Option<ScriptSnapshot>,
     ) -> JoinHandle<()> {
         let ScopeThings {
             script_url,
@@ -584,8 +627,14 @@ impl ServiceWorkerGlobalScope {
                     },
                 };
 
-                if previous_source.as_deref() == Some(&source) {
-                    report_startup(Ok(None));
+                let unchanged = match previous_source {
+                    Some(previous) if *previous.source == source => {
+                        service_worker_global_scope.imports_unchanged(cx, &previous)
+                    },
+                    _ => Ok(false),
+                };
+                if !matches!(unchanged, Ok(false)) {
+                    report_startup(unchanged.map(|_| None));
                     global_scope.tear_down();
                     worker_global_scope.clear_js_runtime();
                     return;
@@ -772,6 +821,12 @@ impl ServiceWorkerGlobalScope {
         {
             return Ok(Some(script.clone()));
         }
+        let mut checked = self.checked_imports.borrow_mut();
+        if let Some(index) = checked.iter().position(|script| script.request_url == *url) {
+            let script = checked.swap_remove(index);
+            self.remember_import(script.clone());
+            return Ok(Some(script));
+        }
         if self.imports_frozen.get() {
             return Err(crate::dom::bindings::error::Error::Network(None));
         }
@@ -785,6 +840,7 @@ impl ServiceWorkerGlobalScope {
     pub(crate) fn lifecycle_settled(&self, event: LifecycleEvent, failed: bool) {
         let message = match event {
             LifecycleEvent::Install => {
+                self.checked_imports.borrow_mut().clear();
                 self.imports_frozen.set(true);
                 ServiceWorkerMsg::InstallSettled(
                     self.scope_url(),

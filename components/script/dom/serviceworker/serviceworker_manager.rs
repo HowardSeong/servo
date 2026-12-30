@@ -29,7 +29,7 @@ use servo_url::{ImmutableOrigin, ServoUrl};
 use storage_traits::worker_registry::{InstalledScript, Operation};
 
 use crate::dom::serviceworkerglobalscope::{
-    ServiceWorkerControlMsg, ServiceWorkerGlobalScope, ServiceWorkerScriptMsg,
+    ScriptSnapshot, ServiceWorkerControlMsg, ServiceWorkerGlobalScope, ServiceWorkerScriptMsg,
 };
 use crate::dom::serviceworkerregistration::longest_prefix_match;
 use crate::event_loop::svg_font::SvgFontResolver;
@@ -112,7 +112,7 @@ struct WorkerThread {
     closing: Arc<AtomicBool>,
     skip_waiting: bool,
     source: Option<Arc<Vec<u8>>>,
-    imports: Vec<storage_traits::worker_registry::ImportedScript>,
+    imports: Arc<Vec<storage_traits::worker_registry::ImportedScript>>,
 }
 
 impl Drop for WorkerThread {
@@ -188,7 +188,7 @@ impl ServiceWorkerRegistration {
                 closing,
                 skip_waiting: false,
                 source: None,
-                imports: Vec::new(),
+                imports: Arc::default(),
             },
         );
     }
@@ -425,6 +425,7 @@ impl ServiceWorkerManager {
             Arc::new(SvgFontResolver::new(self.font_context.clone())),
         );
         let main_script = Arc::new(source.source.clone());
+        let imports = Arc::new(source.imports.clone());
         let (mut worker, join_handle, control_sender, context, closing) = update_serviceworker(
             registration.id,
             self.own_sender.clone(),
@@ -437,7 +438,9 @@ impl ServiceWorkerManager {
             None,
         );
         registration.note_worker_thread(id, join_handle, control_sender, context, closing);
-        registration.threads.get_mut(&id).unwrap().source = Some(main_script);
+        let thread = registration.threads.get_mut(&id).unwrap();
+        thread.source = Some(main_script);
+        thread.imports = imports;
         worker.state = ServiceWorkerState::Activated;
         registration.active_worker = Some(worker);
     }
@@ -622,7 +625,7 @@ impl ServiceWorkerManager {
                     {
                         let record = InstalledScript {
                             scope: scope.clone(),
-                            imports: std::mem::take(&mut thread.imports),
+                            imports: thread.imports.as_ref().clone(),
                             url: worker.script_url.clone(),
                             source: source.as_ref().clone(),
                         };
@@ -1155,7 +1158,7 @@ impl ServiceWorkerManager {
                 self.constellation_sender.clone(),
             );
         }
-        registration.threads.get_mut(&id).unwrap().imports = imports;
+        registration.threads.get_mut(&id).unwrap().imports = Arc::new(imports);
         // Step 19: Run the Update Worker State algorithm
         // passing registration’s waiting worker and "installed" as the arguments.
         // Note: running here so the worker passed to the registration below is in the right state.
@@ -1214,12 +1217,20 @@ impl ServiceWorkerManager {
                     registration
                         .threads
                         .get(&worker.id)
-                        .and_then(|thread| thread.source.clone())
+                        .and_then(|thread| {
+                            Some(ScriptSnapshot {
+                                source: thread.source.clone()?,
+                                imports: thread.imports.clone(),
+                            })
+                        })
                         .or_else(|| {
                             registration
                                 .dormant
                                 .as_ref()
-                                .map(|(_, record)| Arc::new(record.source.clone()))
+                                .map(|(_, record)| ScriptSnapshot {
+                                    source: Arc::new(record.source.clone()),
+                                    imports: Arc::new(record.imports.clone()),
+                                })
                         })
                 });
                 // Very roughly steps 5 to 18.
@@ -1366,7 +1377,7 @@ fn update_serviceworker(
     image_cache: Arc<dyn ImageCache>,
     worker_id: ServiceWorkerId,
     installed_source: Option<InstalledScript>,
-    previous_source: Option<Arc<Vec<u8>>>,
+    previous_source: Option<ScriptSnapshot>,
 ) -> (
     ServiceWorker,
     JoinHandle<()>,
