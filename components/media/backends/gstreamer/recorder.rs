@@ -8,8 +8,10 @@ use gst::prelude::*;
 use gstreamer as gst;
 use gstreamer_app::{AppSink, AppSinkCallbacks, AppSrc};
 use servo_media_streams::Recording;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Instant;
 
 #[derive(Clone, Default)]
 pub(crate) struct AudioTaps(Arc<Mutex<Vec<Weak<Input>>>>);
@@ -19,7 +21,53 @@ struct Input {
     paused: AtomicBool,
     failed: AtomicBool,
     timestamp: AtomicU64,
-    format: Mutex<Option<(u32, u32)>>,
+    audio: Mutex<RecordingAudio>,
+}
+
+// The graph can render hundreds of milliseconds ahead while the system
+// audio device primes. Keep those blocks in order until their capture time,
+// rather than allowing a burst to extend the recording past pause/stop.
+struct RecordingAudio {
+    format: Option<(u32, u32)>,
+    started: Instant,
+    origin: u64,
+    queued_bytes: usize,
+    pending: VecDeque<gst::Buffer>,
+}
+
+impl RecordingAudio {
+    fn new() -> Self {
+        Self {
+            format: None,
+            started: Instant::now(),
+            origin: 0,
+            queued_bytes: 0,
+            pending: VecDeque::new(),
+        }
+    }
+
+    fn drain(&mut self, input: &Input) -> Result<(), ()> {
+        let until = self
+            .origin
+            .saturating_add(self.started.elapsed().as_nanos() as u64);
+        while let Some(buffer) = self.pending.front() {
+            let pts = input.timestamp.load(Ordering::Relaxed);
+            let duration = buffer.duration().ok_or(())?.nseconds();
+            if pts >= until {
+                break;
+            }
+            let mut sample = self.pending.pop_front().ok_or(())?;
+            self.queued_bytes -= sample.size();
+            sample
+                .make_mut()
+                .set_pts(gst::ClockTime::from_nseconds(pts));
+            input.src.push_buffer(sample).map_err(|_| ())?;
+            input
+                .timestamp
+                .store(pts.saturating_add(duration), Ordering::Relaxed);
+        }
+        Ok(())
+    }
 }
 
 impl AudioTaps {
@@ -45,21 +93,23 @@ impl Input {
             return Err(());
         }
         let key = (audio.rate(), audio.channels());
-        let mut format = self.format.lock().map_err(|_| ())?;
+        let mut clock = self.audio.lock().map_err(|_| ())?;
         if self.paused.load(Ordering::Acquire) {
             return Ok(());
         }
-        if *format != Some(key) {
+        if clock.format != Some(key) {
+            clock.drain(self)?;
+            clock.pending.clear();
+            clock.queued_bytes = 0;
             self.src.set_caps(Some(&audio.to_caps().map_err(|_| ())?));
-            *format = Some(key);
+            clock.format = Some(key);
         }
-        let mut sample = buffer.clone();
-        let duration = sample.duration().ok_or(())?.nseconds();
-        let pts = self.timestamp.fetch_add(duration, Ordering::Relaxed);
-        sample
-            .make_mut()
-            .set_pts(gst::ClockTime::from_nseconds(pts));
-        self.src.push_buffer(sample).map(|_| ()).map_err(|_| ())
+        clock.queued_bytes = clock.queued_bytes.saturating_add(buffer.size());
+        if clock.queued_bytes > 4 * 1024 * 1024 {
+            return Err(());
+        }
+        clock.pending.push_back(buffer.clone());
+        clock.drain(self)
     }
 }
 
@@ -149,7 +199,7 @@ impl Recorder {
                 paused: AtomicBool::new(false),
                 failed: AtomicBool::new(false),
                 timestamp: AtomicU64::new(0),
-                format: Mutex::new(None),
+                audio: Mutex::new(RecordingAudio::new()),
             }))
         } else {
             None
@@ -209,7 +259,23 @@ impl Recording for Recorder {
     }
     fn pause(&self, paused: bool) {
         if let Some(input) = &self.input {
-            input.paused.store(paused, Ordering::Release);
+            let Ok(mut clock) = input.audio.lock() else {
+                input.failed.store(true, Ordering::Release);
+                return;
+            };
+            if input.paused.swap(paused, Ordering::AcqRel) == paused {
+                return;
+            }
+            if paused {
+                if clock.drain(input).is_err() {
+                    input.failed.store(true, Ordering::Release);
+                }
+                clock.pending.clear();
+                clock.queued_bytes = 0;
+            } else {
+                clock.started = Instant::now();
+                clock.origin = input.timestamp.load(Ordering::Relaxed);
+            }
         }
     }
     fn take_bytes(&self) -> Vec<u8> {
@@ -222,8 +288,6 @@ impl Recording for Recorder {
         self.pause(true);
         let mut has_data = self.has_frame.load(Ordering::Acquire);
         if let Some(input) = &self.input {
-            // Drain a push that already passed the pause check before sending EOS.
-            drop(input.format.lock().map_err(|_| ())?);
             if input.failed.load(Ordering::Acquire) {
                 return Err(());
             }
