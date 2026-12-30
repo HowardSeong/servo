@@ -13,6 +13,8 @@ pub(crate) mod audioparam;
 pub(crate) mod audioscheduledsourcenode;
 pub(crate) mod audiotrack;
 pub(crate) mod audiotracklist;
+pub(crate) mod audioworklet;
+pub(crate) mod audioworkletglobalscope;
 pub(crate) mod baseaudiocontext;
 pub(crate) mod biquadfilternode;
 pub(crate) mod channelmergernode;

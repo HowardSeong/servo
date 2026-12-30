@@ -23,7 +23,7 @@ use crate::dom::types::{TestWorkletGlobalScope, WorkletGlobalScope};
 use crate::dom::window::Window;
 use crate::dom::worklet::Worklet;
 use crate::dom::workletglobalscope::WorkletGlobalScopeType;
-use crate::dom::{RootedPromise, StatelessWorkletThreadPool};
+use crate::dom::{RootedPromise, WorkletPool};
 
 #[dom_struct]
 pub(crate) struct TestWorklet {
@@ -49,7 +49,7 @@ impl TestWorklet {
             cx,
             window,
             WorkletGlobalScopeType::Test,
-            Box::new(|| Rc::new(StatelessWorkletThreadPool::spawn(worklet_global_scope_init))),
+            Box::new(|| Rc::new(WorkletPool::spawn(worklet_global_scope_init))),
         );
         reflect_dom_object_with_proto(
             cx,

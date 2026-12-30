@@ -114,7 +114,7 @@ use webrender_api::units::{
     DeviceIntSize, DevicePixel, LayoutPixel, LayoutPoint, LayoutRect, LayoutSize,
 };
 
-use crate::dom::StatelessWorkletThreadPool;
+use crate::dom::WorkletPool;
 use crate::dom::bindings::callback::{ExceptionHandling, RootedCallback, TracedCallback};
 use crate::dom::bindings::codegen::Bindings::AnimationFrameProviderBinding::FrameRequestCallback;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
@@ -802,7 +802,7 @@ impl Window {
             cx,
             self,
             WorkletGlobalScopeType::Paint,
-            Box::new(|| Rc::new(StatelessWorkletThreadPool::spawn(worklet_global_scope_init))),
+            Box::new(|| Rc::new(WorkletPool::spawn(worklet_global_scope_init))),
         )
     }
 

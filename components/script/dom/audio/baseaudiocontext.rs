@@ -122,6 +122,7 @@ pub(crate) struct BaseAudioContext {
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-destination>
     destination: MutNullableDom<AudioDestinationNode>,
     listener: MutNullableDom<AudioListener>,
+    audio_worklet: MutNullableDom<crate::dom::audioworklet::AudioWorklet>,
     /// Resume promises which are soon to be fulfilled by a queued task.
     in_flight_resume_promises_queue: DomRefCell<VecDeque<(BoxedSliceOfPromises, ErrorResult)>>,
     /// <https://webaudio.github.io/web-audio-api/#pendingresumepromises>
@@ -161,6 +162,7 @@ impl BaseAudioContext {
             audio_context_impl,
             destination: Default::default(),
             listener: Default::default(),
+            audio_worklet: Default::default(),
             in_flight_resume_promises_queue: Default::default(),
             pending_resume_promises: Default::default(),
             decode_resolvers: Default::default(),
@@ -350,6 +352,17 @@ impl BaseAudioContext {
 }
 
 impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
+    /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-audioworklet>
+    fn AudioWorklet(&self, cx: &mut JSContext) -> DomRoot<crate::dom::audioworklet::AudioWorklet> {
+        self.audio_worklet.or_init(|| {
+            crate::dom::audioworklet::AudioWorklet::new(
+                cx,
+                self.global().as_window(),
+                self.sample_rate,
+            )
+        })
+    }
+
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-samplerate>
     fn SampleRate(&self) -> Finite<f32> {
         Finite::wrap(self.sample_rate)

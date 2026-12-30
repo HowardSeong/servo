@@ -105,6 +105,18 @@ impl WorkletGlobalScope {
                 cx,
                 closing,
             )),
+            WorkletGlobalScopeType::Audio(rate) => DomRoot::upcast(
+                crate::dom::audioworkletglobalscope::AudioWorkletGlobalScope::new(
+                    pipeline_id,
+                    base_url,
+                    inherited_secure_context,
+                    executor,
+                    init,
+                    cx,
+                    closing,
+                    rate,
+                ),
+            ),
             WorkletGlobalScopeType::Paint => DomRoot::upcast(PaintWorkletGlobalScope::new(
                 cx,
                 pipeline_id,
@@ -282,4 +294,5 @@ pub(crate) enum WorkletGlobalScopeType {
     Test,
     /// A paint worklet
     Paint,
+    Audio(f32),
 }
