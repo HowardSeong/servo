@@ -9,8 +9,10 @@ use app_units::Au;
 use atomic_refcell::{AtomicRef, AtomicRefCell};
 use style::logical_geometry::LogicalAxis;
 use style::properties::ComputedValues;
+use style::properties::longhands::box_sizing::computed_value::T as BoxSizing;
 use style::values::computed::CSSPixelLength;
 use style::values::computed::length_percentage::CalcLengthPercentage;
+use style::values::generics::length::GenericSize;
 use style::values::specified::align::AlignFlags;
 use style::values::specified::box_::DisplayInside;
 use style::{Atom, Zero};
@@ -550,6 +552,40 @@ impl TaffyContainerContext<'_> {
                     .collect(),
             ));
         }
+    }
+
+    // Taffy's min_size accepts lengths, percentages and auto. Auto can
+    // become zero across flexible tracks, unlike an explicit intrinsic
+    // minimum. Only pass a definite length if the other axis cannot change it.
+    #[cold]
+    fn measure_inline_minimum(&self, child: &TaffyItemBox, max_content: bool) -> Option<f32> {
+        let TaffyItemBoxInner::InFlowBox(context) = &child.taffy_level_box else {
+            return None;
+        };
+        if context.is_replaced() ||
+            context.layout_style().is_table() ||
+            (context.is_grid() && Subgrid::applies(context.style())) ||
+            context
+                .preferred_aspect_ratio(&LogicalVec2::zero(), self.style.writing_mode)
+                .is_some()
+        {
+            return None;
+        }
+        let constraints = ConstraintSpace::new(
+            SizeConstraint::default(),
+            context.style(),
+            None,
+            self.style.writing_mode,
+        );
+        let measured = context.inline_content_sizes(self.layout_context, &constraints);
+        if measured.depends_on_block_constraints {
+            return None;
+        }
+        Some(if max_content {
+            measured.sizes.max_content.to_f32_px()
+        } else {
+            measured.sizes.min_content.to_f32_px()
+        })
     }
 
     fn vertical_tracks(&self) -> bool {
@@ -1188,9 +1224,27 @@ impl taffy::LayoutGridContainer for TaffyContainerContext<'_> {
             |item| item.node.borrow(),
         );
         let fragment_flags = child.with_base(|base| base.base_fragment_info.flags);
+        let vertical = self.vertical_tracks();
+        let position = child.style.get_position();
+        let minimum = if vertical {
+            &position.min_height
+        } else {
+            &position.min_width
+        };
+        let intrinsic_inline_minimum = match minimum {
+            GenericSize::MinContent | GenericSize::MaxContent
+                if contribution.is_none() &&
+                    position.box_sizing == BoxSizing::ContentBox &&
+                    child.style.writing_mode.is_vertical() == vertical =>
+            {
+                self.measure_inline_minimum(&child, matches!(minimum, GenericSize::MaxContent))
+            },
+            _ => None,
+        };
         let stylo_style = AtomicRef::map(child, |c| &*c.style);
         let mut wrapper = TaffyStyloStyle::new(stylo_style, fragment_flags);
-        wrapper.vertical_mode = self.vertical_tracks().then_some(self.style.writing_mode);
+        wrapper.intrinsic_inline_minimum = intrinsic_inline_minimum;
+        wrapper.vertical_mode = vertical.then_some(self.style.writing_mode);
         // With projected measurements, freeze both axes so those extra
         // items cannot reserve cells ahead of the real grid children.
         if self.contributions.is_empty() {

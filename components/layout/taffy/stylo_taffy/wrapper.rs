@@ -23,6 +23,7 @@ pub struct TaffyStyloStyle<'grid, T: Deref<Target = ComputedValues>> {
     pub style: T,
     pub vertical_mode: Option<style::logical_geometry::WritingMode>,
     pub measuring_inline: bool,
+    pub(crate) intrinsic_inline_minimum: Option<f32>,
     pub rtl: bool,
     pub baseline_shift: Option<crate::taffy::subgrid::BaselineShift>,
     pub span_correction: taffy::Size<f32>,
@@ -130,6 +131,7 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<'_, T> {
             subgrid: None,
             vertical_mode: None,
             measuring_inline: false,
+            intrinsic_inline_minimum: None,
             rtl: false,
             baseline_shift: None,
             span_correction: taffy::Size::ZERO,
@@ -233,10 +235,14 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<'_,
             return taffy::style_helpers::zero();
         }
         let position_styles = self.style.get_position();
-        self.grid_size(taffy::Size {
+        let mut minimum = self.grid_size(taffy::Size {
             width: convert::min_size(&position_styles.min_width),
             height: convert::min_size(&position_styles.min_height),
-        })
+        });
+        if let Some(inline) = self.intrinsic_inline_minimum {
+            minimum.width = taffy::LengthPercentageAuto::length(inline);
+        }
+        minimum
     }
 
     #[inline]
