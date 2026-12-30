@@ -292,6 +292,8 @@ pub struct ScriptThread {
     last_render_opportunity_time: Cell<Option<Instant>>,
     /// Requests added after the start must wait until the next idle period.
     idle_period: Cell<Option<(Instant, Instant)>>,
+    /// Top-level documents torn down since the last navigation collection.
+    retired_documents: Cell<u8>,
     /// State that is common to `WebView`s to be shared with all of their `Pipeline`s. Each
     /// is stored as a `Weak` and pruned lazily so that there does not need to be any
     /// management when `WebView`s are closed.
@@ -1001,6 +1003,7 @@ impl ScriptThread {
                     documents: DomRefCell::new(DocumentCollection::default()),
                     last_render_opportunity_time: Default::default(),
                     idle_period: Default::default(),
+                    retired_documents: Cell::new(0),
                     window_proxies: Default::default(),
                     incomplete_loads: DomRefCell::new(vec![]),
                     incomplete_parser_contexts: IncompleteParserContexts(RefCell::new(vec![])),
@@ -1447,7 +1450,39 @@ impl ScriptThread {
         };
         let Some(((idle, queued, handle), id)) = request else {
             self.idle_period.set(None);
-            return Some(receive(None));
+            // Coalesce discarded documents on this script thread. Let timers,
+            // input, frame callbacks and pending loads take priority. Wait on
+            // the normal selector so new work interrupts the quiet interval.
+            if self.retired_documents.get() < 8 ||
+                active.is_empty() ||
+                self.closing.load(Ordering::SeqCst) ||
+                !self.incomplete_loads.borrow().is_empty()
+            {
+                return Some(receive(None));
+            }
+            let quiet_until = now + Duration::from_millis(32);
+            let limit = quiet_until + Duration::from_millis(12);
+            if self.idle_deadline(limit) < limit {
+                return Some(receive(None));
+            }
+            let message = receive(Some(quiet_until));
+            if !matches!(message, MixedMessage::TimerFired) || Instant::now() < quiet_until {
+                return Some(message);
+            }
+            if let Some(ready) = self.receivers.try_recv(&self.task_queue, active) {
+                return Some(ready);
+            }
+            let limit = Instant::now() + Duration::from_millis(12);
+            if !self.closing.load(Ordering::SeqCst) && self.idle_deadline(limit) == limit {
+                self.retired_documents.set(0);
+                // All document borrows have ended. Collect only the current
+                // script runtime, never other event loops in the browser.
+                #[expect(unsafe_code)]
+                unsafe {
+                    JS_GC(cx, GCReason::API);
+                }
+            }
+            return Some(message);
         };
         if self.closing.load(Ordering::SeqCst) {
             return Some(receive(None));
@@ -3602,6 +3637,10 @@ impl ScriptThread {
 
                 debug!("{pipeline_id}: Clearing JavaScript runtime");
                 window.clear_js_runtime();
+                if window.is_top_level() {
+                    self.retired_documents
+                        .set(self.retired_documents.get().saturating_add(1));
+                }
             }
         }
 
