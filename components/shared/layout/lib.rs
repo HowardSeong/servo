@@ -885,6 +885,9 @@ impl ReflowRequest {
 /// A pending restyle.
 #[derive(Debug, Default, MallocSizeOf)]
 pub struct PendingRestyle {
+    /// A sibling mutation may have changed computed values inside CSS keyframes.
+    pub refresh_keyframes: bool,
+
     /// If this element had a state or attribute change since the last restyle, track
     /// the original condition of the element.
     pub snapshot: Option<Snapshot>,

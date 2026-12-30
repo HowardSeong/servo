@@ -55,7 +55,7 @@ use crate::dom::htmldetailselement::DetailsNameGroups;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::{VirtualMethods, vtable_for};
 use crate::dom::node::{
-    BindContext, IsShadowTree, Node, NodeDamage, NodeFlags, NodeTraits, UnbindContext,
+    BindContext, ChildrenMutation, IsShadowTree, Node, NodeDamage, NodeFlags, NodeTraits, UnbindContext,
     VecPreOrderInsertionHelper,
 };
 use crate::dom::sanitizer::Sanitizer;
@@ -679,6 +679,13 @@ impl ShadowRootMethods<crate::DomTypeHolder> for ShadowRoot {
 impl VirtualMethods for ShadowRoot {
     fn super_type(&self) -> Option<&dyn VirtualMethods> {
         Some(self.upcast::<DocumentFragment>() as &dyn VirtualMethods)
+    }
+
+    fn children_changed(&self, cx: &mut JSContext, mutation: &ChildrenMutation) {
+        if let Some(parent) = self.super_type() {
+            parent.children_changed(cx, mutation);
+        }
+        self.host_unrooted(cx.no_gc()).restyle_changed_children(cx.no_gc(), self.upcast::<Node>());
     }
 
     fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {

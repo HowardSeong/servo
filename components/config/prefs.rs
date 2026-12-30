@@ -89,6 +89,10 @@ pub fn set(preferences: Preferences) {
         preferences.layout_css_display_animations_enabled
     );
     stylo_static_prefs::set_pref!(
+        "layout.css.tree-counting-functions.enabled",
+        preferences.layout_css_tree_counting_functions_enabled
+    );
+    stylo_static_prefs::set_pref!(
         "layout.css.grid-template-subgrid-value.enabled",
         preferences.layout_css_subgrid_enabled
     );
@@ -397,6 +401,7 @@ pub struct Preferences {
     pub layout_css_scroll_driven_animations_enabled: bool,
     pub layout_css_scroll_behavior_enabled: bool,
     pub layout_css_display_animations_enabled: bool,
+    pub layout_css_tree_counting_functions_enabled: bool,
     pub layout_css_subgrid_enabled: bool,
     pub layout_css_at_scope_enabled: bool,
     pub layout_css_has_selector_enabled: bool,
@@ -669,6 +674,7 @@ impl Preferences {
             layout_css_scroll_driven_animations_enabled: false,
             layout_css_scroll_behavior_enabled: false,
             layout_css_display_animations_enabled: false,
+            layout_css_tree_counting_functions_enabled: false,
             layout_css_subgrid_enabled: false,
             layout_css_at_scope_enabled: false,
             layout_css_has_selector_enabled: false,

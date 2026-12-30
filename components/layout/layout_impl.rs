@@ -1526,7 +1526,7 @@ impl LayoutThread {
         mut accessibility_damage: Option<&mut AccessibilityDamageMap<'dom>>,
     ) -> (ReflowPhasesRun, IFrameSizes, WebFontSetDifference) {
         let mut snapshot_map = SnapshotMap::new();
-        let _snapshot_setter = match reflow_request.restyle.as_mut() {
+        let snapshot_setter = match reflow_request.restyle.as_mut() {
             Some(restyle) => SnapshotSetter::new(restyle, &mut snapshot_map),
             None => return Default::default(),
         };
@@ -1587,7 +1587,8 @@ impl LayoutThread {
                 &snapshot_map,
                 reflow_request.animation_timeline_value,
                 &reflow_request.animations,
-                match reflow_request.stylesheets_changed() {
+                // Recompute existing keyframes without restarting their timelines.
+                match reflow_request.stylesheets_changed() || snapshot_setter.refresh_keyframes {
                     true => TraversalFlags::ForCSSRuleChanges,
                     false => TraversalFlags::empty(),
                 },
@@ -2373,6 +2374,7 @@ impl Debug for LayoutFontMetricsProvider {
 
 struct SnapshotSetter<'dom> {
     elements_with_snapshot: Vec<ServoLayoutElement<'dom>>,
+    refresh_keyframes: bool,
 }
 
 impl SnapshotSetter<'_> {
@@ -2386,7 +2388,9 @@ impl SnapshotSetter<'_> {
             .map(|r| unsafe { ServoLayoutNode::new(&r.0).as_element().unwrap() })
             .collect();
 
+        let mut refresh_keyframes = false;
         for (element, restyle) in restyles {
+            refresh_keyframes |= restyle.refresh_keyframes;
             let element = unsafe { ServoLayoutNode::new(&element).as_element().unwrap() };
 
             // If we haven't styled this node yet, we don't need to track a
@@ -2411,6 +2415,7 @@ impl SnapshotSetter<'_> {
         }
         Self {
             elements_with_snapshot,
+            refresh_keyframes,
         }
     }
 }

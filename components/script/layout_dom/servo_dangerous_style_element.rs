@@ -1025,6 +1025,13 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
             let Some(p) = self.as_node().parent_element()
         {
             p.element.insert_selector_flags(flags);
+        } else if parent_flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR) &&
+            self.parent_node_is_shadow_root() &&
+            let Some(host) = self.containing_shadow_host()
+        {
+            // A ShadowRoot has no element selector flags. Track structural
+            // dependencies of its direct children on the host instead.
+            host.element.insert_selector_flags(ElementSelectorFlags::HAS_SLOW_SELECTOR);
         }
     }
 

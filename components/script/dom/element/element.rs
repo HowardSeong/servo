@@ -48,6 +48,7 @@ use selectors::matching::ElementSelectorFlags;
 use selectors::parser::SelectorList;
 use selectors::sink::Push;
 use servo_arc::{Arc as ServoArc, ArcBorrow as ServoArcBorrow};
+use servo_config::pref;
 use servo_url::ServoUrl;
 use style::applicable_declarations::ApplicableDeclarationBlock;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
@@ -450,6 +451,21 @@ impl Element {
             if !flags.intersects(Flags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR) {
                 break;
             }
+        }
+    }
+
+    pub(crate) fn restyle_changed_children(&self, no_gc: &NoGC, parent: &Node) {
+        if !self.get_selector_flags().intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR) {
+            return;
+        }
+        self.restyle_structural_subtree(no_gc);
+        if self.node.is_connected() &&
+            pref!(layout_css_tree_counting_functions_enabled) &&
+            parent.children_unrooted(no_gc).any(|child| child.get_flag(NodeFlags::HAS_EVER_ANIMATED))
+        {
+            self.node.owner_document_unrooted(no_gc)
+                .ensure_pending_restyle(self)
+                .refresh_keyframes = true;
         }
     }
 
@@ -6112,7 +6128,7 @@ impl VirtualMethods for Element {
         let flags = self.get_selector_flags();
         if flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR) {
             // All children of this node need to be restyled when any child changes.
-            self.restyle_structural_subtree(cx.no_gc());
+            self.restyle_changed_children(cx.no_gc(), &self.node);
         } else {
             if flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS) &&
                 let Some(next_child) = mutation.next_child()
