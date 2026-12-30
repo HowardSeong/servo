@@ -747,12 +747,13 @@ pub fn process_resolved_style_request(
         // > resolved value special case properties.
         //
         // > When an element generates a grid container box...
-        let specific_layout_info = fragment
-            .retrieve_box_fragment()
-            .and_then(|box_fragment| box_fragment.specific_layout_info().as_deref().cloned());
-        if display.inside() == DisplayInside::Grid &&
-            let Some(SpecificLayoutInfo::Grid(info)) = specific_layout_info &&
-            let Some(value) = resolve_grid_template(&info, style, longhand_id)
+        // Other properties do not need track or collapsed table data.
+        // Borrow the finalized grid for the duration of serialization only.
+        if matches!(longhand_id, LonghandId::GridTemplateRows | LonghandId::GridTemplateColumns) &&
+            display.inside() == DisplayInside::Grid &&
+            let Some(box_fragment) = fragment.retrieve_box_fragment() &&
+            let Some(SpecificLayoutInfo::Grid(info)) = box_fragment.specific_layout_info().as_deref() &&
+            let Some(value) = resolve_grid_template(info, style, longhand_id)
         {
             return value;
         }
@@ -869,7 +870,8 @@ fn resolve_grid_template(
         // > When an element generates a grid container box, the resolved value of its grid-template-rows or
         // > grid-template-columns property in a standalone axis is the used value, serialized with:
         GenericGridTemplateComponent::None | GenericGridTemplateComponent::TrackList(_) => {
-            (!track_info.positions.is_empty()).then(|| track_info.to_track_list_string(1.0))
+            (!track_info.positions.is_empty())
+                .then(|| track_info.to_track_list_string(style.effective_zoom.value()))
         },
 
         // <https://drafts.csswg.org/css-grid/#resolved-track-list-subgrid>
