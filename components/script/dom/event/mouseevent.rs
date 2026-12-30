@@ -267,6 +267,11 @@ impl MouseEvent {
             None,
         );
 
+        // A hover move reports button 0 but no legacy button is held.
+        if input_event.pressed_mouse_buttons.is_empty() {
+            mouse_event.uievent.set_which(0);
+        }
+
         let event = mouse_event.upcast::<Event>();
         event.set_composed(composed);
         event.set_trusted(true);
