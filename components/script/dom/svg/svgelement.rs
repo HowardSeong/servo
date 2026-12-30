@@ -362,6 +362,18 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
             let Some(value) = element.get_attr_val_for_layout(&ns!(), name) else {
                 return;
             };
+            // SVG transform lists allow whitespace separators and rotation
+            // about a point. Keep the CSS parser for units and variables.
+            let matrix;
+            let value = if property == "transform"
+                && !value.trim().is_empty()
+                && let Ok(m) = value.parse::<svgtypes::Transform>()
+            {
+                matrix = format!("matrix({},{},{},{},{},{})", m.a, m.b, m.c, m.d, m.e, m.f);
+                &matrix
+            } else {
+                value
+            };
             let mut source = SourcePropertyDeclaration::default();
             let mut parser = cssparser::Parser::new(value);
             let result = parser.parse_entirely(|input| {

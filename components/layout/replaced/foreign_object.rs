@@ -10,14 +10,128 @@ use crate::flow::{BlockFormattingContext, BlockFormattingContextKind};
 use crate::fragment_tree::{BoxFragment, PhysicalBoxSides};
 use crate::positioned::PositioningContext;
 use euclid::default::Transform2D;
+use style::values::computed::basic_shape::{BasicShape, ClipPath, InsetRect};
 use style::values::computed::transform::{Matrix, TransformOperation};
+use style::values::computed::url::ComputedUrl;
+use style::values::generics::basic_shape::ShapeGeometryBox;
+use style::values::generics::rect::Rect;
 use style::values::generics::transform::GenericTransform;
+
+#[derive(Clone, Debug, MallocSizeOf)]
+struct RectClip {
+    geometry: ServoArc<ComputedValues>,
+    normalized: bool,
+}
+
+impl RectClip {
+    fn collect(root: ServoLayoutNode<'_>) -> std::collections::HashMap<String, Self> {
+        // Descendants of display:none may have no computed style.
+        let primary = |node: ServoLayoutNode<'_>| {
+            node.as_element()?
+                .style_data()?
+                .element_data
+                .borrow()
+                .styles
+                .get_primary()
+                .cloned()
+        };
+        let mut clips = std::collections::HashMap::new();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            let Some(element) = node.as_element() else {
+                continue;
+            };
+            match &**element.local_name() {
+                "svg" | "defs" | "g" => stack.extend(node.flat_tree_children()),
+                "clipPath" => {
+                    let Some(id) = element.attribute_as_str(&web_atoms::ns!(), &"id".into()) else {
+                        continue;
+                    };
+                    let mut children = node
+                        .flat_tree_children()
+                        .filter(|n| n.as_element().is_some());
+                    let Some(child) = children.next() else {
+                        continue;
+                    };
+                    if children.next().is_some()
+                        || &**child.as_element().unwrap().local_name() != "rect"
+                    {
+                        continue;
+                    }
+                    let (Some(geometry), Some(path)) = (primary(child), primary(node)) else {
+                        continue;
+                    };
+                    if !geometry.get_transform().0.is_empty() || !path.get_transform().0.is_empty()
+                    {
+                        continue;
+                    }
+                    let normalized = element
+                        .attribute_as_str(&web_atoms::ns!(), &"clipPathUnits".into())
+                        == Some("objectBoundingBox");
+                    clips.insert(
+                        id.to_owned(),
+                        Self {
+                            geometry,
+                            normalized,
+                        },
+                    );
+                },
+                _ => {},
+            }
+        }
+        clips
+    }
+
+    // Convert SVG coordinates to a CSS inset on the fragment only. Both
+    // painting and hit testing then use the same transformed clip chain.
+    fn resolve(&self, [x, y, width, height]: [f32; 4], [vw, vh]: [f32; 2]) -> ClipPath {
+        use style::values::computed::{Length, LengthPercentage, Size};
+        let (sx, sy, ox, oy, bx, by) = if self.normalized {
+            (width, height, 0., 0., 1., 1.)
+        } else {
+            (1., 1., x, y, vw, vh)
+        };
+        let extent = |size: &Size, basis| match size {
+            Size::LengthPercentage(value) => value.0.resolve(Length::new(basis)).px(),
+            _ => 0.,
+        };
+        let rect = &self.geometry;
+        let left = rect.get_x().resolve(Length::new(bx)).px() * sx - ox;
+        let top = rect.get_y().resolve(Length::new(by)).px() * sy - oy;
+        let w = extent(rect.get_width(), bx);
+        let h = extent(rect.get_height(), by);
+        let right = width - left - w * sx;
+        let bottom = height - top - h * sy;
+        use style::values::computed::NonNegativeLengthPercentageOrAuto as Radius;
+        use style::values::generics::NonNegative;
+        use style::values::generics::border::{BorderCornerRadius, BorderRadius};
+        let radius = |value: &Radius, basis| match value {
+            Radius::LengthPercentage(value) => Some(value.0.resolve(Length::new(basis)).px()),
+            Radius::Auto => None,
+        };
+        let rx = radius(rect.get_rx(), bx);
+        let ry = radius(rect.get_ry(), by);
+        let px = |v| LengthPercentage::new_length(Length::new(v));
+        let corner = BorderCornerRadius::new(
+            NonNegative(px(rx.or(ry).unwrap_or(0.).min(w * 0.5) * sx)),
+            NonNegative(px(ry.or(rx).unwrap_or(0.).min(h * 0.5) * sy)),
+        );
+        ClipPath::Shape(
+            Box::new(BasicShape::Rect(InsetRect {
+                rect: Rect(px(top), px(right), px(bottom), px(left)),
+                round: BorderRadius::new(corner.clone(), corner.clone(), corner.clone(), corner),
+            })),
+            ShapeGeometryBox::ElementDependent,
+        )
+    }
+}
 
 #[derive(Debug, MallocSizeOf)]
 pub(crate) struct ForeignObject {
     info: BaseFragmentInfo,
     style: ServoArc<ComputedValues>,
     flow: BlockFormattingContext,
+    clip: Option<RectClip>,
     matrix: [f32; 6],
     #[ignore_malloc_size_of = "inline viewBox coordinates"]
     viewport: Option<[f32; 4]>,
@@ -39,6 +153,7 @@ impl ForeignObject {
             .and_then(|value| value.parse::<svgtypes::AspectRatio>().ok())
             .unwrap_or_default();
         let mut objects = Vec::new();
+        let clips = std::cell::LazyCell::new(|| RectClip::collect(root));
         // Preserve document order even when adjacent objects have different group depths.
         let mut stack = Vec::new();
         fn push_children<'dom>(
@@ -83,8 +198,18 @@ impl ForeignObject {
                 BlockFormattingContextKind::new(&info),
             );
             let mut info = BaseFragmentInfo::from(&info);
-            info.flags.insert(crate::fragment_tree::FragmentFlags::IS_SVG_FOREIGN_OBJECT);
+            info.flags
+                .insert(crate::fragment_tree::FragmentFlags::IS_SVG_FOREIGN_OBJECT);
+            let clip = match &style.get_svg().clip_path {
+                ClipPath::Url(ComputedUrl::Fragment(data)) => data
+                    .0
+                    .strip_prefix('#')
+                    .and_then(|id| clips.get(id))
+                    .cloned(),
+                _ => None,
+            };
             objects.push(Self {
+                clip,
                 info,
                 style,
                 flow,
@@ -162,6 +287,11 @@ impl ForeignObject {
         }
         let [a, b, c, d, tx, ty] = matrix.to_array();
         let mut style = (*self.style).clone();
+        if let Some(clip) = &self.clip {
+            style
+                .mutate_svg()
+                .set_clip_path(clip.resolve([x, y, width, height], [w, h]));
+        }
         // SVG coordinates already include the local transform. Undo the CSS box's
         // origin adjustment so the display list applies the combined matrix once.
         if (a, b, c, d) != (1., 0., 0., 1.) || !style.get_transform().0.is_empty() {

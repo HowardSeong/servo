@@ -775,6 +775,12 @@ impl SVGSVGElement {
         };
         let preceding = last.preceding_nodes(root);
         for node in std::iter::once(last).chain(preceding) {
+            // Layout already tests the foreignObject box and its HTML descendants
+            // against the clip chain. Its measurement rectangle would restore
+            // targets outside curved clips and ignore CSS stacking order.
+            if node.is::<SVGForeignObjectElement>() {
+                continue;
+            }
             let key = node.to_opaque().0;
             if !geometry.paths.contains_key(&key) && !geometry.text_ranges.contains_key(&key) {
                 continue;
