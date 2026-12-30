@@ -156,6 +156,11 @@ impl LayoutBoxBase {
     }
 
     pub(crate) fn repair_style(&mut self, new_style: &ServoArc<ComputedValues>) {
+        if let Some(LayoutResultAndInputs::IndependentFormattingContext(cache)) =
+            &mut *self.cached_layout_result.borrow_mut()
+        {
+            cache.grid_measurements = None;
+        }
         self.style = new_style.clone();
         for fragment in self.fragments.borrow().iter() {
             fragment.repair_style(new_style);
@@ -210,6 +215,44 @@ impl LayoutBoxBase {
     ) -> bool {
         self.clear_fragments();
         self.invalidate_caches(damage_set)
+    }
+
+    // Store size-only answers on the existing fragment cache entry. A dirty
+    // entry is never read, and replacing the layout drops its measurements.
+    pub(crate) fn grid_measurement(
+        &self,
+        inputs: taffy::LayoutInput,
+        parent: &ContainingBlock<'_>,
+        store: Option<taffy::Size<f32>>,
+    ) -> Option<taffy::Size<f32>> {
+        if self.cached_layout_result_dirty.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut cached = self.cached_layout_result.borrow_mut();
+        let Some(LayoutResultAndInputs::IndependentFormattingContext(cache)) = &mut *cached else {
+            return None;
+        };
+        let index = match inputs.axis {
+            taffy::RequestedAxis::Horizontal => usize::from(inputs.known_dimensions.height.is_some()),
+            taffy::RequestedAxis::Vertical => 2,
+            _ => return None,
+        };
+        if let Some(size) = store {
+            let entries = cache.grid_measurements.get_or_insert_with(Default::default);
+            entries[index] = Some(GridMeasurement {
+                inputs,
+                parent_size: parent.size.clone(),
+                writing_mode: parent.style.writing_mode,
+                width: size.width,
+                height: size.height,
+            });
+            return None;
+        }
+        let entry = cache.grid_measurements.as_ref()?[index].as_ref()?;
+        (entry.inputs == inputs &&
+            entry.parent_size == parent.size &&
+            entry.writing_mode == parent.style.writing_mode)
+            .then_some(taffy::Size { width: entry.width, height: entry.height })
     }
 
     pub(crate) fn cached_content_block_size_under_default_constraint_if_applicable(
@@ -275,6 +318,7 @@ impl LayoutBoxBase {
         self.cached_layout_result_dirty
             .store(false, Ordering::Relaxed);
         let mut result_and_inputs = IndependentFormattingContextLayoutResultAndInputs {
+            grid_measurements: None,
             result: result.clone(),
             positioning_context: child_positioning_context.clone(),
             containing_block_for_children_size: containing_block_for_children.size.clone(),
@@ -426,10 +470,22 @@ pub(crate) struct IndependentFormattingContextLayoutResult {
     pub specific_layout_info: Option<SpecificLayoutInfo>,
 }
 
+#[derive(MallocSizeOf)]
+struct GridMeasurement {
+    #[ignore_malloc_size_of = "LayoutInput contains only inline constraints"]
+    inputs: taffy::LayoutInput,
+    parent_size: ContainingBlockSize,
+    writing_mode: WritingMode,
+    width: f32,
+    height: f32,
+}
+
 /// A collection of layout inputs and a cached layout result for an IndependentFormattingContext for
 /// use in [`LayoutBoxBase`].
 #[derive(MallocSizeOf)]
 pub(crate) struct IndependentFormattingContextLayoutResultAndInputs {
+    grid_measurements: Option<Box<[Option<GridMeasurement>; 3]>>,
+
     /// The [`IndependentFormattingContextLayoutResult`] for this layout.
     pub result: IndependentFormattingContextLayoutResult,
 

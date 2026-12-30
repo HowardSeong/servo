@@ -743,6 +743,26 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
         } else {
             inputs
         };
+        // Only cache direct, standalone grid items. Projected descendants,
+        // inherited tracks and baseline passes have extra inputs. Final layout
+        // must still populate fragments, baselines and positioned descendants.
+        let reusable = inputs.run_mode == RunMode::ComputeSize &&
+            !orthogonal &&
+            !self.measuring_inline &&
+            !self.measuring_baselines &&
+            self.subgrid.is_none() &&
+            self.contributions.is_empty() &&
+            self.provisional_tracks.is_empty() &&
+            matches!(&child.taffy_level_box, TaffyItemBoxInner::InFlowBox(context)
+                if context.is_grid() && !Subgrid::applies(context.style()));
+        if reusable &&
+            let Some(size) = child.with_base(|base| {
+                base.grid_measurement(inputs, self.content_box_size_override, None)
+            })
+        {
+            child.taffy_baselines = taffy::Baselines::NONE;
+            return taffy::LayoutOutput::from_outer_size(size);
+        }
         let output = with_independent_formatting_context(
             &mut child.taffy_level_box,
             |independent_context| -> taffy::LayoutOutput {
@@ -1011,6 +1031,11 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                 }
             },
         );
+        if reusable {
+            child.with_base(|base| {
+                base.grid_measurement(inputs, self.content_box_size_override, Some(output.size))
+            });
+        }
         let output = if orthogonal && !self.measuring_baselines {
             output.transpose()
         } else {
