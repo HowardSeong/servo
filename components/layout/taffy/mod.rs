@@ -96,6 +96,8 @@ pub(crate) struct TaffyItemBox {
     pub(crate) positioning_context: PositioningContext,
     pub(crate) style: Arc<ComputedValues>,
     pub(crate) taffy_level_box: TaffyItemBoxInner,
+    // Subgrid::applies depends only on the immutable computed style.
+    shares_tracks: bool,
 }
 
 #[expect(clippy::large_enum_variant)]
@@ -131,6 +133,7 @@ impl TaffyItemBox {
             taffy_baselines: taffy::Baselines::NONE,
             child_fragments: Default::default(),
             positioning_context: PositioningContext::default(),
+            shares_tracks: subgrid::Subgrid::applies(&style),
             style,
             taffy_level_box: inner,
         }
@@ -164,6 +167,7 @@ impl TaffyItemBox {
         node: &ServoLayoutNode,
         new_style: &Arc<ComputedValues>,
     ) {
+        self.shares_tracks = subgrid::Subgrid::applies(new_style);
         self.style = new_style.clone();
         match &mut self.taffy_level_box {
             TaffyItemBoxInner::InFlowBox(independent_formatting_context) => {

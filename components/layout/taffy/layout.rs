@@ -189,19 +189,16 @@ impl TaffyContainerContext<'_> {
         let project_children = self.style.writing_mode.is_bidi_ltr();
         // Taffy groups first baselines. Last baselines also need row
         // membership when all of the items are independent boxes.
-        let last_baselines = input.run_mode == RunMode::PerformLayout &&
+        let check_baselines = input.run_mode == RunMode::PerformLayout;
+        let needs_placement = inherits_tracks || (project_children || check_baselines) &&
             grid.children.iter().any(|node| {
-                super::contributions::baseline_alignment(self.style, &node.borrow().style)
-                    == AlignFlags::LAST_BASELINE
+                let child = node.borrow();
+                (project_children && child.shares_tracks) ||
+                    (check_baselines &&
+                        super::contributions::baseline_alignment(self.style, &child.style) ==
+                            AlignFlags::LAST_BASELINE)
             });
-        if !inherits_tracks
-            && !last_baselines
-            && (!project_children
-                || !grid
-                    .children
-                    .iter()
-                    .any(|node| Subgrid::applies(&node.borrow().style)))
-        {
+        if !needs_placement {
             return;
         }
         let Some(parent) = self.placement_pass(grid, self.subgrid, input) else {
@@ -748,6 +745,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
         // Inherited tracks, projected descendants and baseline passes have
         // extra inputs. Always perform final layout for fragments and baselines.
         const MIN_FLOW_ITEMS_FOR_CACHE: usize = 128;
+        let shares_tracks = child.shares_tracks;
         let reusable = inputs.run_mode == RunMode::ComputeSize &&
             !orthogonal &&
             !self.measuring_inline &&
@@ -756,7 +754,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
             self.contributions.is_empty() &&
             self.provisional_tracks.is_empty() &&
             matches!(&child.taffy_level_box, TaffyItemBoxInner::InFlowBox(context)
-                if (context.is_grid() && !Subgrid::applies(context.style())) ||
+                if (context.is_grid() && !shares_tracks) ||
                     (self.source_child_nodes.len() >= MIN_FLOW_ITEMS_FOR_CACHE &&
                         context.is_block_container()));
         if reusable &&
@@ -804,7 +802,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                 // below. Avoid a second, standalone descendant layout at every level.
                 if inputs.run_mode == RunMode::PerformLayout
                     && independent_context.is_grid()
-                    && Subgrid::applies(style)
+                    && shares_tracks
                 {
                     if let (Some(width), Some(height)) = (
                         inputs.known_dimensions.width,
