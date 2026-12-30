@@ -137,6 +137,12 @@ impl FetchEvent {
         let mut realm = crate::realms::enter_auto_realm(cx, worker);
         let cx = &mut realm.current_realm();
         let request = Request::from_immutable_request(cx, worker.upcast(), *message.request);
+        if let Some(bytes) = message.body
+            && request.attach_worker_body(cx, &bytes).is_err()
+        {
+            let _ = message.response_chan.send(Err(()));
+            return;
+        }
         let event = Self::new(cx, worker, None, &request);
         let base = event.upcast::<Event>();
         base.init_event(Atom::from("fetch"), false, true);

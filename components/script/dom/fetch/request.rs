@@ -645,6 +645,26 @@ impl Request {
         request
     }
 
+    /// Give the worker its own readable stream and upload channel so that
+    /// fetch(event.request) cannot disturb the intercepted request.
+    pub(crate) fn attach_worker_body(&self, cx: &mut JSContext, bytes: &[u8]) -> Fallible<()> {
+        let stream = ReadableStream::new_from_bytes_with_byte_reading_support(
+            cx,
+            &self.global(),
+            bytes.to_vec(),
+        )?;
+        let (body, stream) = ExtractedBody {
+            stream,
+            source: BodySource::Object,
+            total_bytes: Some(bytes.len()),
+            content_type: None,
+        }
+        .into_net_request_body(cx);
+        self.body_stream.set(Some(&stream));
+        self.request.borrow_mut().body = Some(body);
+        Ok(())
+    }
+
     /// Step 11 of <https://fetch.spec.whatwg.org/#dom-global-fetch>
     pub(crate) fn abort_fetch(
         &self,

@@ -203,15 +203,43 @@ impl HttpState {
             .ok()?
     }
 
-    /// Dispatch a bodyless request without forwarding ambient credentials.
+    /// Dispatch without forwarding ambient credentials or consuming the
+    /// original body stream, which may still be needed for network fallback.
     async fn worker_response(
         &self,
         request: &Request,
         controller: servo_base::id::ServiceWorkerId,
     ) -> Result<Option<Response>, ()> {
-        if request.body.is_some() || !matches!(request.method, Method::GET | Method::HEAD) {
-            return Ok(None);
-        }
+        let body = if let Some(body) = &request.body {
+            let (reply, port) = ipc::channel().map_err(|_| ())?;
+            body.clone_stream()
+                .lock()
+                .as_ref()
+                .ok_or(())?
+                .send(BodyChunkRequest::Snapshot(reply))
+                .map_err(|_| ())?;
+            let (tx, rx) = oneshot::channel();
+            let mut tx = Some(tx);
+            ROUTER.add_typed_route(
+                port,
+                Box::new(move |message| {
+                    if let Some(tx) = tx.take() {
+                        let _ = tx.send(message.map_err(|_| ()));
+                    }
+                }),
+            );
+            match tokio::time::timeout(Duration::from_secs(30), rx)
+                .await
+                .map_err(|_| ())?
+                .map_err(|_| ())??
+            {
+                Some(bytes) => Some(bytes),
+                // A streaming upload needs a tee before it can be intercepted.
+                None => return Ok(None),
+            }
+        } else {
+            None
+        };
         let url = request.current_url();
         let manager = self
             .sw_managers
@@ -249,6 +277,7 @@ impl HttpState {
             .send(net_traits::CustomResponseMediator::Fetch(
                 net_traits::CustomResponseRequest {
                     controller,
+                    body,
                     request: Box::new(worker_request),
                     response_chan,
                 },

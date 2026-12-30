@@ -18,7 +18,7 @@ use js::context::JSContext;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::fetch_controller::FetchController;
 use net_traits::request::{
-    CredentialsMode, InsecureRequestsPolicy, Origin, PreloadedResources, RedirectMode,
+    CredentialsMode, Destination, InsecureRequestsPolicy, Origin, PreloadedResources, RedirectMode,
     RequestBuilder, RequestClient, RequestMode,
 };
 use net_traits::response::ResponseInit;
@@ -250,13 +250,19 @@ impl InProgressLoad {
             network_partition_key: None,
         };
 
+        // Named form targets and script-initiated navigations can use the
+        // default document destination even after resolving to an iframe.
+        let destination = match self.load_data.destination {
+            Destination::Document if self.parent_info.is_some() => Destination::IFrame,
+            destination => destination,
+        };
         let mut request_builder = RequestBuilder::new(
             Some(webview_id),
             UrlWithBlobClaim::from_url_without_having_claimed_blob(self.load_data.url.clone()),
             self.load_data.referrer.clone(),
         )
         .method(self.load_data.method.clone())
-        .destination(self.load_data.destination)
+        .destination(destination)
         .mode(RequestMode::Navigate)
         .credentials_mode(CredentialsMode::Include)
         .use_url_credentials(true)

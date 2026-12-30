@@ -131,6 +131,7 @@ pub enum CustomResponseMediator {
 pub struct CustomResponseRequest {
     pub response_chan: GenericCallback<Result<Option<CustomResponse>, ()>>,
     pub controller: ServiceWorkerId,
+    pub body: Option<servo_base::generic_channel::GenericSharedMemory>,
     pub request: Box<RequestBuilder>,
 }
 

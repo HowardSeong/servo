@@ -358,6 +358,8 @@ pub enum BodyChunkRequest {
     Connect(IpcSender<BodyChunkResponse>),
     /// Re-extract a new stream from the source, following a redirect.
     Extract(IpcReceiver<BodyChunkRequest>),
+    /// Share replayable bytes without acquiring the network reader.
+    Snapshot(IpcSender<Option<GenericSharedMemory>>),
     /// Ask for another chunk.
     Chunk,
 }
@@ -1365,9 +1367,15 @@ pub fn create_request_body_with_content(content: String) -> RequestBody {
         chunk_request_receiver,
         Box::new(move |message| {
             let request = message.unwrap();
-            if let BodyChunkRequest::Connect(sender) = request {
-                let _ = sender.send(BodyChunkResponse::Chunk(content_bytes.clone()));
-                let _ = sender.send(BodyChunkResponse::Done);
+            match request {
+                BodyChunkRequest::Snapshot(sender) => {
+                    let _ = sender.send(Some(content_bytes.clone()));
+                },
+                BodyChunkRequest::Connect(sender) => {
+                    let _ = sender.send(BodyChunkResponse::Chunk(content_bytes.clone()));
+                    let _ = sender.send(BodyChunkResponse::Done);
+                },
+                _ => {},
             }
         }),
     );

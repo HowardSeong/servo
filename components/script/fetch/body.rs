@@ -126,6 +126,14 @@ impl TransmitBodyConnectHandler {
         }
     }
 
+    fn snapshot(&self, sender: IpcSender<Option<GenericSharedMemory>>) {
+        let bytes = match &self.body {
+            SendableBody::InMemory { data, .. } => Some(data.clone()),
+            SendableBody::Stream { .. } => None,
+        };
+        let _ = sender.send(bytes);
+    }
+
     /// Reset the `done` flag when this is an in-memory body, called when a stream is
     /// re-extracted from the source to support a re-direct.
     fn reset_in_memory_done(&mut self) {
@@ -152,6 +160,7 @@ impl TransmitBodyConnectHandler {
                         body_handler.re_extract(receiver);
                     },
                     BodyChunkRequest::Chunk => body_handler.transmit_source(),
+                    BodyChunkRequest::Snapshot(sender) => body_handler.snapshot(sender),
                 }
             }),
         );
@@ -442,6 +451,7 @@ impl ExtractedBody {
                     body_handler.re_extract(receiver);
                 },
                 BodyChunkRequest::Chunk => body_handler.transmit_body_chunk(),
+                BodyChunkRequest::Snapshot(sender) => body_handler.snapshot(sender),
             }),
         );
 
