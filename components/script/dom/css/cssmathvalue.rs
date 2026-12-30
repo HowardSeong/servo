@@ -87,6 +87,16 @@ impl Dimensions {
         }
         result
     }
+    pub(super) fn matches_unit(self, base: Option<Base>, allow_percent: bool) -> bool {
+        if let Some(hint) = self.hint {
+            if !allow_percent || Some(hint) != base {
+                return false;
+            }
+        }
+        self.powers == Self::unit(base).powers
+            || (allow_percent && self.powers == Self::unit(Some(Base::Percent)).powers)
+    }
+
     pub(super) fn dictionary(self) -> CSSNumericType {
         let mut result = CSSNumericType::empty();
         let exponent = |base: Base| {

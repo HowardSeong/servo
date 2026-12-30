@@ -93,7 +93,12 @@ impl CSSNumericValue {
                 .all(|(a, b)| a.equal_expression(b))
     }
 
-    fn unit_result(&self, cx: &mut JSContext, value: f64, unit: &str) -> Fallible<DomRoot<Self>> {
+    pub(super) fn unit_result(
+        &self,
+        cx: &mut JSContext,
+        value: f64,
+        unit: &str,
+    ) -> Fallible<DomRoot<Self>> {
         let value =
             Finite::new(value).ok_or_else(|| Error::Type(c"CSS arithmetic overflow".to_owned()))?;
         Ok(DomRoot::upcast(CSSUnitValue::new(
@@ -249,15 +254,25 @@ impl CSSNumericValue {
     }
 
     pub(crate) fn serialize_numeric(&self) -> String {
-        let text = self.expression();
+        self.serialize_expression(false)
+    }
+
+    /// Transform arguments serialize as CSS calculations. Keep the original
+    /// units and order for standalone Typed OM objects and their value lists.
+    pub(super) fn serialize_transform_argument(&self) -> String {
+        self.serialize_expression(self.operation().is_some())
+    }
+
+    fn serialize_expression(&self, canonical: bool) -> String {
+        let text = self.expression(canonical);
         match self.operation() {
             None | Some(Op::Min | Op::Max | Op::Clamp) => text,
             _ => format!("calc({text})"),
         }
     }
 
-    fn nested_expression(&self) -> String {
-        let value = self.expression();
+    fn nested_expression(&self, canonical: bool) -> String {
+        let value = self.expression(canonical);
         if matches!(
             self.operation(),
             Some(Op::Sum | Op::Product | Op::Invert | Op::Negate)
@@ -268,12 +283,18 @@ impl CSSNumericValue {
         }
     }
 
-    fn expression(&self) -> String {
+    fn expression(&self, canonical: bool) -> String {
         if let Some(unit) = self.downcast::<CSSUnitValue>() {
+            if canonical {
+                let (suffix, factor) = canonical_unit(unit.unit());
+                if factor != 1. {
+                    return format!("{}{suffix}", unit.number() * factor);
+                }
+            }
             return unit.serialize().to_string();
         }
         if let Some(negate) = self.downcast::<CSSMathNegate>() {
-            let inner = negate.operand().expression();
+            let inner = negate.operand().expression(canonical);
             return if negate.operand().is::<CSSUnitValue>() && !inner.starts_with('-') {
                 format!("-{inner}")
             } else {
@@ -281,7 +302,7 @@ impl CSSNumericValue {
             };
         }
         if let Some(invert) = self.downcast::<CSSMathInvert>() {
-            return format!("1 / {}", invert.operand().nested_expression());
+            return format!("1 / {}", invert.operand().nested_expression(canonical));
         }
         let op = self.operation().unwrap();
         let terms = self.terms().unwrap().entries();
@@ -293,14 +314,25 @@ impl CSSNumericValue {
             };
             let args = terms
                 .iter()
-                .map(|term| term.expression())
+                .map(|term| term.expression(canonical))
                 .collect::<Vec<_>>()
                 .join(", ");
             return format!("{name}({args})");
         }
         let mut result = String::new();
-        for term in terms {
-            let mut operand = &**term;
+        let mut ordered: Vec<_> = terms.iter().map(|term| &**term).collect();
+        if canonical {
+            ordered.sort_by_cached_key(|term| match term.downcast::<CSSUnitValue>() {
+                Some(unit) => match canonical_unit(unit.unit()).0 {
+                    "number" => (0, String::new()),
+                    "percent" => (1, String::new()),
+                    unit => (2, unit.to_owned()),
+                },
+                None => (3, String::new()),
+            });
+        }
+        for term in ordered {
+            let mut operand = term;
             if !result.is_empty() {
                 let product = op == Op::Product;
                 if term.operation() == Some(if product { Op::Invert } else { Op::Negate }) {
@@ -310,7 +342,7 @@ impl CSSNumericValue {
                     result.push_str(if product { " * " } else { " + " });
                 }
             }
-            result.push_str(&operand.nested_expression());
+            result.push_str(&operand.nested_expression(canonical));
         }
         result
     }
@@ -323,7 +355,7 @@ impl CSSNumericValue {
 
 // Relative units cannot be resolved without layout. Only convert units with
 // fixed ratios in a common dimension.
-fn canonical_unit(unit: &str) -> (&str, f64) {
+pub(super) fn canonical_unit(unit: &str) -> (&str, f64) {
     match unit {
         "in" => ("px", 96.),
         "cm" => ("px", 96. / 2.54),
@@ -377,9 +409,7 @@ impl CSSNumericValueMethods<crate::DomTypeHolder> for CSSNumericValue {
         window: &crate::dom::window::Window,
         text: USVString,
     ) -> Fallible<DomRoot<Self>> {
-        CSSUnitValue::parse_unit(cx, window, &text.0)
-            .map(DomRoot::upcast)
-            .ok_or(Error::Syntax(None))
+        super::cssnumericparser::parse(cx, window, &text.0).ok_or(Error::Syntax(None))
     }
 
     fn To(&self, cx: &mut JSContext, unit: USVString) -> Fallible<DomRoot<CSSUnitValue>> {

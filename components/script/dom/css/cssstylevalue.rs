@@ -80,6 +80,9 @@ impl CSSStyleValueMethods<crate::DomTypeHolder> for CSSStyleValue {
 
     /// <https://drafts.css-houdini.org/css-typed-om-1/#CSSStyleValue-stringification-behavior>
     fn Stringifier(&self) -> DOMString {
+        if let Some(transforms) = self.downcast::<super::csstransformvalue::CSSTransformValue>() {
+            return transforms.serialize().into();
+        }
         if let Some(numeric) = self.downcast::<super::cssnumericvalue::CSSNumericValue>() {
             return numeric.serialize_numeric().into();
         }
@@ -106,6 +109,11 @@ impl CSSStyleValue {
         if property.starts_with("--") || text.contains("var(") {
             return DomRoot::upcast(CSSUnparsedValue::from_text(cx, window, text));
         } else {
+            if property.eq_ignore_ascii_case("transform")
+                && let Some(value) = super::csstransformparser::parse(cx, window, text)
+            {
+                return DomRoot::upcast(value);
+            }
             if let Some(unit) = super::cssunitvalue::CSSUnitValue::parse_unit(cx, window, text) {
                 return DomRoot::upcast(unit);
             }
