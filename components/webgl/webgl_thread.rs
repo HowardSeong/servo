@@ -12,7 +12,7 @@ use std::thread::JoinHandle;
 use std::{slice, thread};
 
 use byteorder::{ByteOrder, NativeEndian, WriteBytesExt};
-use euclid::default::Size2D;
+use euclid::default::{Rect, Size2D};
 use glow::{
     self as gl, ActiveTransformFeedback, Context as Gl, HasContext, NativeTransformFeedback,
     NativeUniformLocation, NativeVertexArray, PixelUnpackData, ShaderPrecisionFormat,
@@ -1286,28 +1286,53 @@ impl WebGLImpl {
             WebGLCommand::PolygonOffset(factor, units) => unsafe {
                 gl.polygon_offset(factor, units)
             },
-            WebGLCommand::ReadPixels(rect, format, pixel_type, ref sender) => {
-                let len =
-                    read_pixels_bytes_per_pixel(format, pixel_type) * rect.size.area() as usize;
-                let mut pixels = GenericSharedMemory::from_byte(0, len);
+            WebGLCommand::ResetDrawingBuffer => {
+                // An ImageBitmap transfer replaces the entire drawing buffer,
+                // even with scissoring, disabled color writes or a user FBO.
+                let bindings = FramebufferRebindingInfo::detect(device, ctx, gl);
+                let color = Self::default_framebuffer_color_buffer(gl::BACK, ctx, device);
                 unsafe {
-                    // We don't want any alignment padding on pixel rows.
-                    gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
-                    gl.read_pixels(
-                        rect.origin.x as i32,
-                        rect.origin.y as i32,
-                        rect.size.width as i32,
-                        rect.size.height as i32,
-                        format,
-                        pixel_type,
-                        glow::PixelPackData::Slice(Some(pixels.deref_mut())),
-                    )
+                    gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, bindings.surface_framebuffer);
+                    let draw = gl.get_parameter_i32(gl::DRAW_BUFFER0) as u32;
+                    let discard = gl.is_enabled(gl::RASTERIZER_DISCARD);
+                    gl.disable(gl::RASTERIZER_DISCARD);
+                    gl.draw_buffers(&[color]);
+                    Self::initialize_framebuffer(gl, state, true, true, true, !attributes.alpha);
+                    gl.draw_buffers(&[draw]);
+                    if discard {
+                        gl.enable(gl::RASTERIZER_DISCARD);
+                    }
+                }
+                bindings.apply(device, ctx, gl);
+            },
+            WebGLCommand::SnapshotDrawingBuffer(size, ref sender) => {
+                let bindings = FramebufferRebindingInfo::detect(device, ctx, gl);
+                let color = Self::default_framebuffer_color_buffer(gl::BACK, ctx, device);
+                let snapshot = unsafe {
+                    gl.bind_framebuffer(gl::READ_FRAMEBUFFER, bindings.surface_framebuffer);
+                    let read = gl.get_parameter_i32(gl::READ_BUFFER) as u32;
+                    let pack = gl.get_parameter_buffer(gl::PIXEL_PACK_BUFFER_BINDING);
+                    let alignment = gl.get_parameter_i32(gl::PACK_ALIGNMENT);
+                    gl.read_buffer(color);
+                    gl.bind_buffer(gl::PIXEL_PACK_BUFFER, None);
+                    let data = Self::read_pixels(
+                        gl,
+                        attributes,
+                        Rect::from_size(size),
+                        gl::RGBA,
+                        gl::UNSIGNED_BYTE,
+                    );
+                    gl.pixel_store_i32(gl::PACK_ALIGNMENT, alignment);
+                    gl.bind_buffer(gl::PIXEL_PACK_BUFFER, pack);
+                    gl.read_buffer(read);
+                    data
                 };
-                let alpha_mode = match (attributes.alpha, attributes.premultiplied_alpha) {
-                    (true, premultiplied) => SnapshotAlphaMode::Transparent { premultiplied },
-                    (false, _) => SnapshotAlphaMode::Opaque,
-                };
-                sender.send((pixels, alpha_mode)).unwrap();
+                bindings.apply(device, ctx, gl);
+                let _ = sender.send(snapshot);
+            },
+            WebGLCommand::ReadPixels(rect, format, pixel_type, ref sender) => {
+                let data = Self::read_pixels(gl, attributes, rect, format, pixel_type);
+                sender.send(data).unwrap();
             },
             WebGLCommand::ReadPixelsPP(rect, format, pixel_type, offset) => unsafe {
                 gl.read_pixels(
@@ -2484,7 +2509,7 @@ impl WebGLImpl {
                 color,
                 depth,
                 stencil,
-            } => Self::initialize_framebuffer(gl, state, color, depth, stencil),
+            } => Self::initialize_framebuffer(gl, state, color, depth, stencil, false),
             WebGLCommand::BeginQuery(target, query_id) => {
                 unsafe { gl.begin_query(target, query_id.glow()) };
             },
@@ -2748,7 +2773,43 @@ impl WebGLImpl {
         }
     }
 
-    fn initialize_framebuffer(gl: &Gl, state: &GLState, color: bool, depth: bool, stencil: bool) {
+    fn read_pixels(
+        gl: &Gl,
+        attributes: &GLContextAttributes,
+        rect: Rect<u32>,
+        format: u32,
+        pixel_type: u32,
+    ) -> (GenericSharedMemory, SnapshotAlphaMode) {
+        let len = read_pixels_bytes_per_pixel(format, pixel_type) * rect.size.area() as usize;
+        let mut pixels = GenericSharedMemory::from_byte(0, len);
+        unsafe {
+            // We don't want any alignment padding on pixel rows.
+            gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+            gl.read_pixels(
+                rect.origin.x as i32,
+                rect.origin.y as i32,
+                rect.size.width as i32,
+                rect.size.height as i32,
+                format,
+                pixel_type,
+                glow::PixelPackData::Slice(Some(pixels.deref_mut())),
+            )
+        };
+        let alpha_mode = match (attributes.alpha, attributes.premultiplied_alpha) {
+            (true, premultiplied) => SnapshotAlphaMode::Transparent { premultiplied },
+            (false, _) => SnapshotAlphaMode::Opaque,
+        };
+        (pixels, alpha_mode)
+    }
+
+    fn initialize_framebuffer(
+        gl: &Gl,
+        state: &GLState,
+        color: bool,
+        depth: bool,
+        stencil: bool,
+        opaque: bool,
+    ) {
         let bits = [
             (color, gl::COLOR_BUFFER_BIT),
             (depth, gl::DEPTH_BUFFER_BIT),
@@ -2762,7 +2823,7 @@ impl WebGLImpl {
         unsafe {
             gl.disable(gl::SCISSOR_TEST);
             gl.color_mask(true, true, true, true);
-            gl.clear_color(0., 0., 0., 0.);
+            gl.clear_color(0., 0., 0., if opaque { 1. } else { 0. });
             gl.depth_mask(true);
             gl.clear_depth(1.);
             gl.stencil_mask_separate(gl::FRONT, 0xFFFFFFFF);

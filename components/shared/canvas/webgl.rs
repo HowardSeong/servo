@@ -349,6 +349,11 @@ pub enum WebGLCommand {
     PolygonOffset(f32, f32),
     RenderbufferStorage(u32, u32, i32, i32),
     RenderbufferStorageMultisample(u32, i32, u32, i32, i32),
+    ResetDrawingBuffer,
+    SnapshotDrawingBuffer(
+        Size2D<u32>,
+        GenericSender<(GenericSharedMemory, SnapshotAlphaMode)>,
+    ),
     ReadPixels(
         Rect<u32>,
         u32,

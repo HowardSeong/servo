@@ -12,7 +12,7 @@ use std::{cmp, ptr};
 use backtrace::Backtrace;
 use bitflags::bitflags;
 use dom_struct::dom_struct;
-use euclid::default::{Point2D, Rect, Size2D};
+use euclid::default::{Point2D, Size2D};
 use js::context::{JSContext, NoGC};
 use js::conversions::ToJSValConvertible;
 use js::jsapi::{JSObject, Type};
@@ -2459,39 +2459,17 @@ impl CanvasContext for WebGLRenderingContext {
     }
 
     fn reset_bitmap(&self) {
-        warn!("The WebGLRenderingContext 'reset_bitmap' is not implemented yet");
+        self.send_command(WebGLCommand::ResetDrawingBuffer);
+        self.canvas.mark_as_dirty();
     }
 
-    // Used by HTMLCanvasElement.toDataURL
-    //
-    // This emits errors quite liberally, but the spec says that this operation
-    // can fail and that it is UB what happens in that case.
-    //
-    /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#2.2>
+    // Canvas serialization and ImageBitmap transfer always use the drawing
+    // buffer, independent of the application's read framebuffer and pack state.
     fn get_image_data(&self) -> Option<Snapshot> {
-        if let Err(error) = self.validate_read_framebuffer() {
-            self.webgl_error(error);
-            return None;
-        }
-
-        let mut size = self.size().cast();
-
-        let Some((fb_width, fb_height)) = self.get_current_framebuffer_size() else {
-            self.webgl_error(InvalidOperation);
-            return None;
-        };
-
-        size.width = cmp::min(size.width, fb_width as u32);
-        size.height = cmp::min(size.height, fb_height as u32);
-
-        let (sender, receiver) = generic_channel::channel().unwrap();
-        self.send_command(WebGLCommand::ReadPixels(
-            Rect::from_size(size),
-            constants::RGBA,
-            constants::UNSIGNED_BYTE,
-            sender,
-        ));
-        let (gl_data, alpha_mode) = receiver.recv().unwrap();
+        let size = self.size.get();
+        let (sender, receiver) = generic_channel::channel()?;
+        self.send_command(WebGLCommand::SnapshotDrawingBuffer(size, sender));
+        let (gl_data, alpha_mode) = receiver.recv().ok()?;
         // GL pixel rows are bottom-up, needs y-flip before making snapshot.
         // In single-process mode this reuses the uniquely owned buffer.
         let mut data = Arc::unwrap_or_clone(gl_data.into_arc_vec());
