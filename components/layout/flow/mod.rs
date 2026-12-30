@@ -1439,9 +1439,16 @@ impl IndependentFormattingContext {
             let sizes = self.layout_style()
                 .content_box_sizes_and_padding_border_margin(&containing_block.into())
                 .content_box_sizes;
+            // The parent's inline axis is the orthogonal child's block axis.
+            // Propagate its resolved bounds during intrinsic measurement too,
+            // so percentage heights and row repetition match final layout.
+            let inner_block =
+                sizes
+                    .inline
+                    .resolve_extrinsic(Size::FitContent, Au::zero(), Some(inline_size));
             let inner_inline = lazy_block_size.resolve(|| {
                 let space = ConstraintSpace::new(
-                    SizeConstraint::default(),
+                    inner_block,
                     self.style(),
                     None,
                     self.style().writing_mode,
@@ -1450,10 +1457,6 @@ impl IndependentFormattingContext {
                     .sizes
                     .shrink_to_fit(available)
             });
-            let inner_block =
-                sizes
-                    .inline
-                    .resolve_extrinsic(Size::FitContent, Au::zero(), Some(inline_size));
             let child_block = ContainingBlock {
                 size: ContainingBlockSize::new(inner_inline, inner_block),
                 style: containing_block_for_children.style,
