@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use layout_api::{
     DangerousStyleElement, DangerousStyleNode, LayoutDamage, LayoutElement, LayoutNode,
+    NodeRenderingType,
 };
 use script::layout_dom::ServoLayoutNode;
 use style::context::{SharedStyleContext, StyleContext};
@@ -566,7 +567,11 @@ impl<'a> ElementDamageSet<'a> {
         let children_need_inline_content_size_recalculation = self
             .from_children
             .contains(LayoutDamage::RecomputeInlineContentSizes) &&
-            inline_size_depends_on_content;
+            // A display: contents ancestor has no principal box whose sizing
+            // could isolate an intrinsic change. Its children contribute to
+            // the next real box even when none of its pseudos depend on them.
+            (inline_size_depends_on_content ||
+                matches!(self.node.rendering_type(), NodeRenderingType::DelegatesRendering));
         damage_for_parent.set(
             LayoutDamage::RecomputeInlineContentSizes,
             !self.on_element.is_empty() || children_need_inline_content_size_recalculation,
