@@ -600,11 +600,7 @@ impl Layout for LayoutThread {
     }
 
     #[servo_tracing::instrument(skip_all)]
-    fn query_offset_parent(
-        &self,
-        node: TrustedNodeAddress,
-        viewport_details: ViewportDetails,
-    ) -> OffsetParentResponse {
+    fn query_offset_parent(&self, node: TrustedNodeAddress) -> OffsetParentResponse {
         if self.need_new_stacking_context_tree.get() &&
             self.saved_scroll_offsets.borrow().is_empty() &&
             let Some(response) = with_layout_state(|| {
@@ -615,7 +611,15 @@ impl Layout for LayoutThread {
         {
             return response;
         }
-        self.ensure_stacking_context_tree(viewport_details);
+        if self.need_new_stacking_context_tree.get() {
+            // Invert set_viewport_details using the same device as layout.
+            let device = self.stylist.device();
+            self.ensure_stacking_context_tree(ViewportDetails {
+                size: device.viewport_size(),
+                hidpi_scale_factor: Scale::new(device.device_pixel_ratio().get()),
+                device_size: device.device_size().cast_unit(),
+            });
+        }
         with_layout_state(|| {
             let node = unsafe { ServoLayoutNode::new(&node) };
             let stacking_context_tree = self.stacking_context_tree.borrow();
