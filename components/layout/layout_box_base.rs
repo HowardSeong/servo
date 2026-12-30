@@ -132,7 +132,15 @@ impl LayoutBoxBase {
     }
 
     pub(crate) fn set_fragment(&self, fragment: Fragment) {
-        *self.fragments.borrow_mut() = vec![fragment];
+        let mut fragments = self.fragments.borrow_mut();
+        // A block typically keeps one fragment across many reflows. Reuse
+        // its slot, but release larger allocations left by fragmented boxes.
+        if fragments.capacity() == 1 {
+            fragments.clear();
+            fragments.push(fragment);
+        } else {
+            *fragments = vec![fragment];
+        }
     }
 
     pub(crate) fn clear_fragments(&self) {
