@@ -50,3 +50,5 @@ dictionary ValidityStateFlags {
 interface CustomStateSet {
   setlike<DOMString>;
 };
+
+ElementInternals includes ARIAMixin;

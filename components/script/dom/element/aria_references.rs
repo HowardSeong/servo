@@ -86,24 +86,12 @@ impl Element {
             .rare_data()
             .as_ref()
             .and_then(|data| data.reflected_element_lists.get(attr))
-            && old.targets.len() == elements.len()
-            && old
-                .targets
-                .iter()
-                .zip(&elements)
-                .all(|(target, current)| target.root().as_ref() == Some(current))
+            && old.matches_targets(&elements)
         {
             out.set(old.array.get());
             return;
         }
-        to_frozen_array(cx, &elements, out.reborrow());
-        let entry = Box::new(ReflectedList {
-            targets: elements
-                .iter()
-                .map(|target| WeakRef::new(&**target))
-                .collect(),
-            array: Heap::boxed(out.get()),
-        });
+        let entry = ReflectedList::freeze(cx, &elements, out.reborrow());
         self.ensure_rare_data(cx.no_gc())
             .reflected_element_lists
             .insert(attr.clone(), entry);
@@ -119,11 +107,7 @@ impl Element {
             self.remove_attribute(cx, &ns!(), attr);
             return Ok(());
         }
-        let ConversionResult::Success(elements) =
-            Vec::<DomRoot<Element>>::from_jsval(cx, value, ()).map_err(|_| Error::JSFailed)?
-        else {
-            return Err(Error::Type(c"Expected an iterable of elements".to_owned()));
-        };
+        let elements = ReflectedList::convert(cx, value)?;
         self.set_string_attribute(cx, attr, DOMString::new());
         let targets = elements
             .iter()
@@ -133,5 +117,43 @@ impl Element {
             .explicit_element_lists
             .insert(attr.clone(), targets);
         Ok(())
+    }
+}
+
+impl ReflectedList {
+    pub(crate) fn convert(
+        cx: &mut JSContext,
+        value: js::gc::HandleValue,
+    ) -> Fallible<Vec<DomRoot<Element>>> {
+        let ConversionResult::Success(elements) =
+            Vec::<DomRoot<Element>>::from_jsval(cx, value, ()).map_err(|_| Error::JSFailed)?
+        else {
+            return Err(Error::Type(c"Expected an iterable of elements".to_owned()));
+        };
+        Ok(elements)
+    }
+
+    pub(crate) fn matches_targets(&self, elements: &[DomRoot<Element>]) -> bool {
+        self.targets.len() == elements.len()
+            && self
+                .targets
+                .iter()
+                .zip(elements)
+                .all(|(target, current)| target.root().as_ref() == Some(current))
+    }
+
+    pub(crate) fn freeze(
+        cx: &mut JSContext,
+        elements: &[DomRoot<Element>],
+        mut out: js::rust::MutableHandleValue,
+    ) -> Box<Self> {
+        to_frozen_array(cx, elements, out.reborrow());
+        Box::new(Self {
+            targets: elements
+                .iter()
+                .map(|target| WeakRef::new(&**target))
+                .collect(),
+            array: Heap::boxed(out.get()),
+        })
     }
 }

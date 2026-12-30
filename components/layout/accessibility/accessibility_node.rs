@@ -1095,7 +1095,7 @@ impl Debug for AccessibilityNode {
 
 /// <https://w3c.github.io/aria/#host_general_role>
 fn role_from_role_attribute(dom_element: &ServoLayoutElement<'_>) -> Option<Role> {
-    let role_attribute = dom_element.attribute(&ns!(), &local_name!("role"))?;
+    let role_attribute = dom_element.accessibility_attribute(&local_name!("role"))?;
     role_attribute
         .as_tokens()
         .iter()
@@ -1112,7 +1112,7 @@ fn role_from_role_attribute(dom_element: &ServoLayoutElement<'_>) -> Option<Role
 /// > the lowest precedence for specifying a text alternative.
 fn name_from_author(element: &ServoLayoutElement) -> Option<String> {
     // TODO(#50418): Handle recursive name computation; handle other name-from-author sources
-    if let Some(aria_label) = element.attribute(&ns!(), &local_name!("aria-label")) {
+    if let Some(aria_label) = element.accessibility_attribute(&local_name!("aria-label")) {
         let aria_label = aria_label.to_string();
         // <https://www.w3.org/TR/accname/#mapping_additional_nd_te>
         // > C. [...] if the current node has an aria-label attribute whose value is not the empty

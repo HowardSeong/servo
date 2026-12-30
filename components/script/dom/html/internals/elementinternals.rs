@@ -5,7 +5,14 @@
 use std::cell::Cell;
 
 use dom_struct::dom_struct;
-use html5ever::local_name;
+use html5ever::{LocalName, local_name};
+use layout_api::AccessibilityDamage;
+use rustc_hash::{FxBuildHasher, FxHashMap};
+use style::attr::AttrValue;
+use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, NodeMethods};
+use crate::dom::bindings::trace::HashMapTracedValues;
+use crate::dom::bindings::weakref::WeakRef;
+use crate::dom::raredata::ReflectedList;
 use js::context::{JSContext, NoGC};
 use script_bindings::cell::DomRefCell;
 use script_bindings::dom::UnrootedDom;
@@ -83,6 +90,12 @@ pub(crate) struct ElementInternals {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-elementinternals-states>
     states: MutNullableDom<CustomStateSet>,
+    /// Default accessibility semantics are independent of host content attributes.
+    #[no_trace]
+    aria_defaults: DomRefCell<FxHashMap<LocalName, AttrValue>>,
+    active_descendant: DomRefCell<Option<WeakRef<Element>>>,
+    relationships: DomRefCell<HashMapTracedValues<LocalName, Vec<WeakRef<Element>>, FxBuildHasher>>,
+    reflected_lists: DomRefCell<HashMapTracedValues<LocalName, Box<ReflectedList>, FxBuildHasher>>,
 }
 
 impl ElementInternals {
@@ -100,6 +113,10 @@ impl ElementInternals {
             form_owner: MutNullableDom::new(None),
             labels_node_list: MutNullableDom::new(None),
             states: MutNullableDom::new(None),
+            aria_defaults: Default::default(),
+            active_descendant: Default::default(),
+            relationships: Default::default(),
+            reflected_lists: Default::default(),
         }
     }
 
@@ -219,7 +236,96 @@ impl ElementInternals {
     }
 }
 
+#[path = "aria_defaults.rs"]
+mod aria_defaults;
+
+macro_rules! aria_string {
+    ($get:ident, $set:ident, $name:literal) => {
+        fn $get(&self) -> Option<DOMString> {
+            self.aria_defaults.borrow().get(&LocalName::from($name)).map(|value| DOMString::from(&**value))
+        }
+
+        fn $set(&self, cx: &mut JSContext, value: Option<DOMString>) {
+            self.set_aria_default(cx, LocalName::from($name), value);
+        }
+    };
+}
+
+macro_rules! aria_list {
+    ($get:ident, $set:ident, $name:literal) => {
+        fn $get(&self, cx: &mut JSContext, out: js::rust::MutableHandleValue) {
+            self.get_relationship(cx, &LocalName::from($name), out);
+        }
+
+        fn $set(&self, cx: &mut JSContext, value: js::gc::HandleValue) -> Fallible<()> {
+            self.set_relationship(cx, LocalName::from($name), value)
+        }
+    };
+}
+
 impl ElementInternalsMethods<crate::DomTypeHolder> for ElementInternals {
+    aria_string!(GetRole, SetRole, "role");
+    aria_string!(GetAriaAtomic, SetAriaAtomic, "aria-atomic");
+    aria_string!(GetAriaAutoComplete, SetAriaAutoComplete, "aria-autocomplete");
+    aria_string!(GetAriaBrailleLabel, SetAriaBrailleLabel, "aria-braillelabel");
+    aria_string!(GetAriaBrailleRoleDescription, SetAriaBrailleRoleDescription, "aria-brailleroledescription");
+    aria_string!(GetAriaBusy, SetAriaBusy, "aria-busy");
+    aria_string!(GetAriaChecked, SetAriaChecked, "aria-checked");
+    aria_string!(GetAriaColCount, SetAriaColCount, "aria-colcount");
+    aria_string!(GetAriaColIndex, SetAriaColIndex, "aria-colindex");
+    aria_string!(GetAriaColIndexText, SetAriaColIndexText, "aria-colindextext");
+    aria_string!(GetAriaColSpan, SetAriaColSpan, "aria-colspan");
+    aria_string!(GetAriaCurrent, SetAriaCurrent, "aria-current");
+    aria_string!(GetAriaDescription, SetAriaDescription, "aria-description");
+    aria_string!(GetAriaDisabled, SetAriaDisabled, "aria-disabled");
+    aria_string!(GetAriaExpanded, SetAriaExpanded, "aria-expanded");
+    aria_string!(GetAriaHasPopup, SetAriaHasPopup, "aria-haspopup");
+    aria_string!(GetAriaHidden, SetAriaHidden, "aria-hidden");
+    aria_string!(GetAriaInvalid, SetAriaInvalid, "aria-invalid");
+    aria_string!(GetAriaKeyShortcuts, SetAriaKeyShortcuts, "aria-keyshortcuts");
+    aria_string!(GetAriaLabel, SetAriaLabel, "aria-label");
+    aria_string!(GetAriaLevel, SetAriaLevel, "aria-level");
+    aria_string!(GetAriaLive, SetAriaLive, "aria-live");
+    aria_string!(GetAriaModal, SetAriaModal, "aria-modal");
+    aria_string!(GetAriaMultiLine, SetAriaMultiLine, "aria-multiline");
+    aria_string!(GetAriaMultiSelectable, SetAriaMultiSelectable, "aria-multiselectable");
+    aria_string!(GetAriaOrientation, SetAriaOrientation, "aria-orientation");
+    aria_string!(GetAriaPlaceholder, SetAriaPlaceholder, "aria-placeholder");
+    aria_string!(GetAriaPosInSet, SetAriaPosInSet, "aria-posinset");
+    aria_string!(GetAriaPressed, SetAriaPressed, "aria-pressed");
+    aria_string!(GetAriaReadOnly, SetAriaReadOnly, "aria-readonly");
+    aria_string!(GetAriaRelevant, SetAriaRelevant, "aria-relevant");
+    aria_string!(GetAriaRequired, SetAriaRequired, "aria-required");
+    aria_string!(GetAriaRoleDescription, SetAriaRoleDescription, "aria-roledescription");
+    aria_string!(GetAriaRowCount, SetAriaRowCount, "aria-rowcount");
+    aria_string!(GetAriaRowIndex, SetAriaRowIndex, "aria-rowindex");
+    aria_string!(GetAriaRowIndexText, SetAriaRowIndexText, "aria-rowindextext");
+    aria_string!(GetAriaRowSpan, SetAriaRowSpan, "aria-rowspan");
+    aria_string!(GetAriaSelected, SetAriaSelected, "aria-selected");
+    aria_string!(GetAriaSetSize, SetAriaSetSize, "aria-setsize");
+    aria_string!(GetAriaSort, SetAriaSort, "aria-sort");
+    aria_string!(GetAriaValueMax, SetAriaValueMax, "aria-valuemax");
+    aria_string!(GetAriaValueMin, SetAriaValueMin, "aria-valuemin");
+    aria_string!(GetAriaValueNow, SetAriaValueNow, "aria-valuenow");
+    aria_string!(GetAriaValueText, SetAriaValueText, "aria-valuetext");
+    aria_list!(AriaControlsElements, SetAriaControlsElements, "aria-controls");
+    aria_list!(AriaDescribedByElements, SetAriaDescribedByElements, "aria-describedby");
+    aria_list!(AriaDetailsElements, SetAriaDetailsElements, "aria-details");
+    aria_list!(AriaErrorMessageElements, SetAriaErrorMessageElements, "aria-errormessage");
+    aria_list!(AriaFlowToElements, SetAriaFlowToElements, "aria-flowto");
+    aria_list!(AriaLabelledByElements, SetAriaLabelledByElements, "aria-labelledby");
+    aria_list!(AriaOwnsElements, SetAriaOwnsElements, "aria-owns");
+
+    fn GetAriaActiveDescendantElement(&self, _: &mut JSContext) -> Option<DomRoot<Element>> {
+        let target = self.active_descendant.borrow().as_ref()?.root()?;
+        self.shares_composed_root(&target).then_some(target)
+    }
+
+    fn SetAriaActiveDescendantElement(&self, cx: &mut JSContext, value: Option<&Element>) {
+        *self.active_descendant.safe_borrow_mut(cx.no_gc()) = value.map(WeakRef::new);
+        self.invalidate_accessibility(cx.no_gc());
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-elementinternals-shadowroot>
     fn GetShadowRoot(&self) -> Option<DomRoot<ShadowRoot>> {
         // Step 1. Let target be this's target element.

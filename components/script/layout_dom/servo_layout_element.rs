@@ -51,6 +51,11 @@ unsafe impl Send for ServoLayoutElement<'_> {}
 unsafe impl Sync for ServoLayoutElement<'_> {}
 
 impl<'dom> ServoLayoutElement<'dom> {
+    /// Only accessibility computation sees the fallback. DOM and CSS see real attributes.
+    pub fn accessibility_attribute(&self, name: &LocalName) -> Option<&AttrValue> {
+        self.attribute(&ns!(), name).or_else(|| self.element.aria_default_for_layout(name))
+    }
+
     pub(super) fn is_html_element(&self) -> bool {
         self.element.is_html_element()
     }

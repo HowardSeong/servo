@@ -2172,6 +2172,15 @@ impl<'dom> LayoutDom<'dom, Element> {
     }
 
     #[expect(unsafe_code)]
+    pub(crate) fn aria_default_for_layout(self, name: &LocalName) -> Option<&'dom AttrValue> {
+        // Layout reads while script is suspended, as for custom states below.
+        let data = unsafe { self.unsafe_get().rare_data.borrow_for_layout() };
+        let internals = data.as_ref()?.element_internals.as_ref()?;
+        let internals: LayoutDom<'_, _> = unsafe { internals.to_layout() };
+        internals.unsafe_get().aria_default_for_layout(name)
+    }
+
+    #[expect(unsafe_code)]
     pub(crate) fn each_custom_state_for_layout(self, mut callback: impl FnMut(&AtomIdent)) {
         let rare_data = unsafe { self.unsafe_get().rare_data.borrow_for_layout() };
         let Some(rare_data) = rare_data.as_ref() else {
