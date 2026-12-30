@@ -6346,9 +6346,12 @@ impl Document {
 }
 
 impl Document {
-    pub(crate) fn clear_view_transition(&self, transition: &ViewTransition) {
+    pub(crate) fn clear_view_transition(&self, cx: &mut JSContext, transition: &ViewTransition) {
         if self.active_transition.get().as_deref() == Some(transition) {
             self.active_transition.set(None);
+            if let Some(root) = self.GetDocumentElement() {
+                root.set_view_transition_types(cx.no_gc(), None);
+            }
         }
     }
 
@@ -6363,6 +6366,7 @@ impl Document {
         }
         let transition = ViewTransition::new(cx, self, update, types);
         self.active_transition.set(Some(&transition));
+        transition.type_set().update_selectors(cx);
         if self.Hidden() || !self.is_fully_active() {
             transition.skip(cx);
         }

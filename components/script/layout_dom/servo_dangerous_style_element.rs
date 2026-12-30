@@ -878,6 +878,12 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
                 .get_state_for_layout()
                 .contains(NonTSPseudoClass::ReadWrite.state_flag()),
 
+            NonTSPseudoClass::ActiveViewTransitionType(ref names) => {
+                self.is_root() && self.element.has_view_transition_type_for_layout(names)
+            },
+            NonTSPseudoClass::ActiveViewTransition => {
+                self.is_root() && self.element.get_state_for_layout().contains(pseudo_class.state_flag())
+            },
             NonTSPseudoClass::Active |
             NonTSPseudoClass::Autofill |
             NonTSPseudoClass::Checked |

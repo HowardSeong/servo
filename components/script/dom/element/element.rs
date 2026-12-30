@@ -464,6 +464,13 @@ impl Element {
         }
     }
 
+    pub(crate) fn set_view_transition_types(&self, no_gc: &NoGC, types: Option<Vec<Atom>>) {
+        self.set_state(no_gc, ElementState::ACTIVE_VIEW_TRANSITION, types.is_some());
+        self.ensure_rare_data(no_gc).view_transition_types = types.unwrap_or_default();
+        // Type changes can affect descendants without changing the active bit.
+        self.restyle_structural_subtree(no_gc);
+    }
+
     pub(crate) fn update_relevant_animation(
         &self,
         no_gc: &NoGC,
@@ -2087,6 +2094,19 @@ impl<'dom> LayoutDom<'dom, Element> {
             .iter()
             .filter(move |e: &&AttributeEntry| name == e.local_name_for_layout())
             .map(|e: &AttributeEntry| e.value_for_layout())
+    }
+
+    #[expect(unsafe_code)]
+    pub(crate) fn has_view_transition_type_for_layout(self, names: &[AtomIdent]) -> bool {
+        let data = unsafe { self.unsafe_get().rare_data.borrow_for_layout() };
+        data.as_ref().is_some_and(|data| {
+            if names.is_empty() {
+                return !data.view_transition_types.is_empty();
+            }
+            names
+                .iter()
+                .any(|name| data.view_transition_types.contains(&name.0))
+        })
     }
 
     #[expect(unsafe_code)]

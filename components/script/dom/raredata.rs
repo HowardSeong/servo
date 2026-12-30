@@ -71,6 +71,8 @@ pub(crate) struct ElementRareData {
     pub(crate) css_animations: Vec<Dom<crate::dom::animation::Animation>>,
     /// Relevant animations can include empty effects or effects still in their delay.
     pub(crate) relevant_animations: Vec<Dom<crate::dom::animation::Animation>>,
+    #[no_trace]
+    pub(crate) view_transition_types: Vec<Atom>,
     /// Computed script animation rules in composite order, separate from inline style.
     #[no_trace]
     pub(crate) animation_samples: Vec<(u64, Option<PseudoElement>, bool, style::properties::PropertyDeclarationBlock)>,

@@ -16,6 +16,7 @@ use crate::dom::bindings::error::Error;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::document::{AnimationFrameCallback, Document};
+use crate::dom::globalscope::GlobalScope;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
 use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
@@ -26,7 +27,7 @@ use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::realm::CurrentRealm;
 use js::rust::HandleValue;
-use script_bindings::callback::{ExceptionHandling, TracedCallback};
+use script_bindings::callback::{ExceptionHandling, HasCallbackHolder, TracedCallback};
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::root::{Dom, DomRoot};
@@ -87,7 +88,7 @@ impl Callback for Settlement {
             if !transition.skipped.get() {
                 transition.paint(Some(1.));
             }
-            transition.document.clear_view_transition(transition);
+            transition.document.clear_view_transition(cx, transition);
             transition.done.set(true);
             if !transition.skipped.get() {
                 transition.ready.reject(cx, value);
@@ -120,7 +121,7 @@ impl ViewTransition {
         types: Vec<DOMString>,
     ) -> DomRoot<Self> {
         let window = document.window();
-        let types = ViewTransitionTypeSet::new(cx, window, types);
+        let types = ViewTransitionTypeSet::new(cx, document, types);
         let global = window.as_global_scope();
         let ready = Promise::new(cx, global);
         let updated = Promise::new(cx, global);
@@ -148,6 +149,10 @@ impl ViewTransition {
             }),
             window,
         )
+    }
+
+    pub(crate) fn type_set(&self) -> &ViewTransitionTypeSet {
+        &self.types
     }
 
     fn observe(&self, cx: &mut CurrentRealm, promise: &Promise, update: bool) {
@@ -300,7 +305,17 @@ impl ViewTransition {
             .take()
             .map(|cb| cb.root(cx));
         let promise = if let Some(callback) = callback {
-            match callback.Call__(cx, ExceptionHandling::Rethrow) {
+            // The updater may belong to an iframe that was detached while
+            // the callback was queued. Check its realm, not the caller's.
+            // SAFETY: the rooted callback keeps the JS object alive here.
+            #[expect(unsafe_code)]
+            let callback_global = unsafe { GlobalScope::from_object(callback.callback()) };
+            let result = if callback_global.can_run_script() {
+                callback.Call__(cx, ExceptionHandling::Rethrow)
+            } else {
+                Err(Error::Abort(None))
+            };
+            match result {
                 Ok(promise) => promise,
                 Err(error) => {
                     let result = Promise::new(cx, &global);
@@ -371,7 +386,7 @@ impl ViewTransition {
         self.old_bounds.borrow_mut().take();
         self.clear_groups(cx);
         self.paint(Some(1.));
-        self.document.clear_view_transition(self);
+        self.document.clear_view_transition(cx, self);
         if !self.update_complete.get() {
             self.ready.reject_error(cx, reason);
         }
@@ -387,7 +402,7 @@ impl ViewTransition {
         }
         self.done.set(true);
         self.clear_groups(cx);
-        self.document.clear_view_transition(self);
+        self.document.clear_view_transition(cx, self);
         self.finished.resolve_native(cx, &());
     }
 }
