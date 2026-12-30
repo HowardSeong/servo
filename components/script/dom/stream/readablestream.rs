@@ -27,7 +27,7 @@ use servo_constellation_traits::MessagePortImpl;
 
 use crate::dom::bindings::codegen::Bindings::QueuingStrategyBinding::QueuingStrategy;
 use crate::dom::bindings::codegen::Bindings::ReadableStreamBinding::{
-    ReadableStreamGetReaderOptions, ReadableStreamMethods, ReadableStreamReaderMode,
+    ReadableStreamGetReaderOptions, ReadableStreamIteratorOptions, ReadableStreamMethods, ReadableStreamReaderMode,
     ReadableWritablePair, StreamPipeOptions,
 };
 use script_bindings::str::DOMString;
@@ -2225,6 +2225,22 @@ impl ReadableStreamMethods<crate::DomTypeHolder> for ReadableStream {
             // Return ! ReadableStreamCancel(this, reason).
             self.cancel(cx, &global, reason)
         }
+    }
+
+    /// <https://streams.spec.whatwg.org/#rs-asynciterator>
+    fn Values(
+        &self,
+        cx: &mut JSContext,
+        options: &ReadableStreamIteratorOptions,
+    ) -> Fallible<DomRoot<super::readablestreamasynciterator::ReadableStreamAsyncIterator>> {
+        let reader = self.acquire_default_reader(cx)?;
+        Ok(
+            super::readablestreamasynciterator::ReadableStreamAsyncIterator::new(
+                cx,
+                &reader,
+                options.preventCancel,
+            ),
+        )
     }
 
     /// <https://streams.spec.whatwg.org/#rs-get-reader>

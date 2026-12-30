@@ -2103,7 +2103,9 @@ class MethodDefiner(PropertyDefiner):
         return {
             "name": m.identifier.name,
             "methodInfo": not m.isStatic(),
-            "length": methodLength(m),
+            # Web IDL gives async iterator return(value) length 1 even though
+            # calling it with no arguments supplies undefined.
+            "length": 1 if descriptor.interface.isAsyncIteratorInterface() and m.identifier.name == "return" else methodLength(m),
             "flags": "JSPROP_READONLY" if crossorigin else "JSPROP_ENUMERATE",
             "condition": PropertyDefiner.getControllingCondition(m, descriptor),
             "allowCrossOriginThis": m.getExtendedAttribute("CrossOriginCallable") is not None,
@@ -4000,6 +4002,8 @@ class CGCreateInterfaceObjectsMethod(CGAbstractMethod):
         if not parentName:
             if self.descriptor.interface.getExtendedAttribute("ExceptionClass"):
                 protoGetter = "InitType::RealmErrorPrototype"
+            elif self.descriptor.interface.isAsyncIteratorInterface():
+                protoGetter = "InitType::RealmAsyncIteratorPrototype"
             elif self.descriptor.interface.isIteratorInterface():
                 protoGetter = "InitType::RealmIteratorPrototype"
             else:
@@ -4108,9 +4112,9 @@ assert!((*cache)[PrototypeList::Constructor::{properties["id"]} as usize].is_nul
         if aliasedMembers:
 
             def defineAlias(alias: str) -> CGThing:
-                if alias == "@@iterator":
+                if alias in ("@@iterator", "@@asyncIterator"):
                     symbolJSID = (
-                        "RUST_SYMBOL_TO_JSID(GetWellKnownSymbol(cx, SymbolCode::iterator), iteratorId.handle_mut())"
+                        f"RUST_SYMBOL_TO_JSID(GetWellKnownSymbol(cx, SymbolCode::{alias[2:]}), iteratorId.handle_mut())"
                     )
                     getSymbolJSID: CGThing | None = CGGeneric(
                         fill("rooted!(&in(cx) let mut iteratorId: jsid);\n${symbolJSID};\n", symbolJSID=symbolJSID)
@@ -4119,7 +4123,7 @@ assert!((*cache)[PrototypeList::Constructor::{properties["id"]} as usize].is_nul
                     prop = "iteratorId.handle()"
                     enumFlags = "0 as u32"  # Not enumerable, per spec.
                 elif alias.startswith("@@"):
-                    raise TypeError("Can't handle any well-known Symbol other than @@iterator")
+                    raise TypeError(f"Unsupported well-known symbol: {alias}")
                 else:
                     getSymbolJSID = None
                     defineFn = "JS_DefineProperty"
@@ -4611,7 +4615,12 @@ class CGPerSignatureCall(CGThing):
         if self.isFallible():
             errorResult = " false"
 
-        if isinstance(idlNode, IDLMethod) and idlNode.isMethod() and idlNode.isMaplikeOrSetlikeOrIterableMethod():
+        if (
+            isinstance(idlNode, IDLMethod)
+            and idlNode.isMethod()
+            and idlNode.isMaplikeOrSetlikeOrIterableMethod()
+            and not descriptor.interface.isAsyncIterable()
+        ):
             assert idlNode.maplikeOrSetlikeOrIterable is not None
             if idlNode.maplikeOrSetlikeOrIterable.isMaplike() or idlNode.maplikeOrSetlikeOrIterable.isSetlike():
                 cgThings.append(
@@ -7873,7 +7882,7 @@ class CGInterfaceTrait(CGThing):
             for m in descriptor.interface.members:
                 if (
                     m.isMethod()
-                    and not m.isMaplikeOrSetlikeOrIterableMethod()
+                    and (not m.isMaplikeOrSetlikeOrIterableMethod() or descriptor.interface.isAsyncIterable())
                     and (not m.isIdentifierLess() or (m.isStringifier() and not m.underlyingAttr))
                     and not m.isDefaultToJSON()
                 ):

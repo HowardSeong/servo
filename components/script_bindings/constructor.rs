@@ -11,7 +11,8 @@ use js::jsapi::{CallArgs, JSClass, JSFunctionSpec, JSObject, JSPropertySpec};
 use js::rooted;
 use js::rust::HandleObject;
 use js::rust::wrappers2::{
-    GetRealmErrorPrototype, GetRealmIteratorPrototype, GetRealmObjectPrototype, JS_NewPlainObject,
+    GetRealmAsyncIteratorPrototype, GetRealmErrorPrototype, GetRealmIteratorPrototype,
+    GetRealmObjectPrototype, JS_NewPlainObject,
 };
 
 use crate::DomTypes;
@@ -89,6 +90,7 @@ pub(crate) struct CallbackInit {
 
 pub(crate) enum InitType {
     RealmErrorPrototype,
+    RealmAsyncIteratorPrototype,
     RealmIteratorPrototype,
     RealmObjectPrototype,
     Parent(ParentFn),
@@ -178,6 +180,9 @@ pub(crate) unsafe fn create_interface<D: DomTypes>(
     match init.init_type {
         InitType::RealmErrorPrototype => unsafe {
             prototype_proto.set(GetRealmErrorPrototype(cx));
+        },
+        InitType::RealmAsyncIteratorPrototype => unsafe {
+            prototype_proto.set(GetRealmAsyncIteratorPrototype(cx));
         },
         InitType::RealmIteratorPrototype => unsafe {
             prototype_proto.set(GetRealmIteratorPrototype(cx));
