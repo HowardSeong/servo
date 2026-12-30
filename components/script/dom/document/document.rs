@@ -529,6 +529,8 @@ pub(crate) struct Document {
     /// objects. This is shared with the owning [`ScriptThread`].
     #[no_trace]
     shared_style_locks: SharedRwLocks,
+    #[no_trace]
+    inline_style_cache: DomRefCell<super::inline_style::InlineStyleCache>,
     /// List of stylesheets associated with nodes in this document. |None| if the list needs to be refreshed.
     #[custom_trace]
     stylesheets: DomRefCell<DocumentStylesheetSet<ServoStylesheetInDocument>>,
@@ -4747,6 +4749,7 @@ impl Document {
             children: Default::default(),
             iframes: IFrameCollection::new(),
             shared_style_locks,
+            inline_style_cache: Default::default(),
             stylesheets: DomRefCell::new(DocumentStylesheetSet::new()),
             stylesheet_list: MutNullableDom::new(None),
             // https://html.spec.whatwg.org/multipage/#current-document-readiness
@@ -5377,6 +5380,15 @@ impl Document {
     /// Return a reference to the per-ScriptThread shared lock used for author stylesheets.
     pub(crate) fn style_shared_author_lock(&self) -> &SharedRwLock {
         &self.shared_style_locks.author
+    }
+
+    pub(crate) fn parse_inline_style(
+        &self,
+        source: &str,
+        reporter: &dyn style::error_reporting::ParseErrorReporter,
+    ) -> style::properties::PropertyDeclarationBlock {
+        let base = self.base_url();
+        self.inline_style_cache.borrow_mut().parse(source, base, self.quirks_mode(), reporter)
     }
 
     /// Flushes the stylesheet list, and returns whether any stylesheet changed.

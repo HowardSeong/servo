@@ -16,7 +16,7 @@ use style::attr::AttrValue;
 use style::font_face::FontFaceRule;
 use style::properties::{
     Importance, LonghandId, PropertyDeclarationBlock, PropertyId, ShorthandId,
-    SourcePropertyDeclaration, parse_one_declaration_into, parse_style_attribute,
+    SourcePropertyDeclaration, parse_one_declaration_into,
 };
 use style::selector_parser::PseudoElement;
 use style::shared_lock::Locked;
@@ -24,6 +24,7 @@ use style::stylesheets::{CssRuleType, CssRuleTypes, Origin, StylesheetInDocument
 use style_traits::{ParsingMode, ToCss};
 
 use super::cssrule::CSSRule;
+use super::declarations::parse_style_attribute;
 use crate::dom::bindings::codegen::Bindings::CSSStyleDeclarationBinding::CSSStyleDeclarationMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
@@ -349,19 +350,22 @@ impl CSSStyleDeclaration {
     }
 
     /// Computed maps enumerate valid custom properties after ordinary longhands.
-    fn computed_custom_names(&self, no_gc: &NoGC) -> Vec<String> {
+    fn computed_custom_names(&self, no_gc: &NoGC) -> Vec<style::custom_properties::Name> {
         if self.is_computed_style()
             && !self.is_empty(no_gc)
             && let CSSStyleOwner::Element(element) = &self.owner
             && let Some(style) = element.style_without_reflow()
         {
             let custom = style.custom_properties();
+            // Stylo may expose multiple layers of the persistent property
+            // map. A descendant can shadow a value with an invalid entry.
+            let mut seen = rustc_hash::FxHashSet::default();
             return custom
                 .inherited
                 .iter()
                 .chain(custom.non_inherited.iter())
-                .filter(|(_, value)| value.is_some())
-                .map(|(name, _)| format!("--{name}"))
+                .filter(|(name, _)| seen.insert(*name) && custom.get_for_cssom(name).is_some())
+                .map(|(name, _)| name.clone())
                 .collect();
         }
         Vec::new()
@@ -755,7 +759,7 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
             return names
                 .into_iter()
                 .nth(index as usize - ENABLED_LONGHAND_PROPERTIES.len())
-                .map(DOMString::from);
+                .map(|name| DOMString::from(format!("--{name}")));
         }
         self.owner.with_block(|pdb| match pdb {
             CSSPropertyDeclarationBlockRef::PropertyDeclarationBlock(pdb_inner) => {

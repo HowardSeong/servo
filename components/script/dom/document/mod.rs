@@ -18,6 +18,7 @@ pub(crate) mod editing;
 pub(crate) mod favicon;
 pub(crate) mod focus;
 mod iframe_collection;
+mod inline_style;
 mod interactive_element_command;
 mod tree_ordered_index_map;
 pub(crate) mod visibilitystateentry;

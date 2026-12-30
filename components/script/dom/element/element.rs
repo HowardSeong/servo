@@ -60,7 +60,6 @@ use style::properties::longhands::{
 };
 use style::properties::{
     ComputedValues, Importance, PropertyDeclaration, PropertyDeclarationBlock,
-    parse_style_attribute,
 };
 use style::rule_tree::{CascadeLevel, CascadeOrigin, StyleSourceBorrow};
 use style::selector_parser::{PseudoElement, RestyleDamage, SelectorImpl, SelectorParser, Snapshot};
@@ -68,7 +67,7 @@ use style::servo::selector_parser::SnapshotFlags;
 use style::shared_lock::Locked;
 use style::str::string_as_ascii_lowercase;
 use style::stylesheets::layer_rule::LayerOrder;
-use style::stylesheets::{CssRuleType, UrlExtraData};
+use style::stylesheets::UrlExtraData;
 use style::values::computed::{Overflow, UserSelect};
 use style::values::generics::NonNegative;
 use style::values::generics::position::PreferredRatio;
@@ -3055,13 +3054,8 @@ impl Element {
                         }) {
                             return;
                         }
-                        ServoArc::new(doc.style_shared_author_lock().wrap(parse_style_attribute(
-                            source,
-                            &UrlExtraData(doc.base_url().get_arc()),
-                            Some(win.css_error_reporter()),
-                            doc.quirks_mode(),
-                            CssRuleType::Style,
-                        )))
+                        let declarations = doc.parse_inline_style(source, win.css_error_reporter());
+                        ServoArc::new(doc.style_shared_author_lock().wrap(declarations))
                     },
                 })
             },

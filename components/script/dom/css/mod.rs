@@ -68,3 +68,5 @@ pub(crate) mod stylesheetcontentscache;
 pub(crate) mod stylesheetlist;
 
 pub(crate) use self::css::CSS;
+
+pub(crate) mod declarations;
