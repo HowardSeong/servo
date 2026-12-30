@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use super::mp4_init::FragmentIndex;
+use super::mp4_init::{AppendWindow, FragmentIndex};
 use crate::dom::bindings::buffer_source::get_buffer_source_copy;
 use crate::dom::bindings::codegen::Bindings::HTMLMediaElementBinding::HTMLMediaElementMethods;
 use crate::dom::bindings::codegen::Bindings::SourceBufferBinding::{
@@ -41,13 +41,19 @@ pub(crate) struct SourceBuffer {
     updating: Cell<bool>,
     generation: Cell<u64>,
     sequence: Cell<bool>,
+    group_start: Cell<Option<f64>>,
     offset: Cell<f64>,
     start: Cell<f64>,
     end: Cell<f64>,
 }
+fn generates_timestamps(kind: &str) -> bool {
+    let mime = kind.split(';').next().unwrap_or_default().trim();
+    mime.eq_ignore_ascii_case("audio/mpeg") || mime.eq_ignore_ascii_case("audio/aac")
+}
+
 impl SourceBuffer {
     pub(crate) fn new(cx: &mut JSContext, source: &MediaSource, kind: String) -> DomRoot<Self> {
-        let sequence = kind.eq_ignore_ascii_case("audio/mpeg");
+        let sequence = generates_timestamps(&kind);
         reflect_dom_object(
             cx,
             Box::new(Self {
@@ -62,6 +68,7 @@ impl SourceBuffer {
                 updating: Cell::new(false),
                 generation: Cell::new(0),
                 sequence: Cell::new(sequence),
+                group_start: Cell::new(None),
                 offset: Cell::new(0.),
                 start: Cell::new(0.),
                 end: Cell::new(f64::INFINITY),
@@ -144,11 +151,28 @@ impl SourceBuffer {
     }
 
     fn append(&self, cx: &mut JSContext, bytes: Vec<u8>) -> bool {
-        let metadata = if self.is_mp4() {
-            self.index.borrow_mut().append(&bytes)
+        let (bytes, metadata) = if self.is_mp4() {
+            let mut window = AppendWindow {
+                sequence: self.sequence.get(),
+                group_start: self.group_start.get(),
+                offset: self.offset.get(),
+                start: self.start.get(),
+                end: self.end.get(),
+            };
+            let parsed = self.index.borrow_mut().append(bytes, &mut window);
+            let Some(parsed) = parsed else {
+                self.index.borrow_mut().reset_parser();
+                return false;
+            };
+            self.group_start.set(window.group_start);
+            self.offset.set(window.offset);
+            parsed
         } else {
-            None
+            (bytes, None)
         };
+        if bytes.is_empty() {
+            return true;
+        }
         // Keep an incomplete initialization segment out of the decoder:
         // abort() must be able to discard the partial box without replaying it.
         let bytes = if self.is_mp4() {
@@ -177,6 +201,8 @@ impl SourceBuffer {
             self.source.update_metadata(cx);
         }
         if let Ok(element) = self.source.element() {
+            let (_, end) = self.index.borrow().duration_limits();
+            self.source.extend_duration(end);
             element.resume_buffered_seek();
         }
         true
@@ -223,12 +249,17 @@ impl SourceBufferMethods<crate::DomTypeHolder> for SourceBuffer {
         }
     }
     fn SetMode(&self, value: AppendMode) -> Fallible<()> {
-        self.check()?;
-        if value == AppendMode::Segments && self.kind.borrow().eq_ignore_ascii_case("audio/mpeg") {
+        if self.detached.get() || self.updating.get() {
+            return Err(Error::InvalidState(None));
+        }
+        self.source.resume_appending()?;
+        if value == AppendMode::Segments && generates_timestamps(&self.kind.borrow()) {
             return Err(Error::Type(
                 c"Generated timestamps require sequence mode".to_owned(),
             ));
         }
+        self.group_start
+            .set((value == AppendMode::Sequence).then(|| self.duration_limits().1));
         self.sequence.set(value == AppendMode::Sequence);
         Ok(())
     }
@@ -254,7 +285,11 @@ impl SourceBufferMethods<crate::DomTypeHolder> for SourceBuffer {
         Finite::new(self.offset.get()).unwrap()
     }
     fn SetTimestampOffset(&self, value: Finite<f64>) -> Fallible<()> {
-        self.check()?;
+        if self.detached.get() || self.updating.get() {
+            return Err(Error::InvalidState(None));
+        }
+        self.source.resume_appending()?;
+        self.group_start.set(self.sequence.get().then_some(*value));
         self.offset.set(*value);
         Ok(())
     }

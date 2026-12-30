@@ -95,6 +95,7 @@ pub(super) struct FragmentIndex {
     pending: Vec<FragmentSpan>,
     skip: u64,
     in_mdat: bool,
+    discard_payload: bool,
 }
 
 #[derive(MallocSizeOf)]
@@ -111,6 +112,9 @@ struct Track {
     id: u32,
     scale: f64,
     shift: f64,
+    video: bool,
+    default_size: u32,
+    default_flags: u32,
     default_duration: u32,
     ranges: TimeRangesContainer,
 }
@@ -131,13 +135,13 @@ fn track_info(movie: &[u8], track: &[u8]) -> Option<Track> {
     if scale == 0.0 {
         return None;
     }
-    let default_duration = child(movie, b"mvex")
+    let defaults = child(movie, b"mvex")
         .and_then(|ext| {
             boxes(ext)
                 .find(|(kind, data)| kind == b"trex" && word(data, 4) == Some(id))
-                .and_then(|(_, data)| word(data, 12))
+                .map(|(_, data)| data)
         })
-        .unwrap_or(0);
+        .unwrap_or_default();
     let mut shift = 0.0;
     if let Some(edits) = child(track, b"edts").and_then(|edts| child(edts, b"elst")) {
         let mvhd = child(movie, b"mvhd")?;
@@ -166,7 +170,10 @@ fn track_info(movie: &[u8], track: &[u8]) -> Option<Track> {
         id,
         scale,
         shift,
-        default_duration,
+        video: child(media, b"hdlr")?.get(8..12)? == b"vide",
+        default_size: word(defaults, 16).unwrap_or(0),
+        default_flags: word(defaults, 20).unwrap_or(0),
+        default_duration: word(defaults, 12).unwrap_or(0),
         ranges: TimeRangesContainer::default(),
     })
 }
@@ -239,6 +246,177 @@ impl Track {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct AppendWindow {
+    pub offset: f64,
+    pub sequence: bool,
+    pub group_start: Option<f64>,
+    pub start: f64,
+    pub end: f64,
+}
+
+impl AppendWindow {
+    fn active(self) -> bool {
+        self.offset != 0. || self.start != 0. || self.end.is_finite()
+    }
+}
+
+// Keep moof and mdat byte positions stable. A retained run starts at the
+// first decodable sample in the window. Skip the excluded payload via
+// trun.data_offset so the decoder sees exactly the samples we index.
+fn box_body(data: &[u8], tag: &[u8; 4]) -> Option<std::ops::Range<usize>> {
+    let body = child(data, tag)?;
+    let start = body.as_ptr() as usize - data.as_ptr() as usize;
+    Some(start..start + body.len())
+}
+
+impl Track {
+    fn edit_run(&self, traf: &mut [u8], window: AppendWindow) -> Option<bool> {
+        let header = child(traf, b"tfhd")?;
+        let fields = word(header, 0)?;
+        let mut at = 8 + usize::from(fields & 1 != 0) * 8 + usize::from(fields & 2 != 0) * 4;
+        let mut field = |bit, fallback| {
+            if fields & bit == 0u32 {
+                Some(fallback)
+            } else {
+                at += 4;
+                word(header, at - 4)
+            }
+        };
+        let duration = field(8u32, self.default_duration)?;
+        let size = field(16u32, self.default_size)?;
+        let flags = field(32u32, self.default_flags)?;
+        let time_range = box_body(traf, b"tfdt")?;
+        let time = &traf[time_range.clone()];
+        let shift = (window.offset * self.scale).round();
+        let base = (ticks(time, 4)? as i128).checked_add(shift as i128)?;
+        let wide = time[0] == 1;
+        if boxes(traf).filter(|(kind, _)| kind == b"trun").count() != 1 {
+            return None;
+        }
+        let run_range = box_body(traf, b"trun")?;
+        let run = &mut traf[run_range];
+        let bits = word(run, 0)?;
+        let count = word(run, 4)? as usize;
+        let stride = (bits & 0xf00).count_ones() as usize * 4;
+        let first = 8 + usize::from(bits & 1 != 0) * 4;
+        let entries = first + usize::from(bits & 4 != 0) * 4;
+        if count > 262144 || entries + count * stride > run.len() {
+            return None;
+        }
+        let mut decode = base;
+        let mut skipped = 0_u64;
+        let mut begin = None;
+        let mut limit = count;
+        for i in 0..count {
+            let mut pos = entries + i * stride;
+            let mut read = |bit, fallback| {
+                if bits & bit == 0u32 {
+                    Some(fallback)
+                } else {
+                    pos += 4;
+                    word(run, pos - 4)
+                }
+            };
+            let length = read(0x100u32, duration)? as i128;
+            let bytes = read(0x200u32, size)?;
+            let sample_flags = read(0x400u32, flags)?;
+            let composition = read(0x800u32, 0)?;
+            let composition = if run[0] == 1 {
+                composition as i32 as i128
+            } else {
+                composition as i128
+            };
+            let pts = decode.checked_add(composition)?;
+            let start = pts as f64 / self.scale + self.shift;
+            let end = pts.checked_add(length)? as f64 / self.scale + self.shift;
+            let sync = if i == 0 && bits & 4 != 0 {
+                word(run, first)?
+            } else {
+                sample_flags
+            };
+            if start >= window.start
+                && end <= window.end + window.end.abs() * f64::EPSILON
+                && (decode >= 0 || bits & 0x800 != 0)
+            {
+                if begin.is_none() && (!self.video || sync & 0x10000 == 0) {
+                    begin = Some((i, decode, sync));
+                }
+            } else if begin.is_some() {
+                limit = i;
+                break;
+            }
+            if begin.is_none() {
+                skipped += u64::from(bytes);
+            }
+            decode = decode.checked_add(length)?;
+        }
+        let Some((index, decode, sync)) = begin else {
+            return Some(false);
+        };
+        if index > 0 {
+            if bits & 1 == 0 || skipped == 0 {
+                return None;
+            }
+            let offset = i64::from(word(run, 8)? as i32) + i64::try_from(skipped).ok()?;
+            run[8..12].copy_from_slice(&i32::try_from(offset).ok()?.to_be_bytes());
+            if bits & 4 != 0 {
+                run[first..first + 4].copy_from_slice(&sync.to_be_bytes());
+            }
+            run.copy_within(entries + index * stride..entries + limit * stride, entries);
+        }
+        run[4..8].copy_from_slice(&((limit - index) as u32).to_be_bytes());
+        // tfdt is unsigned. For B frames with pre-roll before time zero,
+        // move the negative decode origin into signed composition offsets.
+        if decode < 0 {
+            for i in 0..limit - index {
+                let pos = entries + (i + 1) * stride - 4;
+                let raw = word(run, pos)?;
+                let offset = if run[0] == 1 {
+                    raw as i32 as i128
+                } else {
+                    raw as i128
+                };
+                let adjusted = i32::try_from(offset.checked_add(decode)?).ok()?;
+                run[pos..pos + 4].copy_from_slice(&adjusted.to_be_bytes());
+            }
+            run[0] = 1;
+        }
+        let decode = u64::try_from(decode.max(0)).ok()?;
+        let time = &mut traf[time_range];
+        if wide {
+            time[4..12].copy_from_slice(&decode.to_be_bytes());
+        } else {
+            time[4..8].copy_from_slice(&u32::try_from(decode).ok()?.to_be_bytes());
+        }
+        Some(true)
+    }
+}
+
+fn edit_fragment(data: &mut [u8], tracks: &[Track], window: AppendWindow) -> Option<bool> {
+    let mut retained = false;
+    let mut rest = data;
+    while !rest.is_empty() {
+        let size = word(rest, 0)? as usize;
+        if size < 8 || size > rest.len() {
+            return None;
+        }
+        let (item, next) = rest.split_at_mut(size);
+        rest = next;
+        if &item[4..8] != b"traf" {
+            continue;
+        }
+        let id = word(child(&item[8..], b"tfhd")?, 4)?;
+        let track = tracks.iter().find(|t| t.id == id)?;
+        if track.edit_run(&mut item[8..], window)? {
+            retained = true;
+        } else {
+            item[4..8].copy_from_slice(b"free");
+        }
+    }
+    Some(retained)
+}
+
 impl FragmentIndex {
     pub(super) fn initialized(&self) -> bool {
         !self.tracks.is_empty()
@@ -249,67 +427,123 @@ impl FragmentIndex {
         self.partial.clear();
         self.skip = 0;
         self.in_mdat = false;
+        self.discard_payload = false;
     }
 
     // Only retain header boxes. Skip mdat payload across append boundaries
     // and publish the corresponding timestamps once the whole box has arrived.
-    pub(super) fn append(&mut self, mut bytes: &[u8]) -> Option<Metadata> {
+    pub(super) fn append(
+        &mut self,
+        mut output: Vec<u8>,
+        window: &mut AppendWindow,
+    ) -> Option<(Vec<u8>, Option<Metadata>)> {
+        // Edit in the incoming allocation. Only a header split across
+        // appendBuffer calls needs to be joined with the next chunk.
+        if !self.partial.is_empty() {
+            self.partial.append(&mut output);
+            output = std::mem::take(&mut self.partial);
+        }
+        let mut cursor = 0;
         let mut result = None;
-        while !bytes.is_empty() {
+        while cursor < output.len() {
+            let bytes = &mut output[cursor..];
             if self.skip > 0 {
                 let n = self.skip.min(bytes.len() as u64);
-                bytes = &bytes[n as usize..];
+                cursor += n as usize;
                 self.skip -= n;
                 if self.skip == 0 && self.in_mdat {
                     for span in self.pending.drain(..) {
                         if let Some(track) = self.tracks.iter_mut().find(|t| t.id == span.id) {
                             track.last_presentation =
                                 track.last_presentation.max(span.last_presentation);
-                            let _ = track.ranges.add(span.start, span.end);
+                            // Frame grids for adjacent sequence groups can
+                            // differ by less than one audio packet.
+                            let mut start = span.start;
+                            if window.sequence
+                                && !track.video
+                                && let Some(i) = track.ranges.len().checked_sub(1)
+                                && let Ok(end) = track.ranges.end(i)
+                                && start > end
+                                && start - end <= span.end - span.last_presentation
+                            {
+                                start = end;
+                            }
+                            let _ = track.ranges.add(start, span.end);
                         }
                     }
                 }
                 continue;
             }
-            let header = if word(&self.partial, 0) == Some(1) {
-                16
-            } else {
-                8
-            };
-            if self.partial.len() < header {
-                let n = bytes.len().min(header - self.partial.len());
-                self.partial.extend_from_slice(&bytes[..n]);
-                bytes = &bytes[n..];
-                if self.partial.len() < header || (header == 8 && word(&self.partial, 0) == Some(1))
-                {
-                    continue;
-                }
+            let header = if word(bytes, 0) == Some(1) { 16 } else { 8 };
+            if bytes.len() < header {
+                self.partial = output.split_off(cursor);
+                break;
             }
             let size = if header == 16 {
-                u64::from_be_bytes(number(&self.partial, 8)?)
+                u64::from_be_bytes(number(bytes, 8)?)
             } else {
-                u64::from(word(&self.partial, 0)?)
+                u64::from(word(bytes, 0)?)
             };
             if size < header as u64 {
                 self.skip = u64::MAX;
                 break;
             }
-            let kind: [u8; 4] = number(&self.partial, 4)?;
+            let kind: [u8; 4] = number(bytes, 4)?;
             if !matches!(&kind, b"moov" | b"moof") || size > 4 * 1024 * 1024 {
+                // Never expose a discarded fragment as unassociated sample data.
+                if &kind == b"mdat" && self.discard_payload {
+                    bytes[4..8].copy_from_slice(b"free");
+                    self.discard_payload = false;
+                }
                 self.skip = size - header as u64;
-                self.partial.clear();
                 self.in_mdat = &kind == b"mdat";
+                cursor += header;
                 continue;
             }
-            let n = bytes.len().min(size as usize - self.partial.len());
-            self.partial.extend_from_slice(&bytes[..n]);
-            bytes = &bytes[n..];
-            if self.partial.len() != size as usize {
-                continue;
+            if bytes.len() < size as usize {
+                self.partial = output.split_off(cursor);
+                break;
             }
-            let body = &self.partial[header..];
+            let atom = &mut bytes[..size as usize];
+            cursor += atom.len();
+            self.discard_payload = false;
+            if &kind == b"moof" && window.sequence {
+                // All tracks in one fragment share the same origin. Preserve
+                // inter-track skew and only realign on a new coded frame group.
+                let mut first = f64::INFINITY;
+                let mut contiguous = true;
+                for (_, frag) in boxes(&atom[header..]).filter(|(k, _)| k == b"traf") {
+                    let id = word(child(frag, b"tfhd")?, 4)?;
+                    let track = self.tracks.iter().find(|track| track.id == id)?;
+                    let span = track.span(frag)?;
+                    first = first.min(span.start);
+                    let end = track
+                        .ranges
+                        .len()
+                        .checked_sub(1)
+                        .and_then(|i| track.ranges.end(i).ok());
+                    contiguous &= end.is_some_and(|end| {
+                        (span.start + window.offset - end).abs() <= 1. / track.scale
+                    });
+                }
+                if first.is_finite() && (!contiguous || window.group_start.is_some()) {
+                    let origin = window
+                        .group_start
+                        .take()
+                        .unwrap_or_else(|| self.duration_limits().1);
+                    window.offset = origin - first;
+                }
+            }
+            if &kind == b"moof"
+                && window.active()
+                && !edit_fragment(&mut atom[header..], &self.tracks, *window)?
+            {
+                atom[4..8].copy_from_slice(b"free");
+                self.discard_payload = true;
+            }
+            let body = &atom[header..];
             if &kind == b"moov" {
-                result = metadata(&self.partial);
+                result = metadata(atom);
                 self.tracks = boxes(body)
                     .filter(|(k, _)| k == b"trak")
                     .take(32)
@@ -325,9 +559,8 @@ impl FragmentIndex {
                     })
                     .collect();
             }
-            self.partial.clear();
         }
-        result
+        Some((output, result))
     }
 
     // Duration validation uses all tracks, including samples outside

@@ -3197,7 +3197,9 @@ impl HTMLMediaElement {
         // If the seek was initiated by script or by the user agent itself continue with the
         // following steps, otherwise abort.
         let delta = (position - self.current_seek_position.get()).abs();
-        if !self.seeking.get() || delta > SEEK_POSITION_THRESHOLD || self.waiting_for_segment() {
+        // Validate against the request actually sent. Appending another
+        // group can extend duration while an end-position seek is in flight.
+        if !self.seeking.get() || delta > SEEK_POSITION_THRESHOLD || self.deferred_media_seek.get() {
             return;
         }
 

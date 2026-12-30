@@ -94,6 +94,16 @@ impl MediaSource {
         }
     }
 
+    pub(crate) fn extend_duration(&self, end: f64) {
+        if end > self.Duration()
+            && let Some(element) = self.element.get()
+        {
+            self.cutoff.set(None);
+            self.duration.set(end);
+            element.set_media_duration(end);
+        }
+    }
+
     pub(crate) fn has_explicit_duration(&self) -> bool {
         !self.duration.get().is_nan()
     }
