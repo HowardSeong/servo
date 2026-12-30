@@ -177,6 +177,7 @@ impl CanvasContextState {
 
     fn composition_options(&self) -> CompositionOptions {
         CompositionOptions {
+            shadow: self.shadow_options(),
             filters: self.filters.clone(),
             alpha: self.global_alpha,
             composition_operation: self.global_composition,
@@ -661,7 +662,6 @@ impl CanvasState {
             dest_rect,
             source_rect,
             smoothing_enabled,
-            self.state.borrow().shadow_options(),
             self.state.borrow().composition_options(),
             self.state.borrow().transform,
         ));
@@ -710,7 +710,6 @@ impl CanvasState {
             dest_rect,
             source_rect,
             smoothing_enabled,
-            self.state.borrow().shadow_options(),
             self.state.borrow().composition_options(),
             self.state.borrow().transform,
         ));
@@ -761,7 +760,6 @@ impl CanvasState {
                         dest_rect,
                         source_rect,
                         smoothing_enabled,
-                        self.state.borrow().shadow_options(),
                         self.state.borrow().composition_options(),
                         self.state.borrow().transform,
                     ));
@@ -776,7 +774,6 @@ impl CanvasState {
                         dest_rect,
                         source_rect,
                         smoothing_enabled,
-                        self.state.borrow().shadow_options(),
                         self.state.borrow().composition_options(),
                         self.state.borrow().transform,
                     ));
@@ -792,7 +789,6 @@ impl CanvasState {
                         dest_rect,
                         source_rect,
                         smoothing_enabled,
-                        self.state.borrow().shadow_options(),
                         self.state.borrow().composition_options(),
                         self.state.borrow().transform,
                     ));
@@ -808,7 +804,6 @@ impl CanvasState {
                         dest_rect,
                         source_rect,
                         smoothing_enabled,
-                        self.state.borrow().shadow_options(),
                         self.state.borrow().composition_options(),
                         self.state.borrow().transform,
                     ));
@@ -824,7 +819,6 @@ impl CanvasState {
                 image_size,
                 dest_rect,
                 source_rect,
-                self.state.borrow().shadow_options(),
                 self.state.borrow().composition_options(),
                 self.state.borrow().transform,
             ));
@@ -877,7 +871,6 @@ impl CanvasState {
                         dest_rect,
                         source_rect,
                         smoothing_enabled,
-                        self.state.borrow().shadow_options(),
                         self.state.borrow().composition_options(),
                         self.state.borrow().transform,
                     ));
@@ -892,7 +885,6 @@ impl CanvasState {
                         dest_rect,
                         source_rect,
                         smoothing_enabled,
-                        self.state.borrow().shadow_options(),
                         self.state.borrow().composition_options(),
                         self.state.borrow().transform,
                     ));
@@ -907,7 +899,6 @@ impl CanvasState {
                         dest_rect,
                         source_rect,
                         smoothing_enabled,
-                        self.state.borrow().shadow_options(),
                         self.state.borrow().composition_options(),
                         self.state.borrow().transform,
                     ));
@@ -922,7 +913,6 @@ impl CanvasState {
                         dest_rect,
                         source_rect,
                         smoothing_enabled,
-                        self.state.borrow().shadow_options(),
                         self.state.borrow().composition_options(),
                         self.state.borrow().transform,
                     ));
@@ -941,7 +931,6 @@ impl CanvasState {
                                 dest_rect,
                                 source_rect,
                                 smoothing_enabled,
-                                self.state.borrow().shadow_options(),
                                 self.state.borrow().composition_options(),
                                 self.state.borrow().transform,
                             ));
@@ -956,7 +945,6 @@ impl CanvasState {
                                 dest_rect,
                                 source_rect,
                                 smoothing_enabled,
-                                self.state.borrow().shadow_options(),
                                 self.state.borrow().composition_options(),
                                 self.state.borrow().transform,
                             ));
@@ -972,7 +960,6 @@ impl CanvasState {
                                 dest_rect,
                                 source_rect,
                                 smoothing_enabled,
-                                self.state.borrow().shadow_options(),
                                 self.state.borrow().composition_options(),
                                 self.state.borrow().transform,
                             ));
@@ -989,7 +976,6 @@ impl CanvasState {
                                 dest_rect,
                                 source_rect,
                                 smoothing_enabled,
-                                self.state.borrow().shadow_options(),
                                 self.state.borrow().composition_options(),
                                 self.state.borrow().transform,
                             ));
@@ -1012,7 +998,6 @@ impl CanvasState {
                 image_size,
                 dest_rect,
                 source_rect,
-                self.state.borrow().shadow_options(),
                 self.state.borrow().composition_options(),
                 self.state.borrow().transform,
             ));
@@ -1062,7 +1047,6 @@ impl CanvasState {
             dest_rect,
             source_rect,
             smoothing_enabled,
-            self.state.borrow().shadow_options(),
             self.state.borrow().composition_options(),
             self.state.borrow().transform,
         ));
@@ -1111,7 +1095,6 @@ impl CanvasState {
             dest_rect,
             source_rect,
             smoothing_enabled,
-            self.state.borrow().shadow_options(),
             self.state.borrow().composition_options(),
             self.state.borrow().transform,
         ));
@@ -1210,7 +1193,6 @@ impl CanvasState {
             self.send_canvas_command(CanvasCommand::FillRect(
                 rect,
                 style,
-                self.state.borrow().shadow_options(),
                 self.state.borrow().composition_options(),
                 self.state.borrow().transform,
             ));
@@ -1235,7 +1217,6 @@ impl CanvasState {
                 rect,
                 style,
                 self.state.borrow().line_options(),
-                self.state.borrow().shadow_options(),
                 self.state.borrow().composition_options(),
                 self.state.borrow().transform,
             ));
@@ -1660,7 +1641,6 @@ impl CanvasState {
             bounds,
             text_run,
             self.state.borrow().fill_style.to_fill_or_stroke_style(),
-            self.state.borrow().shadow_options(),
             self.state.borrow().composition_options(),
             self.state.borrow().transform,
         ));
@@ -1710,7 +1690,6 @@ impl CanvasState {
             text_run,
             self.state.borrow().stroke_style.to_fill_or_stroke_style(),
             self.state.borrow().line_options(),
-            self.state.borrow().shadow_options(),
             self.state.borrow().composition_options(),
             self.state.borrow().transform,
         ));
@@ -2250,7 +2229,6 @@ impl CanvasState {
             style,
             path,
             fill_rule.convert(),
-            self.state.borrow().shadow_options(),
             self.state.borrow().composition_options(),
             self.state.borrow().transform,
         ));
@@ -2268,7 +2246,6 @@ impl CanvasState {
             path,
             style,
             self.state.borrow().line_options(),
-            self.state.borrow().shadow_options(),
             self.state.borrow().composition_options(),
             self.state.borrow().transform,
         ));

@@ -599,12 +599,13 @@ pub enum CanvasFilter {
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct CompositionOptions {
+    pub shadow: ShadowOptions,
     pub filters: Vec<CanvasFilter>,
     pub alpha: f64,
     pub composition_operation: CompositionOrBlending,
 }
 
-#[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct ShadowOptions {
     pub offset_x: f64,
     pub offset_y: f64,
@@ -624,7 +625,7 @@ impl ShadowOptions {
     }
 }
 
-#[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct LineOptions {
     pub width: f64,
     pub cap_style: LineCapStyle,
@@ -648,7 +649,6 @@ pub enum CanvasCommand {
         Rect<f64>,
         Rect<f64>,
         bool,
-        ShadowOptions,
         CompositionOptions,
         Transform2D<f64>,
     ),
@@ -656,7 +656,6 @@ pub enum CanvasCommand {
         Size2D<u32>,
         Rect<f64>,
         Rect<f64>,
-        ShadowOptions,
         CompositionOptions,
         Transform2D<f64>,
     ),
@@ -665,7 +664,6 @@ pub enum CanvasCommand {
         Rect<f64>,
         Rect<f64>,
         bool,
-        ShadowOptions,
         CompositionOptions,
         Transform2D<f64>,
     ),
@@ -676,7 +674,6 @@ pub enum CanvasCommand {
         FillOrStrokeStyle,
         Path,
         FillRule,
-        ShadowOptions,
         CompositionOptions,
         Transform2D<f64>,
     ),
@@ -684,7 +681,6 @@ pub enum CanvasCommand {
         Rect<f64>,
         Vec<TextRun>,
         FillOrStrokeStyle,
-        ShadowOptions,
         CompositionOptions,
         Transform2D<f64>,
     ),
@@ -693,14 +689,12 @@ pub enum CanvasCommand {
         Vec<TextRun>,
         FillOrStrokeStyle,
         LineOptions,
-        ShadowOptions,
         CompositionOptions,
         Transform2D<f64>,
     ),
     FillRect(
         Rect<f32>,
         FillOrStrokeStyle,
-        ShadowOptions,
         CompositionOptions,
         Transform2D<f64>,
     ),
@@ -710,7 +704,6 @@ pub enum CanvasCommand {
         Rect<f32>,
         FillOrStrokeStyle,
         LineOptions,
-        ShadowOptions,
         CompositionOptions,
         Transform2D<f64>,
     ),
@@ -718,7 +711,6 @@ pub enum CanvasCommand {
         Path,
         FillOrStrokeStyle,
         LineOptions,
-        ShadowOptions,
         CompositionOptions,
         Transform2D<f64>,
     ),

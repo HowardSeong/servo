@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use servo_canvas_traits::canvas::CanvasFilter;
+use servo_canvas_traits::canvas::{CanvasFilter, ShadowOptions};
 
 // The Filter Effects approximation uses three boxes. For even widths, shift
 // the first two boxes in opposite directions and use an odd final width.
@@ -210,5 +210,18 @@ pub(super) fn apply(data: &mut [u8], width: usize, filters: &[CanvasFilter]) {
                 pixel[i] = result[i].clamp(0., alpha).round() as u8;
             }
         }
+    }
+}
+
+pub(super) fn tint_shadow(data: &mut [u8], width: usize, options: &ShadowOptions) {
+    blur(data, width, (options.blur * 0.5) as f32);
+    let color = options.color.into_srgb_legacy();
+    let channels = [color.components.0, color.components.1, color.components.2];
+    for pixel in data.chunks_exact_mut(4) {
+        let alpha = pixel[3] as f32 * color.alpha;
+        for i in 0..3 {
+            pixel[i] = (channels[i] * alpha).round() as u8;
+        }
+        pixel[3] = alpha.round() as u8;
     }
 }

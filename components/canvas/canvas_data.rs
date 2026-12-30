@@ -75,14 +75,12 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
             .collect()
     }
 
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn draw_image(
         &mut self,
         snapshot: Snapshot,
         dest_rect: Rect<f64>,
         source_rect: Rect<f64>,
         smoothing_enabled: bool,
-        shadow_options: ShadowOptions,
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     ) {
@@ -95,33 +93,14 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
             snapshot
         };
 
-        let writer = |draw_target: &mut DrawTarget, transform| {
-            write_image::<DrawTarget>(
-                draw_target,
-                snapshot,
-                dest_rect,
-                smoothing_enabled,
-                composition_options.clone(),
-                transform,
-            );
-        };
-
-        if shadow_options.need_to_draw_shadow() {
-            let rect = Rect::new(
-                Point2D::new(dest_rect.origin.x as f32, dest_rect.origin.y as f32),
-                Size2D::new(dest_rect.size.width as f32, dest_rect.size.height as f32),
-            );
-
-            self.draw_with_shadow(
-                &rect,
-                shadow_options,
-                composition_options.clone(),
-                transform,
-                writer,
-            );
-        } else {
-            writer(&mut self.draw_target, transform);
-        }
+        write_image::<DrawTarget>(
+            &mut self.draw_target,
+            snapshot,
+            dest_rect,
+            smoothing_enabled,
+            composition_options,
+            transform,
+        );
     }
 
     pub(crate) fn fill_text(
@@ -129,7 +108,6 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         text_bounds: Rect<f64>,
         text_runs: Vec<TextRun>,
         fill_or_stroke_style: FillOrStrokeStyle,
-        _shadow_options: ShadowOptions,
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     ) {
@@ -152,7 +130,6 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         text_runs: Vec<TextRun>,
         fill_or_stroke_style: FillOrStrokeStyle,
         line_options: LineOptions,
-        _shadow_options: ShadowOptions,
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     ) {
@@ -177,7 +154,6 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         &mut self,
         rect: &Rect<f32>,
         style: FillOrStrokeStyle,
-        shadow_options: ShadowOptions,
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     ) {
@@ -185,29 +161,17 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
             return; // Paint nothing if gradient size is zero.
         }
 
-        if shadow_options.need_to_draw_shadow() {
-            self.draw_with_shadow(
-                rect,
-                shadow_options,
-                composition_options.clone(),
-                transform,
-                |new_draw_target, transform| {
-                    new_draw_target.fill_rect(rect, style, composition_options, transform);
-                },
-            );
-        } else {
-            self.maybe_bound_shape_with_pattern(
-                style,
-                composition_options.composition_operation,
-                &rect.cast(),
-                transform,
-                |self_, style| {
-                    self_
-                        .draw_target
-                        .fill_rect(rect, style, composition_options, transform);
-                },
-            );
-        }
+        self.maybe_bound_shape_with_pattern(
+            style,
+            composition_options.composition_operation,
+            &rect.cast(),
+            transform,
+            |self_, style| {
+                self_
+                    .draw_target
+                    .fill_rect(rect, style, composition_options, transform);
+            },
+        );
     }
 
     pub(crate) fn clear_rect(&mut self, rect: &Rect<f32>, transform: Transform2D<f64>) {
@@ -219,7 +183,6 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         rect: &Rect<f32>,
         style: FillOrStrokeStyle,
         line_options: LineOptions,
-        shadow_options: ShadowOptions,
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     ) {
@@ -227,39 +190,21 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
             return; // Paint nothing if gradient size is zero.
         }
 
-        if shadow_options.need_to_draw_shadow() {
-            self.draw_with_shadow(
-                rect,
-                shadow_options,
-                composition_options.clone(),
-                transform,
-                |new_draw_target, transform| {
-                    new_draw_target.stroke_rect(
-                        rect,
-                        style,
-                        line_options,
-                        composition_options,
-                        transform,
-                    );
-                },
-            );
-        } else {
-            self.maybe_bound_shape_with_pattern(
-                style,
-                composition_options.composition_operation,
-                &rect.cast(),
-                transform,
-                |self_, style| {
-                    self_.draw_target.stroke_rect(
-                        rect,
-                        style,
-                        line_options,
-                        composition_options,
-                        transform,
-                    );
-                },
-            )
-        }
+        self.maybe_bound_shape_with_pattern(
+            style,
+            composition_options.composition_operation,
+            &rect.cast(),
+            transform,
+            |self_, style| {
+                self_.draw_target.stroke_rect(
+                    rect,
+                    style,
+                    line_options,
+                    composition_options,
+                    transform,
+                );
+            },
+        )
     }
 
     pub(crate) fn fill_path(
@@ -267,7 +212,6 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         path: &Path,
         fill_rule: FillRule,
         style: FillOrStrokeStyle,
-        _shadow_options: ShadowOptions,
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     ) {
@@ -293,7 +237,6 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         path: &Path,
         style: FillOrStrokeStyle,
         line_options: LineOptions,
-        _shadow_options: ShadowOptions,
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     ) {
@@ -364,40 +307,6 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
             source_surface,
             Rect::from_size(rect.size.to_i32()),
             rect.origin.to_i32(),
-        );
-    }
-
-    fn create_draw_target_for_shadow(&self, source_rect: &Rect<f32>) -> DrawTarget {
-        self.draw_target.create_similar_draw_target(&Size2D::new(
-            source_rect.size.width as i32,
-            source_rect.size.height as i32,
-        ))
-    }
-
-    fn draw_with_shadow<F>(
-        &self,
-        rect: &Rect<f32>,
-        shadow_options: ShadowOptions,
-        composition_options: CompositionOptions,
-        transform: Transform2D<f64>,
-        draw_shadow_source: F,
-    ) where
-        F: FnOnce(&mut DrawTarget, Transform2D<f64>),
-    {
-        let shadow_src_rect = transform.outer_transformed_rect(&rect.cast());
-        // Because this comes from the rect on f32 precision, casting it down should be ok.
-        let mut new_draw_target = self.create_draw_target_for_shadow(&shadow_src_rect.cast());
-        let shadow_transform = transform
-            .then(&Transform2D::identity().pre_translate(-shadow_src_rect.origin.to_vector()));
-        draw_shadow_source(&mut new_draw_target, shadow_transform);
-        self.draw_target.draw_surface_with_shadow(
-            new_draw_target.surface(),
-            &Point2D::new(
-                shadow_src_rect.origin.x as f32,
-                shadow_src_rect.origin.y as f32,
-            ),
-            shadow_options,
-            composition_options,
         );
     }
 

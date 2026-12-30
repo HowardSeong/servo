@@ -140,7 +140,6 @@ impl CanvasPaintThread {
                 text_bounds,
                 text_runs,
                 fill_or_stroke_style,
-                shadow_options,
                 composition_options,
                 transform,
             ) => {
@@ -148,7 +147,6 @@ impl CanvasPaintThread {
                     text_bounds,
                     text_runs,
                     fill_or_stroke_style,
-                    shadow_options,
                     composition_options,
                     transform,
                 );
@@ -158,7 +156,6 @@ impl CanvasPaintThread {
                 text_runs,
                 fill_or_stroke_style,
                 line_options,
-                shadow_options,
                 composition_options,
                 transform,
             ) => {
@@ -167,7 +164,6 @@ impl CanvasPaintThread {
                     text_runs,
                     fill_or_stroke_style,
                     line_options,
-                    shadow_options,
                     composition_options,
                     transform,
                 );
@@ -175,14 +171,12 @@ impl CanvasPaintThread {
             CanvasCommand::FillRect(
                 rect,
                 style,
-                shadow_options,
                 composition_options,
                 transform,
             ) => {
                 self.canvas(canvas_id).fill_rect(
                     &rect,
                     style,
-                    shadow_options,
                     composition_options,
                     transform,
                 );
@@ -191,7 +185,6 @@ impl CanvasPaintThread {
                 rect,
                 style,
                 line_options,
-                shadow_options,
                 composition_options,
                 transform,
             ) => {
@@ -199,7 +192,6 @@ impl CanvasPaintThread {
                     &rect,
                     style,
                     line_options,
-                    shadow_options,
                     composition_options,
                     transform,
                 );
@@ -211,7 +203,6 @@ impl CanvasPaintThread {
                 style,
                 path,
                 fill_rule,
-                shadow_options,
                 composition_options,
                 transform,
             ) => {
@@ -219,7 +210,6 @@ impl CanvasPaintThread {
                     &path,
                     fill_rule,
                     style,
-                    shadow_options,
                     composition_options,
                     transform,
                 );
@@ -228,7 +218,6 @@ impl CanvasPaintThread {
                 path,
                 style,
                 line_options,
-                shadow_options,
                 composition_options,
                 transform,
             ) => {
@@ -236,7 +225,6 @@ impl CanvasPaintThread {
                     &path,
                     style,
                     line_options,
-                    shadow_options,
                     composition_options,
                     transform,
                 );
@@ -250,7 +238,6 @@ impl CanvasPaintThread {
                 dest_rect,
                 source_rect,
                 smoothing_enabled,
-                shadow_options,
                 composition_options,
                 transform,
             ) => self.canvas(canvas_id).draw_image(
@@ -258,7 +245,6 @@ impl CanvasPaintThread {
                 dest_rect,
                 source_rect,
                 smoothing_enabled,
-                shadow_options,
                 composition_options,
                 transform,
             ),
@@ -266,7 +252,6 @@ impl CanvasPaintThread {
                 image_size,
                 dest_rect,
                 source_rect,
-                shadow_options,
                 composition_options,
                 transform,
             ) => self.canvas(canvas_id).draw_image(
@@ -274,7 +259,6 @@ impl CanvasPaintThread {
                 dest_rect,
                 source_rect,
                 false,
-                shadow_options,
                 composition_options,
                 transform,
             ),
@@ -283,7 +267,6 @@ impl CanvasPaintThread {
                 dest_rect,
                 source_rect,
                 smoothing,
-                shadow_options,
                 composition_options,
                 transform,
             ) => {
@@ -295,7 +278,6 @@ impl CanvasPaintThread {
                     dest_rect,
                     source_rect,
                     smoothing,
-                    shadow_options,
                     composition_options,
                     transform,
                 );
@@ -372,7 +354,6 @@ impl Canvas {
         text_runs: Vec<TextRun>,
         fill_or_stroke_style: FillOrStrokeStyle,
         line_options: LineOptions,
-        shadow_options: ShadowOptions,
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     ) {
@@ -382,7 +363,6 @@ impl Canvas {
                 text_runs,
                 fill_or_stroke_style,
                 line_options,
-                shadow_options,
                 composition_options,
                 transform,
             ),
@@ -394,7 +374,6 @@ impl Canvas {
         text_bounds: Rect<f64>,
         text_runs: Vec<TextRun>,
         fill_or_stroke_style: FillOrStrokeStyle,
-        shadow_options: ShadowOptions,
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     ) {
@@ -403,7 +382,6 @@ impl Canvas {
                 text_bounds,
                 text_runs,
                 fill_or_stroke_style,
-                shadow_options,
                 composition_options,
                 transform,
             ),
@@ -414,13 +392,12 @@ impl Canvas {
         &mut self,
         rect: &Rect<f32>,
         style: FillOrStrokeStyle,
-        shadow_options: ShadowOptions,
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     ) {
         match self {
             Canvas::VelloCPU(canvas_data) => {
-                canvas_data.fill_rect(rect, style, shadow_options, composition_options, transform)
+                canvas_data.fill_rect(rect, style, composition_options, transform)
             },
         }
     }
@@ -430,7 +407,6 @@ impl Canvas {
         rect: &Rect<f32>,
         style: FillOrStrokeStyle,
         line_options: LineOptions,
-        shadow_options: ShadowOptions,
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     ) {
@@ -439,7 +415,6 @@ impl Canvas {
                 rect,
                 style,
                 line_options,
-                shadow_options,
                 composition_options,
                 transform,
             ),
@@ -451,7 +426,6 @@ impl Canvas {
         path: &Path,
         fill_rule: FillRule,
         style: FillOrStrokeStyle,
-        shadow_options: ShadowOptions,
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     ) {
@@ -460,7 +434,6 @@ impl Canvas {
                 path,
                 fill_rule,
                 style,
-                shadow_options,
                 composition_options,
                 transform,
             ),
@@ -472,7 +445,6 @@ impl Canvas {
         path: &Path,
         style: FillOrStrokeStyle,
         line_options: LineOptions,
-        shadow_options: ShadowOptions,
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     ) {
@@ -481,7 +453,6 @@ impl Canvas {
                 path,
                 style,
                 line_options,
-                shadow_options,
                 composition_options,
                 transform,
             ),
@@ -494,14 +465,12 @@ impl Canvas {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn draw_image(
         &mut self,
         snapshot: Snapshot,
         dest_rect: Rect<f64>,
         source_rect: Rect<f64>,
         smoothing_enabled: bool,
-        shadow_options: ShadowOptions,
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     ) {
@@ -511,7 +480,6 @@ impl Canvas {
                 dest_rect,
                 source_rect,
                 smoothing_enabled,
-                shadow_options,
                 composition_options,
                 transform,
             ),
