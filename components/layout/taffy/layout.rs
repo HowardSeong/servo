@@ -194,13 +194,17 @@ impl TaffyContainerContext<'_> {
                 super::contributions::baseline_alignment(self.style, &node.borrow().style)
                     == AlignFlags::LAST_BASELINE
             });
-        if !inherits_tracks
-            && !last_baselines
-            && (!project_children
-                || !grid
-                    .children
-                    .iter()
-                    .any(|node| Subgrid::applies(&node.borrow().style)))
+        // Column baseline groups affect intrinsic widths as well as the final
+        // placement. Check explicit self-alignment during the subgrid scan.
+        let mut column_baselines = project_children &&
+            self.style.get_position().justify_items.computed.0.0.value() == AlignFlags::BASELINE;
+        if !inherits_tracks && !last_baselines && !column_baselines &&
+            (!project_children || !grid.children.iter().any(|node| {
+                let child = node.borrow();
+                column_baselines =
+                    child.style.get_position().justify_self.0.value() == AlignFlags::BASELINE;
+                column_baselines || Subgrid::applies(&child.style)
+            }))
         {
             return;
         }
@@ -293,7 +297,9 @@ impl TaffyContainerContext<'_> {
         });
         if self.contributions.is_empty() && !clipped {
             if last_baselines {
-                self.share_baselines(input);
+                self.share_baselines(input, false);
+            } else if column_baselines && !inherits_tracks {
+                self.share_baselines(input, true);
             }
             self.placed.clear();
         }
@@ -385,7 +391,7 @@ impl TaffyContainerContext<'_> {
     /// Align items in one shared row even when they belong to different
     /// formatting contexts. Edge contributions are already included in the
     /// projected margins. First groups measure from start, last from end.
-    fn share_baselines(&mut self, input: taffy::LayoutInput) {
+    fn share_baselines(&mut self, input: taffy::LayoutInput, columns_only: bool) {
         use taffy::{CoreStyle, LayoutGridContainer, LayoutPartialTree};
         if let Some(shifts) = self.subgrid.and_then(|tracks| tracks.shifts.as_ref()) {
             self.baseline_shifts = Some(shifts.clone());
@@ -424,8 +430,14 @@ impl TaffyContainerContext<'_> {
             let key = std::ptr::from_ref(&**node);
             let style = self.get_grid_child_style(id.into());
             let mode = style.style.writing_mode;
-            let inline = self.vertical_tracks() != mode.is_vertical();
-            let align = if id < count {
+            let orthogonal = self.vertical_tracks() != mode.is_vertical();
+            let inline = columns_only || orthogonal;
+            let align = if columns_only {
+                match style.style.get_position().justify_self.0.value() {
+                    AlignFlags::AUTO => self.style.get_position().justify_items.computed.0.0.value(),
+                    value => value,
+                }
+            } else if id < count {
                 super::contributions::baseline_alignment(self.style, &style.style)
             } else {
                 self.contributions[id - count].baseline_alignment
@@ -440,7 +452,7 @@ impl TaffyContainerContext<'_> {
             };
             let last = align == AlignFlags::LAST_BASELINE;
             let reverse = if inline {
-                mode.is_vertical_rl()
+                orthogonal && mode.is_vertical_rl()
             } else {
                 mode.is_vertical_rl() != self.style.writing_mode.is_vertical_rl()
             };
@@ -471,8 +483,13 @@ impl TaffyContainerContext<'_> {
             } else {
                 size
             };
+            // The measurement is in the child's own logical axes. A parallel
+            // child has no line baseline on this axis, so synthesize it from
+            // the border edge. Orthogonal children expose a real baseline.
             let distance = inset
-                + if last {
+                + if columns_only && !orthogonal {
+                    if self.vertical_tracks() != last { output.size.width } else { 0. }
+                } else if last {
                     size - output.baselines.last.unwrap_or(fallback)
                 } else {
                     output.baselines.first.unwrap_or(fallback)
@@ -1373,7 +1390,7 @@ impl TaffyContainer {
         };
 
         container_ctx.collect_contributions(self, layout_input);
-        container_ctx.share_baselines(layout_input);
+        container_ctx.share_baselines(layout_input, false);
         let output = match container_ctx.style.get_display().inside() {
             DisplayInside::Grid => {
                 taffy::compute_grid_layout(&mut container_ctx, DUMMY_NODE_ID, layout_input)
