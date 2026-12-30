@@ -204,7 +204,7 @@ impl SqliteEngine {
         connection: &Connection,
         store: object_store_model::Model,
         key_range: IndexedDBKeyRange,
-        index_filter: Option<(String, IndexedDBKeyType)>,
+        index_filter: Option<(Vec<u16>, IndexedDBKeyType)>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Error> {
         if let Some((name, key)) = index_filter {
             let mut query = connection.prepare_cached(
@@ -218,7 +218,7 @@ impl SqliteEngine {
             )?;
             let id: i64 = connection.query_row(
                 "SELECT id FROM object_store_index WHERE object_store_id = ? AND name = ?",
-                params![store.id, name],
+                params![store.id, object_store_index_model::sql_name(&name)],
                 |row| row.get(0),
             )?;
             return query
@@ -241,7 +241,7 @@ impl SqliteEngine {
         value: Vec<u8>,
         should_overwrite: bool,
         next_number: Option<i64>,
-        indexes: Vec<(String, Vec<IndexedDBKeyType>)>,
+        indexes: Vec<(Vec<u16>, Vec<IndexedDBKeyType>)>,
     ) -> Result<PutItemResult, Error> {
         if indexes.is_empty() {
             return Self::put_item(connection, store, key, value, should_overwrite, next_number);
@@ -263,7 +263,7 @@ impl SqliteEngine {
         for (name, keys) in indexes {
             let (index_id, unique): (i64, bool) = transaction.query_row(
                 "SELECT id, unique_index FROM object_store_index WHERE object_store_id = ? AND name = ?",
-                params![store_id, name],
+                params![store_id, object_store_index_model::sql_name(&name)],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             if !Self::insert_index_keys(
@@ -318,7 +318,7 @@ impl SqliteEngine {
     fn populate_index(
         connection: &Connection,
         store: object_store_model::Model,
-        name: String,
+        name: Vec<u16>,
         key_path: KeyPath,
         unique: bool,
         multi_entry: bool,
@@ -507,7 +507,7 @@ impl SqliteEngine {
     fn create_index(
         connection: &Connection,
         store_name: &str,
-        index_name: String,
+        index_name: Vec<u16>,
         key_path: KeyPath,
         unique: bool,
         multi_entry: bool,
@@ -520,7 +520,7 @@ impl SqliteEngine {
 
         let index_exists: bool = connection.query_row(
             "SELECT EXISTS(SELECT * FROM object_store_index WHERE name = ? AND object_store_id = ?)",
-            params![index_name, object_store.id],
+            params![object_store_index_model::sql_name(&index_name), object_store.id],
             |row| row.get(0),
         )?;
         if index_exists {
@@ -532,7 +532,7 @@ impl SqliteEngine {
             VALUES (?, ?, ?, ?, ?)",
             params![
                 object_store.id,
-                index_name,
+                object_store_index_model::sql_name(&index_name),
                 postcard::to_stdvec(&key_path).unwrap(),
                 unique,
                 multi_entry,
@@ -544,8 +544,8 @@ impl SqliteEngine {
     fn rename_index(
         connection: &Connection,
         store_name: &str,
-        index_name: &str,
-        new_name: &str,
+        index_name: &[u16],
+        new_name: &[u16],
     ) -> Result<(), Error> {
         let object_store = connection.query_row(
             "SELECT * FROM object_store WHERE name = ?",
@@ -556,7 +556,11 @@ impl SqliteEngine {
         // Rename the index if it exists
         let _ = connection.execute(
             "UPDATE object_store_index SET name = ? WHERE name = ? AND object_store_id = ?",
-            params![new_name, index_name, object_store.id],
+            params![
+                object_store_index_model::sql_name(new_name),
+                object_store_index_model::sql_name(index_name),
+                object_store.id
+            ],
         )?;
         Ok(())
     }
@@ -564,7 +568,7 @@ impl SqliteEngine {
     fn delete_index(
         connection: &Connection,
         store_name: &str,
-        index_name: String,
+        index_name: Vec<u16>,
     ) -> Result<(), Error> {
         let object_store = connection.query_row(
             "SELECT * FROM object_store WHERE name = ?",
@@ -575,7 +579,10 @@ impl SqliteEngine {
         // Delete the index if it exists
         let _ = connection.execute(
             "DELETE FROM object_store_index WHERE name = ? AND object_store_id = ?",
-            params![index_name, object_store.id],
+            params![
+                object_store_index_model::sql_name(&index_name),
+                object_store.id
+            ],
         )?;
         Ok(())
     }
@@ -595,7 +602,7 @@ impl KvsEngine for SqliteEngine {
     fn create_index(
         &self,
         store_name: &str,
-        index_name: String,
+        index_name: Vec<u16>,
         key_path: KeyPath,
         unique: bool,
         multi_entry: bool,
@@ -968,7 +975,7 @@ impl KvsEngine for SqliteEngine {
         Ok(indexes)
     }
 
-    fn delete_index(&self, store_name: &str, index_name: String) -> Result<(), Self::Error> {
+    fn delete_index(&self, store_name: &str, index_name: Vec<u16>) -> Result<(), Self::Error> {
         Self::delete_index(&self.connection, store_name, index_name)
     }
 

@@ -636,7 +636,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
     fn create_index(
         &self,
         store_name: &str,
-        index_name: String,
+        index_name: Vec<u16>,
         key_path: KeyPath,
         unique: bool,
         multi_entry: bool,
@@ -646,7 +646,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
             .map_err(|err| format!("{err:?}"))
     }
 
-    fn delete_index(&self, store_name: &str, index_name: String) -> DbResult<()> {
+    fn delete_index(&self, store_name: &str, index_name: Vec<u16>) -> DbResult<()> {
         self.engine
             .delete_index(store_name, index_name)
             .map_err(|err| format!("{err:?}"))
@@ -762,12 +762,12 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
                 self.set_key_generator_current_number(&store.name, current_number)?;
             }
 
-            let mut current_index_names: HashSet<String> = self
+            let mut current_index_names: HashSet<Vec<u16>> = self
                 .indexes(&store.name)?
                 .into_iter()
                 .map(|index| index.name)
                 .collect();
-            let expected_index_names: HashSet<String> = store
+            let expected_index_names: HashSet<Vec<u16>> = store
                 .indexes
                 .iter()
                 .map(|index| index.name.clone())
@@ -2577,7 +2577,7 @@ mod tests {
         env.create_object_store("not_books", None, false).unwrap();
         env.create_index(
             "not_books",
-            "not_by_author".to_string(),
+            "not_by_author".encode_utf16().collect(),
             KeyPath::String("author".to_string()),
             false,
             false,

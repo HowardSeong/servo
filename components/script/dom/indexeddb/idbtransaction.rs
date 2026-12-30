@@ -536,7 +536,10 @@ impl IDBTransaction {
         // A cursor may enqueue the same request again inside its success handler.
         // Retire only the completed occurrence, preserving the new queue position.
         let mut requests = self.requests.borrow_mut();
-        if let Some(position) = requests.iter().position(|item| std::ptr::eq(&**item, request)) {
+        if let Some(position) = requests
+            .iter()
+            .position(|item| std::ptr::eq(&**item, request))
+        {
             requests.remove(position);
         }
         self.pending_request_count.set(requests.len());
@@ -875,7 +878,7 @@ impl IDBTransactionMethods<crate::DomTypeHolder> for IDBTransaction {
             for index in indexes {
                 store.add_index(
                     cx,
-                    index.name.into(),
+                    DOMString::from_code_units(&index.name),
                     &IDBIndexParameters {
                         multiEntry: index.multi_entry,
                         unique: index.unique,

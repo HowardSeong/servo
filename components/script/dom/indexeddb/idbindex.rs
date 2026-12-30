@@ -143,7 +143,7 @@ impl IDBIndex {
         let trusted = Trusted::new(self);
         let transaction = self.object_store.transaction();
         let store_name = self.object_store.get_name().to_string();
-        let index_name = self.Name().to_string();
+        let index_name = Self::name_units(&self.Name());
         let tasks = self
             .global()
             .task_manager()
@@ -182,7 +182,7 @@ impl IDBIndex {
         &self,
         cx: &mut JSContext,
         store_name: String,
-        index_name: String,
+        index_name: Vec<u16>,
         records: Vec<IndexedDBRecord>,
     ) -> ErrorResult {
         let global = self.global();
@@ -296,7 +296,7 @@ impl IDBIndex {
         // Exact matches can avoid deserializing unrelated structured clones.
         let index_filter = range
             .as_singleton()
-            .map(|key| (self.Name().to_string(), key.clone()));
+            .map(|key| (Self::name_units(&self.Name()), key.clone()));
         let read = IndexRead {
             index: Trusted::new(self),
             range,
@@ -323,15 +323,22 @@ impl IDBIndex {
         DomRoot::from_ref(&self.object_store)
     }
 
-    pub(crate) fn restore_name(&self, name: &TracedDOMString) {
-        *self.name.borrow_mut() = name.clone();
+    pub(crate) fn name_units(name: &TracedDOMString) -> Vec<u16> {
+        name.unpaired_code_units().map_or_else(
+            || name.str().encode_utf16().collect(),
+            |units| units.into_vec(),
+        )
+    }
+
+    pub(crate) fn restore_name(&self, name: &[u16]) {
+        *self.name.borrow_mut() = DOMString::from_code_units(name).traced();
     }
 
     pub(crate) fn verify_not_deleted(&self) -> ErrorResult {
         let stored_name = self.name.borrow().clone().root();
         let transaction = self.object_store.transaction();
-        if !self.object_store.owns_index(&stored_name, self) ||
-            !transaction
+        if !self.object_store.owns_index(&stored_name, self)
+            || !transaction
                 .get_db()
                 .object_store_exists(&self.object_store.get_name())
         {
@@ -486,8 +493,8 @@ impl IDBIndexMethods<crate::DomTypeHolder> for IDBIndex {
 
         // Step 6: If index or index’s object store has been deleted, throw an "InvalidStateError" DOMException.
         let mut stored_name = self.name.borrow_mut();
-        if !self.object_store.owns_index(&stored_name, self) ||
-            !transaction
+        if !self.object_store.owns_index(&stored_name, self)
+            || !transaction
                 .get_db()
                 .object_store_exists(&self.object_store.get_name())
         {
@@ -497,7 +504,7 @@ impl IDBIndexMethods<crate::DomTypeHolder> for IDBIndex {
         }
 
         // Step 7: If index’s name is equal to name, terminate these steps.
-        if *stored_name == *name {
+        if Self::name_units(&stored_name) == Self::name_units(&name) {
             return Ok(());
         }
 

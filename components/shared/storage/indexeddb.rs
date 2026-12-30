@@ -261,7 +261,7 @@ pub struct IndexedDBRecord {
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct IndexedDBIndex {
-    pub name: String,
+    pub name: Vec<u16>,
     pub key_path: KeyPath,
     pub multi_entry: bool,
     pub unique: bool,
@@ -311,7 +311,7 @@ pub enum AsyncReadOnlyOperation {
     },
     Iterate {
         callback: GenericCallback<BackendResult<Vec<IndexedDBRecord>>>,
-        index_filter: Option<(String, IndexedDBKeyType)>,
+        index_filter: Option<(Vec<u16>, IndexedDBKeyType)>,
         key_range: IndexedDBKeyRange,
     },
 }
@@ -336,7 +336,7 @@ pub enum AsyncReadWriteOperation {
         callback: GenericCallback<BackendResult<PutItemResult>>,
         key: Option<IndexedDBKeyType>,
         value: Vec<u8>,
-        index_keys: Vec<(String, Vec<IndexedDBKeyType>)>,
+        index_keys: Vec<(Vec<u16>, Vec<IndexedDBKeyType>)>,
         should_overwrite: bool,
         /// New object store key generator current number to persist if the put succeeds.
         key_generator_current_number: Option<i64>,
@@ -371,7 +371,7 @@ pub enum AsyncSchemaOperation {
     CreateIndex {
         callback: GenericCallback<BackendResult<CreateObjectResult>>,
         entries: Vec<(IndexedDBKeyType, Vec<IndexedDBKeyType>)>,
-        index_name: String,
+        index_name: Vec<u16>,
         key_path: KeyPath,
         unique: bool,
         multi_entry: bool,
@@ -379,13 +379,13 @@ pub enum AsyncSchemaOperation {
     /// Rename an index
     RenameIndex {
         callback: GenericCallback<BackendError>,
-        index_name: String,
-        new_name: String,
+        index_name: Vec<u16>,
+        new_name: Vec<u16>,
     },
     /// Delete an index
     DeleteIndex {
         callback: GenericCallback<BackendError>,
-        index_name: String,
+        index_name: Vec<u16>,
     },
     /// Creates a new store for the database
     CreateObjectStore {

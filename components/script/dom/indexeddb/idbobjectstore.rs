@@ -99,8 +99,8 @@ pub struct IDBObjectStore {
     key_path: Option<KeyPath>,
     #[ignore_malloc_size_of = "mozjs"]
     cached_key_path: Heap<JSVal>,
-    index_set: DomRefCell<HashMap<TracedDOMString, Dom<IDBIndex>>>,
-    original_indexes: DomRefCell<HashMap<TracedDOMString, Dom<IDBIndex>>>,
+    index_set: DomRefCell<HashMap<Vec<u16>, Dom<IDBIndex>>>,
+    original_indexes: DomRefCell<HashMap<Vec<u16>, Dom<IDBIndex>>>,
     abort_state_on_abort: DomRefCell<Option<IDBObjectStoreRollbackState>>,
     transaction: Dom<IDBTransaction>,
     has_key_generator: bool,
@@ -577,12 +577,12 @@ impl IDBObjectStore {
         &self,
         cx: &mut JSContext,
         value: HandleValue,
-    ) -> Fallible<Vec<(String, Vec<IndexedDBKeyType>)>> {
+    ) -> Fallible<Vec<(Vec<u16>, Vec<IndexedDBKeyType>)>> {
         let indexes: Vec<_> = self
             .index_set
             .borrow()
             .iter()
-            .map(|(name, index)| (name.clone().root().to_string(), index.as_rooted()))
+            .map(|(name, index)| (name.clone(), index.as_rooted()))
             .collect();
         indexes
             .into_iter()
@@ -608,7 +608,7 @@ impl IDBObjectStore {
         );
         self.index_set
             .safe_borrow_mut(cx.no_gc())
-            .insert(name.traced(), Dom::from_ref(&index));
+            .insert(IDBIndex::name_units(&name), Dom::from_ref(&index));
         index
     }
 
@@ -621,19 +621,24 @@ impl IDBObjectStore {
     }
 
     pub(crate) fn owns_index(&self, name: &TracedDOMString, index: &IDBIndex) -> bool {
-        self.index_set.borrow().get(name).is_some_and(|entry| std::ptr::eq(&**entry, index))
+        self.index_set
+            .borrow()
+            .get(&IDBIndex::name_units(name))
+            .is_some_and(|entry| std::ptr::eq(&**entry, index))
     }
 
     pub(crate) fn has_index(&self, name: &TracedDOMString) -> bool {
-        self.index_set.borrow().contains_key(name)
+        self.index_set
+            .borrow()
+            .contains_key(&IDBIndex::name_units(name))
     }
 
     /// The caller must ensure that the original index exists.
     pub(crate) fn rename_index(&self, name: &TracedDOMString, new_name: &DOMString) {
         let operation = AsyncSchemaOperation::RenameIndex {
             callback: self.transaction.create_abort_callback(),
-            index_name: name.to_string(),
-            new_name: new_name.to_string(),
+            index_name: IDBIndex::name_units(&name),
+            new_name: IDBIndex::name_units(new_name),
         };
 
         if self
@@ -654,12 +659,12 @@ impl IDBObjectStore {
         let index = self
             .index_set
             .borrow_mut()
-            .remove(name)
+            .remove(&IDBIndex::name_units(name))
             .expect("Earlier steps of the algorithm checked that the index exists")
             .as_rooted();
         self.index_set
             .borrow_mut()
-            .insert(new_name.clone().traced(), Dom::from_ref(&index));
+            .insert(IDBIndex::name_units(new_name), Dom::from_ref(&index));
     }
 }
 
@@ -1016,7 +1021,16 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-indexnames>
     fn IndexNames(&self, cx: &mut JSContext) -> DomRoot<DOMStringList> {
-        DOMStringList::new_sorted(cx, &self.global(), self.index_set.borrow().keys())
+        let mut names: Vec<_> = self.index_set.borrow().keys().cloned().collect();
+        names.sort_unstable();
+        DOMStringList::new(
+            cx,
+            &self.global(),
+            names
+                .iter()
+                .map(|name| DOMString::from_code_units(name))
+                .collect(),
+        )
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-transaction>
@@ -1074,7 +1088,9 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         // If multiEntry is set, set index’s multiEntry flag.
         let index = self.add_index(cx, name.clone(), options, key_path);
         if let Err(error) = index.populate() {
-            self.index_set.borrow_mut().remove(&*name);
+            self.index_set
+                .borrow_mut()
+                .remove(&IDBIndex::name_units(&name));
             return Err(error);
         }
         Ok(index)
@@ -1092,15 +1108,17 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         self.check_transaction_active()?;
         // Step 6. Let index be the index named name in store if one exists,
         // or throw a "NotFoundError" DOMException otherwise.
-        if !self.index_set.borrow().contains_key(&name) {
+        if !self.has_index(&name) {
             return Err(Error::NotFound(None));
         }
         // Step 7. Remove index from this object store handle's index set.
-        self.index_set.borrow_mut().retain(|n, _| n != &*name);
+        self.index_set
+            .borrow_mut()
+            .remove(&IDBIndex::name_units(&name));
         // Step 8. Destroy index.
         let operation = AsyncSchemaOperation::DeleteIndex {
             callback: self.transaction.create_abort_callback(),
-            index_name: name.to_string(),
+            index_name: IDBIndex::name_units(&name),
         };
         if self
             .transaction
@@ -1130,7 +1148,9 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
 
         // Step 5. Let index be the index named name in this’s index set if one exists, or throw a "NotFoundError" DOMException otherwise.
         let index_set = self.index_set.borrow();
-        let index = index_set.get(&name).ok_or(Error::NotFound(None))?;
+        let index = index_set
+            .get(&IDBIndex::name_units(&name))
+            .ok_or(Error::NotFound(None))?;
 
         // Step 6. Return an index handle associated with index and this.
         Ok(index.as_rooted())
