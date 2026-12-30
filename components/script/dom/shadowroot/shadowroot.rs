@@ -599,11 +599,7 @@ impl ShadowRootMethods<crate::DomTypeHolder> for ShadowRoot {
         //
         // NOTE: The spec doesn't strictly tell us to bail out here, but
         // we can't continue if parsing failed
-        let frag = context.parse_fragment(compliant_html, &compliant_options, cx)?;
-
-        // Step 4. Replace all with fragment within this.
-        Node::replace_all(cx, Some(frag.upcast()), self.upcast());
-        Ok(())
+        context.replace_inner_html(cx, self.upcast(), compliant_html, &compliant_options)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-shadowroot-slotassignment>

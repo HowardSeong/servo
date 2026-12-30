@@ -3386,12 +3386,44 @@ impl Element {
         let simple = crate::dom::servoparser::simple_fragment::parse(
             cx, self, &context_document, &markup.str(),
         );
+        self.finish_fragment_parse(cx, markup, options, &context_document, simple)
+    }
+
+    pub(crate) fn replace_inner_html(
+        &self,
+        cx: &mut JSContext,
+        target: &Node,
+        markup: DOMString,
+        options: &SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
+    ) -> ErrorResult {
+        // Trusted Types has already run. Keep the original fragment path
+        // whenever a sanitizer or script processing can observe the tree.
+        let fragment = if options.sanitizer().is_some() || options.run_scripts() {
+            self.parse_fragment(markup, options, cx)?
+        } else {
+            if crate::dom::servoparser::simple_fragment::try_replace(cx, self, target, &markup.str()) {
+                return Ok(());
+            }
+            self.finish_fragment_parse(cx, markup, options, &target.owner_doc(), None)?
+        };
+        Node::replace_all(cx, Some(fragment.upcast()), target);
+        Ok(())
+    }
+
+    fn finish_fragment_parse(
+        &self,
+        cx: &mut JSContext,
+        markup: DOMString,
+        options: &SetHTMLUnsafeOptionsOrTrustedHTMLParserOptions,
+        context_document: &Document,
+        simple: Option<DomRoot<DocumentFragment>>,
+    ) -> Fallible<DomRoot<DocumentFragment>> {
         let fragment = if let Some(fragment) = simple {
             fragment
         } else {
             let (_parser_document, new_children) =
                 ServoParser::parse_html_fragment(cx, self, markup, false);
-            let fragment = DocumentFragment::new(cx, &context_document);
+            let fragment = DocumentFragment::new(cx, context_document);
             // Step 4.
             for child in new_children {
                 fragment.upcast::<Node>().AppendChild(cx, &child).unwrap();
@@ -4700,11 +4732,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         // Step 3: Let fragment be the result of invoking the fragment parsing algorithm steps
         // with context and compliantString.
-        let frag = self.parse_fragment(compliant_string, &compliant_options, cx)?;
-
-        // Step 5: Replace all with fragment within context.
-        Node::replace_all(cx, Some(frag.upcast()), &target);
-        Ok(())
+        self.replace_inner_html(cx, &target, compliant_string, &compliant_options)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-element-outerhtml>

@@ -6,7 +6,7 @@ use html5ever::{LocalName, QualName, ns};
 use js::context::JSContext;
 
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::{Dom, DomRoot, DomSlice};
 use crate::dom::document::Document;
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
@@ -92,12 +92,13 @@ fn scan<'a>(mut input: &'a str, mut emit: impl FnMut(Token<'a>)) -> Option<()> {
     (depth == 0).then_some(())
 }
 
-pub(crate) fn parse(
+fn build(
     cx: &mut JSContext,
     context: &Element,
     document: &Document,
     input: &str,
-) -> Option<DomRoot<DocumentFragment>> {
+    mut append_root: impl FnMut(&mut JSContext, &Node),
+) -> Option<()> {
     if !context.html_element_in_html_document()
         || !matches!(
             &**context.local_name(),
@@ -119,16 +120,19 @@ pub(crate) fn parse(
         return None;
     }
     scan(input, |_| {})?;
-    let fragment = DocumentFragment::new(cx, document);
-    let mut parents = vec![DomRoot::from_ref(fragment.upcast::<Node>())];
+    let mut parents: Vec<DomRoot<Node>> = Vec::new();
+    let mut append = |cx: &mut JSContext, parent: Option<&DomRoot<Node>>, node: &Node| {
+        if let Some(parent) = parent {
+            parent.append_inert_parser_child(cx, node);
+        } else {
+            append_root(cx, node);
+        }
+    };
     // The second pass uses bounded stack space even for long sibling lists.
     scan(input, |token| match token {
         Token::Text(value) => {
             let text = Text::new(cx, value.into(), document);
-            parents
-                .last()
-                .unwrap()
-                .append_inert_parser_child(cx, text.upcast());
+            append(cx, parents.last(), text.upcast());
         },
         Token::Start(name) => {
             let element = Element::create(
@@ -140,10 +144,7 @@ pub(crate) fn parse(
                 CustomElementCreationMode::Asynchronous,
                 None,
             );
-            parents
-                .last()
-                .unwrap()
-                .append_inert_parser_child(cx, element.upcast());
+            append(cx, parents.last(), element.upcast());
             parents.push(DomRoot::upcast(element));
         },
         Token::Attribute(name, value) => {
@@ -162,5 +163,41 @@ pub(crate) fn parse(
             parents.pop();
         },
     })?;
-    Some(fragment)
+    Some(())
+}
+
+pub(crate) fn parse(
+    cx: &mut JSContext,
+    context: &Element,
+    document: &Document,
+    input: &str,
+) -> Option<DomRoot<DocumentFragment>> {
+    let mut fragment = None;
+    build(cx, context, document, input, |cx, child| {
+        fragment
+            .get_or_insert_with(|| DocumentFragment::new(cx, document))
+            .upcast::<Node>()
+            .append_inert_parser_child(cx, child);
+    })?;
+    Some(fragment.unwrap_or_else(|| DocumentFragment::new(cx, document)))
+}
+
+/// No caller can observe a temporary fragment in an unsanitized innerHTML
+/// assignment. Keep its top-level children detached until replacement.
+pub(crate) fn try_replace(
+    cx: &mut JSContext,
+    context: &Element,
+    target: &Node,
+    input: &str,
+) -> bool {
+    rooted_vec!(let mut roots);
+    if build(cx, context, &target.owner_doc(), input, |_, child| {
+        roots.push(Dom::from_ref(child));
+    })
+    .is_none()
+    {
+        return false;
+    }
+    Node::replace_with_parser_nodes(cx, target, roots.as_ref_slice());
+    true
 }

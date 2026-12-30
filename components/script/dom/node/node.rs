@@ -3083,6 +3083,23 @@ impl Node {
             MutationObserver::queue_a_mutation_record(cx, node, mutation);
         }
 
+        Self::insert_nodes(cx, parent, child, new_nodes, suppress_observers, &parent_document);
+        parent_document.remove_script_and_layout_blocker(cx);
+        from_document.remove_script_and_layout_blocker(cx);
+    }
+
+    /// Insertion steps shared by ordinary DOM operations and the detached
+    /// list from the inert fragment parser. The caller roots the entire list
+    /// and holds the document's script and layout blocker.
+    fn insert_nodes(
+        cx: &mut JSContext,
+        parent: &Node,
+        child: Option<&Node>,
+        new_nodes: &[&Node],
+        suppress_observers: SuppressObserver,
+        parent_document: &Document,
+    ) {
+        let count = new_nodes.len();
         // Step 5. If child is non-null:
         if let Some(child) = child {
             // Step 5.1. The live range insert steps.
@@ -3118,7 +3135,7 @@ impl Node {
         // Step 7. For each node in nodes, in tree order:
         for kid in new_nodes {
             // Step 7.1. Adopt node into parent’s node document.
-            Node::adopt(cx, kid, &parent_document);
+            Node::adopt(cx, kid, parent_document);
 
             // Step 7.2. If child is null, then append node to parent’s children.
             // Step 7.3. Otherwise, insert node into parent’s children before child’s index.
@@ -3278,9 +3295,6 @@ impl Node {
                 }),
             );
         }
-
-        parent_document.remove_script_and_layout_blocker(cx);
-        from_document.remove_script_and_layout_blocker(cx);
     }
 
     /// If insertion of any of the given nodes happened within an existing visible
@@ -3309,12 +3323,6 @@ impl Node {
 
     /// <https://dom.spec.whatwg.org/#concept-node-replace-all>
     pub(crate) fn replace_all(cx: &mut JSContext, node: Option<&Node>, parent: &Node) {
-        let document = parent.owner_document();
-        document.add_script_and_layout_blocker();
-
-        // Step 1. Let removedNodes be parent’s children.
-        rooted_vec!(let removed_nodes <- parent.children_unrooted(cx.no_gc()).map(|node| Dom::from_ref(&**node)));
-
         // Step 2. Let addedNodes be the empty set.
         // Step 3. If node is a DocumentFragment node, then set addedNodes to node’s children.
         // Step 4. Otherwise, if node is non-null, set addedNodes to « node ».
@@ -3333,6 +3341,27 @@ impl Node {
             &[] as &[&Node]
         };
 
+        Self::replace_all_with_nodes(cx, parent, node, added_nodes);
+    }
+
+    pub(crate) fn replace_with_parser_nodes(cx: &mut JSContext, parent: &Node, nodes: &[&Node]) {
+        debug_assert!(nodes.iter().all(|node| !node.has_parent() &&
+            node.owner_document() == parent.owner_document()));
+        Self::replace_all_with_nodes(cx, parent, None, nodes);
+    }
+
+    fn replace_all_with_nodes(
+        cx: &mut JSContext,
+        parent: &Node,
+        node: Option<&Node>,
+        added_nodes: &[&Node],
+    ) {
+        let document = parent.owner_document();
+        document.add_script_and_layout_blocker();
+
+        // Step 1. Let removedNodes be parent’s children.
+        rooted_vec!(let removed_nodes <- parent.children_unrooted(cx.no_gc()).map(|node| Dom::from_ref(&**node)));
+
         // Step 5. Remove all parent’s children, in tree order, with suppressObservers set to true.
         // No intermediate selection is observable while removing the entire
         // list. Selecting a fallback here would mutate the detached options.
@@ -3350,6 +3379,8 @@ impl Node {
         // Step 6. If node is non-null, then insert node into parent before null with suppressObservers set to true.
         if let Some(node) = node {
             Node::insert(cx, node, parent, None, SuppressObserver::Suppressed);
+        } else if !added_nodes.is_empty() {
+            Self::insert_nodes(cx, parent, None, added_nodes, SuppressObserver::Suppressed, &document);
         }
 
         vtable_for(parent).children_changed(cx, &ChildrenMutation::ReplaceAll);
