@@ -3962,6 +3962,9 @@ impl ScriptThread {
 
         // Step 10. Set window's associated Document to document.
         window.init_document(&document);
+        if let Some(request) = incomplete.load_data.navigation_snapshot_id {
+            crate::dom::navigation::Navigation::restore_snapshot(cx, &window, request);
+        }
 
         // Bind before invoking any document scripts. A registration created
         // later by this page must not implicitly claim its current client.

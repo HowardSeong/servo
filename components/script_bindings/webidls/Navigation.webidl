@@ -12,6 +12,7 @@ interface Navigation : EventTarget {
   readonly attribute boolean canGoForward;
   [Throws] undefined updateCurrentEntry(NavigationUpdateCurrentEntryOptions options);
   NavigationResult navigate(USVString url, optional NavigationNavigateOptions options = {});
+  NavigationResult reload(optional NavigationReloadOptions options = {});
   NavigationResult traverseTo(DOMString key, optional NavigationOptions options = {});
   NavigationResult back(optional NavigationOptions options = {});
   NavigationResult forward(optional NavigationOptions options = {});
@@ -39,4 +40,8 @@ enum NavigationHistoryBehavior { "auto", "push", "replace" };
 dictionary NavigationNavigateOptions : NavigationOptions {
   any state;
   NavigationHistoryBehavior history = "auto";
+};
+
+dictionary NavigationReloadOptions : NavigationOptions {
+  any state;
 };

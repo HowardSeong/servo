@@ -531,6 +531,12 @@ pub(crate) fn navigate(
         return Ok(());
     }
 
+    load_data.navigation_snapshot_id = document.history(cx).navigation().save_snapshot(
+        &load_data.url,
+        force_reload,
+        history_handling == NavigationHistoryBehavior::Replace,
+    );
+
     // Step 24.4. Queue a global task on the navigation and traversal task source given
     // navigable's active window to abort a document and its descendants given navigable's
     // active document.

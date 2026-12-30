@@ -141,6 +141,8 @@ pub(crate) struct WindowProxy {
     /// the change, which could be expensive.
     #[no_trace]
     currently_active: Cell<Option<PipelineId>>,
+    #[no_trace]
+    navigation_snapshot: DomRefCell<Option<crate::dom::navigation::NavigationSnapshot>>,
 
     /// Has the browsing context been discarded?
     discarded: Cell<bool>,
@@ -203,6 +205,7 @@ impl WindowProxy {
             webview_id,
             name: DomRefCell::new(name.traced()),
             currently_active: Cell::new(currently_active),
+            navigation_snapshot: DomRefCell::new(None),
             discarded: Cell::new(false),
             disowned: Cell::new(false),
             is_popup: Cell::new(false),
@@ -2254,5 +2257,23 @@ impl WindowOrDissimilarOriginWindow {
             .iter()
             .filter_map(|iframe| iframe.GetContentWindow())
             .find(|window_proxy| window_proxy.get_name() == name)
+    }
+}
+
+impl WindowProxy {
+    pub(crate) fn save_navigation_snapshot(
+        &self,
+        snapshot: crate::dom::navigation::NavigationSnapshot,
+    ) {
+        *self.navigation_snapshot.borrow_mut() = Some(snapshot);
+    }
+
+    pub(crate) fn take_navigation_snapshot(
+        &self,
+        request: servo_base::id::HistoryStateId,
+    ) -> Option<crate::dom::navigation::NavigationSnapshot> {
+        self.navigation_snapshot
+            .borrow_mut()
+            .take_if(|snapshot| snapshot.request == request)
     }
 }

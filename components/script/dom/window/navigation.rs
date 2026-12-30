@@ -6,12 +6,14 @@ use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
 use crate::dom::bindings::codegen::Bindings::HistoryBinding::HistoryMethods;
 use crate::dom::bindings::codegen::Bindings::NavigateEventBinding::NavigateEventMethods;
 use crate::dom::bindings::codegen::Bindings::NavigationBinding::{
-    NavigationHistoryBehavior, NavigationNavigateOptions, NavigationOptions, NavigationResult,
+    NavigationHistoryBehavior, NavigationNavigateOptions, NavigationOptions,
+    NavigationReloadOptions, NavigationResult,
 };
 use crate::dom::bindings::codegen::Bindings::NavigationHistoryEntryBinding::NavigationHistoryEntryMethods;
 use crate::dom::bindings::codegen::Bindings::NavigationTransitionBinding::NavigationTransitionMethods;
 use crate::dom::bindings::error::ErrorToJsval;
 use crate::dom::bindings::str::{DOMString, USVString};
+use crate::dom::navigationhistoryentry::EntrySnapshot;
 use crate::dom::promise::{Promise, TracedPromise};
 use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::dom::types::{ErrorEvent, History, NavigationTransition};
@@ -29,7 +31,7 @@ use servo_base::id::HistoryStateId;
 use servo_constellation_traits::{
     NavigationHistoryBehavior as HistoryBehavior, StructuredSerializedData,
 };
-use servo_url::ServoUrl;
+use servo_url::{ImmutableOrigin, ServoUrl};
 use std::cell::Cell;
 use stylo_atoms::Atom;
 
@@ -169,7 +171,7 @@ impl Navigation {
             .entries
             .borrow()
             .iter()
-            .position(|entry| entry.state_id() == state_id);
+            .position(|entry| entry.SameDocument() && entry.state_id() == state_id);
         if let Some(index) = index
             && self.current.replace(index) != index
         {
@@ -177,7 +179,7 @@ impl Navigation {
                 .pending
                 .borrow()
                 .iter()
-                .find(|(target, _, _, _)| target.state_id() == state_id)
+                .find(|(target, _, _, _)| target.SameDocument() && target.state_id() == state_id)
                 .map(|(_, committed, _, _)| committed.root(cx));
             if let Some(committed) = committed
                 && let Some(entry) = self.GetCurrentEntry()
@@ -213,6 +215,91 @@ impl NavigationMethods<crate::DomTypeHolder> for Navigation {
             .position(|entry| entry.Key() == key);
         self.request_traversal(cx, index, options)
     }
+    fn Reload(&self, cx: &mut JSContext, options: &NavigationReloadOptions) -> ResultPair {
+        let global = self.global();
+        let window = global.as_window();
+        let doc = window.Document();
+        let state = if options.state.get().is_undefined() {
+            self.GetCurrentEntry()
+                .and_then(|entry| entry.cloned_state())
+        } else {
+            match structuredclone::write(cx, options.state.as_handle_value(), None) {
+                Ok(state) => Some(state),
+                Err(error) => return self.failure(cx, error),
+            }
+        };
+        if !doc.is_fully_active() {
+            return self.failure(cx, Error::InvalidState(None));
+        }
+        let pair = self.result_pair(cx);
+        let url = doc.url();
+        if let Some(from) = self.GetCurrentEntry() {
+            let destination = NavigationDestination::new(
+                cx,
+                window,
+                url.to_string(),
+                false,
+                None,
+                state
+                    .as_ref()
+                    .map(StructuredSerializedData::clone_for_broadcast),
+            );
+            let event = NavigateEvent::new(
+                cx,
+                window,
+                &destination,
+                NavigationType::Reload,
+                false,
+                true,
+                options.parent.info.as_handle_value(),
+            );
+            while self.ongoing.get().is_some() {
+                self.interrupt(cx);
+            }
+            self.ongoing.set(Some(&event));
+            if !event.upcast::<Event>().fire(cx, &self.target)
+                || self.ongoing.get().as_deref() != Some(&*event)
+            {
+                if self.ongoing.get().as_deref() == Some(&*event) {
+                    self.interrupt(cx);
+                }
+                self.reject(cx, &pair, Error::Abort(None));
+                return pair;
+            }
+            *self.ongoing_finished.borrow_mut() = Some(pair.finished.clone());
+            if event.intercepted() {
+                let transition = NavigationTransition::new(
+                    cx,
+                    window,
+                    &from,
+                    &destination,
+                    NavigationType::Reload,
+                );
+                self.transition.set(Some(&transition));
+                if let Some(state) = state {
+                    from.set_state(state);
+                }
+                pair.committed.resolve_native(cx, &from);
+                transition.Committed(cx).resolve_native(cx, &());
+                self.run_intercept_handlers(cx, &event, &from, &transition, &pair.finished);
+                return pair;
+            }
+        }
+        let load = window.load_data_for_document(url, global.pipeline_id());
+        let result = crate::navigation::navigate(
+            cx,
+            window,
+            Some(&doc),
+            HistoryBehavior::Replace,
+            true,
+            load,
+        );
+        if let Err(error) = result {
+            self.reject(cx, &pair, error);
+        }
+        pair
+    }
+
     fn Navigate(
         &self,
         cx: &mut JSContext,
@@ -433,19 +520,22 @@ impl Navigation {
         }
         let global = self.global();
         let window = global.as_window();
-        let url = entry.GetUrl().unwrap().0;
+        let Some(USVString(url)) = entry.GetUrl() else {
+            return self.failure(cx, Error::InvalidState(None));
+        };
         let destination = NavigationDestination::new(
             cx,
             window,
             url.clone(),
-            true,
+            entry.SameDocument(),
             Some(&entry),
             entry.cloned_state(),
         );
-        let hash_change = ServoUrl::parse(&url).is_ok_and(|target| {
-            target != window.Document().url()
-                && target.is_equal_excluding_fragments(&window.Document().url())
-        });
+        let hash_change = entry.SameDocument()
+            && ServoUrl::parse(&url).is_ok_and(|target| {
+                target != window.Document().url()
+                    && target.is_equal_excluding_fragments(&window.Document().url())
+            });
         let event = NavigateEvent::new(
             cx,
             window,
@@ -474,7 +564,7 @@ impl Navigation {
             .pending
             .borrow()
             .iter()
-            .find(|(entry, _, _, _)| entry.state_id() == id)
+            .find(|(entry, _, _, _)| entry.SameDocument() && entry.state_id() == id)
             .map(|(_, _, _, event)| DomRoot::from_ref(&**event));
         if let Some(event) = event {
             event.upcast::<Event>().fire(cx, &self.target);
@@ -498,7 +588,7 @@ impl Navigation {
             .pending
             .borrow()
             .iter()
-            .position(|(entry, _, _, _)| entry.state_id() == id);
+            .position(|(entry, _, _, _)| entry.SameDocument() && entry.state_id() == id);
         if let Some(index) = index {
             let (entry, _, finished, event) = self.pending.borrow_mut().remove(index);
             let entry = DomRoot::from_ref(&*entry);
@@ -729,5 +819,85 @@ impl Navigation {
             reason.handle(),
         );
         error_event.upcast::<Event>().fire(cx, &self.target);
+    }
+}
+
+#[derive(MallocSizeOf)]
+pub(crate) struct NavigationSnapshot {
+    pub(crate) request: HistoryStateId,
+    origin: ImmutableOrigin,
+    entries: Vec<EntrySnapshot>,
+    current: usize,
+}
+
+impl Navigation {
+    pub(crate) fn save_snapshot(
+        &self,
+        url: &ServoUrl,
+        reload: bool,
+        replace: bool,
+    ) -> Option<HistoryStateId> {
+        let global = self.global();
+        let window = global.as_window();
+        let doc = window.Document();
+        let origin = doc.origin().immutable().clone();
+        if !self.enabled() || !origin.is_tuple() || url.origin() != origin {
+            return None;
+        }
+        let request = HistoryStateId::new();
+        let current = self.current.get();
+        let hide_url =
+            !reload && doc.get_referrer_policy() == net_traits::ReferrerPolicy::NoReferrer;
+        let mut entries: Vec<_> = self
+            .entries
+            .borrow()
+            .iter()
+            .map(|e| e.snapshot(reload, hide_url))
+            .collect();
+        let current = if reload {
+            current
+        } else {
+            let next = current + usize::from(!replace);
+            let key = replace.then(|| self.entries.borrow()[current].key());
+            let entry = EntrySnapshot::destination(key);
+            if replace {
+                entries[next] = entry;
+            } else {
+                entries.truncate(next);
+                entries.push(entry);
+            }
+            next
+        };
+        window
+            .window_proxy()
+            .save_navigation_snapshot(NavigationSnapshot {
+                request,
+                origin,
+                entries,
+                current,
+            });
+        Some(request)
+    }
+
+    pub(crate) fn restore_snapshot(cx: &mut JSContext, window: &Window, request: HistoryStateId) {
+        let Some(mut snapshot) = window.window_proxy().take_navigation_snapshot(request) else {
+            return;
+        };
+        let document = window.Document();
+        if &snapshot.origin != document.origin().immutable() || !snapshot.origin.is_tuple() {
+            return;
+        }
+        snapshot.entries[snapshot.current].set_final_url(document.url().into_string());
+        let history = document.history(cx);
+        let navigation = history.navigation();
+        for (index, data) in snapshot.entries.into_iter().enumerate() {
+            let entry = NavigationHistoryEntry::restore(cx, window, index, data);
+            let mut entries = navigation.entries.borrow_mut();
+            if index == 0 {
+                entries.clear();
+            }
+            entries.push(Dom::from_ref(&*entry));
+        }
+        navigation.current.set(snapshot.current);
     }
 }

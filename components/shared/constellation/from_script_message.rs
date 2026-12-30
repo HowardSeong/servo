@@ -181,6 +181,9 @@ pub struct LoadData {
     /// <https://fetch.spec.whatwg.org/#concept-request-reload-navigation-flag>
     /// A request has an associated reload-navigation flag. Unless stated otherwise, it is unset.
     pub reload_navigation: bool,
+    /// Identifies a pending same-origin entry list retained by the WindowProxy.
+    /// The load itself never carries previous URLs or serialized navigation state.
+    pub navigation_snapshot_id: Option<HistoryStateId>,
     /// <https://fetch.spec.whatwg.org/#concept-request-history-navigation-flag>
     /// A request has an associated history-navigation flag. Unless stated otherwise, it is unset.
     pub history_navigation: bool,
@@ -244,6 +247,7 @@ impl LoadData {
             headers: HeaderMap::new(),
             data: None,
             reload_navigation: false,
+            navigation_snapshot_id: None,
             history_navigation: false,
             js_eval_result: None,
             referrer,
