@@ -39,6 +39,13 @@ pub enum UrlError {
 #[derive(Clone, Deserialize, Eq, Hash, MallocSizeOf, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct ServoUrl(#[conditional_malloc_size_of] Arc<Url>);
 
+/// Match only the reserved localhost name and its subdomains, allowing
+/// the absolute DNS spelling with a trailing dot. URL hosts are canonical.
+pub fn is_localhost_domain(name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    name == "localhost" || name.ends_with(".localhost")
+}
+
 impl ServoUrl {
     pub fn from_url(url: Url) -> Self {
         ServoUrl(Arc::new(url))

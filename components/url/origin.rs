@@ -4,7 +4,6 @@
 
 use std::borrow::Cow;
 use std::cell::{Ref, RefCell};
-use std::net::IpAddr;
 use std::rc::Rc;
 
 use malloc_size_of::malloc_size_of_is_0;
@@ -225,19 +224,13 @@ impl ImmutableOrigin {
 
             // 4. If origin’s host matches one of the CIDR notations 127.0.0.0/8 or ::1/128,
             // return "Potentially Trustworthy".
-            if let Ok(ip_addr) = host.to_string().parse::<IpAddr>() {
-                return ip_addr.is_loopback();
-            }
-            // 5. If the user agent conforms to the name resolution rules in
-            // [let-localhost-be-localhost] and one of the following is true:
-            // * origin’s host is "localhost" or "localhost."
-            // * origin’s host ends with ".localhost" or ".localhost."
-            // then return "Potentially Trustworthy".
-            if let Host::Domain(domain) = host &&
-                (domain == "localhost" || domain.ends_with(".localhost"))
-            {
-                return true;
-            }
+            // 5. Localhost names are resolved locally by the network connector.
+            // Match IP literals directly: serializing IPv6 would add brackets.
+            return match host {
+                Host::Ipv4(address) => address.is_loopback(),
+                Host::Ipv6(address) => address.is_loopback(),
+                Host::Domain(name) => crate::is_localhost_domain(name),
+            };
         }
 
         // 9. Return "Not Trustworthy".

@@ -67,6 +67,11 @@ fn lookup_host_replacement(table: &HashMap<String, IpAddr>, host: &str) -> Optio
 }
 
 pub fn replace_host(host: &str) -> Cow<'_, str> {
+    // Never send a reserved localhost subdomain to public DNS. The cookie
+    // and secure-context checks rely on these names staying on loopback.
+    if servo_url::is_localhost_domain(host) && host != "localhost" {
+        return Cow::Borrowed("127.0.0.1");
+    }
     HOST_TABLE
         .lock()
         .as_ref()

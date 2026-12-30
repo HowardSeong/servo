@@ -41,6 +41,13 @@ pub struct ServoCookie {
     pub expiry_time: Option<SystemTime>,
 }
 
+/// Accept loopback HTTP(S) and WebSocket connections for Secure cookies.
+/// A trustworthy non-network URL (e.g. a file) is not a cookie transport.
+pub(crate) fn is_secure_cookie_connection(url: &ServoUrl) -> bool {
+    url.is_secure_scheme() ||
+        (matches!(url.scheme(), "http" | "ws") && url.is_potentially_trustworthy())
+}
+
 impl ServoCookie {
     pub fn from_cookie_string(
         cookie_str: &str,
@@ -209,7 +216,7 @@ impl ServoCookie {
 
         // Step 13. If the request-uri does not denote a "secure" connection (as defined by the user agent),
         // and the cookie's secure-only-flag is true, then abort these steps and ignore the cookie entirely.
-        if secure_only && !request.is_secure_scheme() {
+        if secure_only && !is_secure_cookie_connection(request) {
             return None;
         }
 
@@ -373,7 +380,7 @@ impl ServoCookie {
         }
 
         // If the cookie's secure-only-flag is true, then the retrieval's URI must denote a "secure" connection
-        if self.cookie.secure().unwrap_or(false) && !url.is_secure_scheme() {
+        if self.cookie.secure().unwrap_or(false) && !is_secure_cookie_connection(url) {
             return false;
         }
 

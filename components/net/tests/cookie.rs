@@ -676,3 +676,34 @@ fn test_expired_cookie_does_not_evict_cookie_when_storage_is_full() {
         Some("extra1=bar; extra2=bar; extra3=bar; extra4=bar; extra5=bar")
     );
 }
+
+#[test]
+fn test_secure_cookie_transport_on_loopback() {
+    for (address, allowed) in [
+        ("https://example.org/", true),
+        ("http://example.org/", false),
+        ("http://localhost.example.org/", false),
+        ("http://notlocalhost/", false),
+        ("http://192.168.1.1/", false),
+        ("http://[2001:db8::1]/", false),
+        ("http://127.0.0.2/", true),
+        ("http://[::1]/", true),
+        ("http://localhost/", true),
+        ("http://board.localhost./", true),
+    ] {
+        let url = ServoUrl::parse(address).unwrap();
+        let source = CookieSource::HTTP;
+        let cookie = cookie::Cookie::parse("session=value; Path=/; Secure").unwrap();
+        let stored = ServoCookie::new_wrapped(cookie, &url, source);
+        assert_eq!(stored.is_some(), allowed, "{address}");
+        if let Some(cookie) = stored {
+            let mut storage = CookieStorage::new(5);
+            storage.push(cookie, &url, source);
+            assert_eq!(
+                storage.cookies_for_url(&url, source).as_deref(),
+                Some("session=value"),
+                "{address}"
+            );
+        }
+    }
+}
