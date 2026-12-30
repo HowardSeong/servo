@@ -30,7 +30,7 @@ use crate::dom::bindings::structuredclone;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::indexeddb::idbindex::IDBIndex;
 use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
-use crate::dom::indexeddb::idbrequest::IDBRequest;
+use crate::dom::indexeddb::idbrequest::{IDBRequest, RecordQuery};
 use crate::dom::indexeddb::idbtransaction::IDBTransaction;
 use crate::dom::indexeddb::key::{
     ExtractionResult, convert_value_to_key, extract_key, key_type_to_jsval,
@@ -193,6 +193,13 @@ impl IDBCursor {
         }
     }
 
+    fn store_range(&self) -> IndexedDBKeyRange {
+        match self.source {
+            ObjectStoreOrIndex::ObjectStore(_) => self.range.clone(),
+            ObjectStoreOrIndex::Index(_) => IndexedDBKeyRange::default(),
+        }
+    }
+
     pub(crate) fn check_transaction_active(&self) -> ErrorResult {
         if !self.transaction.is_active() || !self.transaction.is_usable() {
             Err(Error::TransactionInactive(Some(
@@ -328,7 +335,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
             count: Some(count),
         };
 
-        let range = self.range.clone();
+        let range = self.store_range();
         // NOTE: According to the spec, execute_async should take the cursor's source
         // (which may be an index). Using effective_object_store here is a temporary
         // workaround until execute_async supports ObjectStoreOrIndex as source.
@@ -342,7 +349,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
                 })
             },
             Some(request),
-            Some(iteration_param),
+            Some(RecordQuery::Cursor(iteration_param)),
         )?;
 
         Ok(())
@@ -422,7 +429,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
             count: None,
         };
 
-        let range = self.range.clone();
+        let range = self.store_range();
         // NOTE: According to the spec, execute_async should take the cursor's source
         // (which may be an index). Using effective_object_store here is a temporary
         // workaround until execute_async supports ObjectStoreOrIndex as source.
@@ -436,7 +443,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
                 })
             },
             Some(request),
-            Some(iteration_param),
+            Some(RecordQuery::Cursor(iteration_param)),
         )?;
 
         Ok(())
@@ -568,7 +575,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
             count: None,
         };
 
-        let range = self.range.clone();
+        let range = self.store_range();
         // NOTE: According to the spec, execute_async should take the cursor's source
         // (which may be an index). Using effective_object_store here is a temporary
         // workaround until execute_async supports ObjectStoreOrIndex as source.
@@ -582,7 +589,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
                 })
             },
             Some(request),
-            Some(iteration_param),
+            Some(RecordQuery::Cursor(iteration_param)),
         )?;
 
         Ok(())
@@ -800,7 +807,18 @@ pub(crate) fn iterate_cursor(
     // Step 8. If count is not given, let count be 1.
     let mut count = count.unwrap_or(1);
 
-    let mut found_record: Option<&IndexedDBRecord> = None;
+    let records = match source {
+        ObjectStoreOrIndex::Index(index) => index.records(cx, &records, range)?,
+        ObjectStoreOrIndex::ObjectStore(_) => records
+            .iter()
+            .map(|record| super::idbindex::RecordView {
+                key: record.key.clone(),
+                primary_key: record.primary_key.clone(),
+                value: &record.value,
+            })
+            .collect(),
+    };
+    let mut found_record = None;
 
     // Step 9. While count is greater than 0:
     while count > 0 {
@@ -1031,7 +1049,7 @@ pub(crate) fn iterate_cursor(
         // Step 13.1. Let serialized be found record’s referenced value.
         // Step 13.2. Set cursor’s value to ! StructuredDeserialize(serialized, targetRealm)
         rooted!(&in(cx) let mut new_cursor_value = UndefinedValue());
-        super::decode_record(&found_record.value)
+        super::decode_record(found_record.value)
             .map_err(|_| Error::Data(None))
             .and_then(|data| {
                 structuredclone::read(cx, global, data, new_cursor_value.handle_mut())

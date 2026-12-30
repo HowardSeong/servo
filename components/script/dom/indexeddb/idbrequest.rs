@@ -26,6 +26,7 @@ use crate::dom::bindings::codegen::Bindings::IDBRequestBinding::{
     IDBRequestMethods, IDBRequestReadyState,
 };
 use crate::dom::bindings::codegen::Bindings::IDBTransactionBinding::IDBTransactionMode;
+use crate::dom::bindings::codegen::UnionTypes::IDBObjectStoreOrIDBIndex;
 use crate::dom::bindings::error::{Error, Fallible, create_dom_exception};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
@@ -38,15 +39,22 @@ use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::indexeddb::idbcursor::{IterationParam, iterate_cursor};
 use crate::dom::indexeddb::idbcursorwithvalue::IDBCursorWithValue;
+use crate::dom::indexeddb::idbindex::{IDBIndex, IndexRead};
 use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
 use crate::dom::indexeddb::idbtransaction::IDBTransaction;
 use crate::dom::indexeddb::key::key_type_to_jsval;
 use crate::realms::enter_auto_realm;
 
 #[derive(Clone)]
+pub(crate) enum RecordQuery {
+    Cursor(IterationParam),
+    Index(IndexRead),
+}
+
+#[derive(Clone)]
 struct RequestListener {
     request: Trusted<IDBRequest>,
-    iteration_param: Option<IterationParam>,
+    record_query: Option<RecordQuery>,
     request_id: u64,
 }
 
@@ -167,6 +175,12 @@ impl RequestListener {
         rooted!(&in(cx) let mut answer = UndefinedValue());
 
         if let Ok(data) = result {
+            let data = match (data, &self.record_query) {
+                (IdbResult::Iterate(records), Some(RecordQuery::Index(read))) => {
+                    read.resolve(cx, &records).unwrap_or_else(IdbResult::Error)
+                },
+                (data, _) => data,
+            };
             match data {
                 IdbResult::Key(key) => key_type_to_jsval(cx, &key, answer.handle_mut()),
                 IdbResult::Keys(keys) => {
@@ -214,9 +228,9 @@ impl RequestListener {
                     answer.handle_mut().set(DoubleValue(count as f64));
                 },
                 IdbResult::Iterate(records) => {
-                    let param = self.iteration_param.as_ref().expect(
-                        "iteration_param must be provided by IDBRequest::execute_async for Iterate",
-                    );
+                    let Some(RecordQuery::Cursor(param)) = &self.record_query else {
+                        unreachable!("Only cursor requests return unresolved records");
+                    };
                     let cursor = match iterate_cursor(&global, cx, param, records) {
                         Ok(cursor) => cursor,
                         Err(e) => {
@@ -401,6 +415,7 @@ pub struct IDBRequest {
     result: Heap<JSVal>,
     error: MutNullableDom<DOMException>,
     source: MutNullableDom<IDBObjectStore>,
+    index_source: MutNullableDom<IDBIndex>,
     transaction: MutNullableDom<IDBTransaction>,
     ready_state: Cell<IDBRequestReadyState>,
 }
@@ -413,6 +428,7 @@ impl IDBRequest {
             result: Heap::default(),
             error: Default::default(),
             source: Default::default(),
+            index_source: Default::default(),
             transaction: Default::default(),
             ready_state: Cell::new(IDBRequestReadyState::Pending),
         }
@@ -420,6 +436,11 @@ impl IDBRequest {
 
     pub fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<IDBRequest> {
         reflect_dom_object(cx, Box::new(IDBRequest::new_inherited()), global)
+    }
+
+    pub(crate) fn set_index_source(&self, index: &IDBIndex) {
+        self.source.set(None);
+        self.index_source.set(Some(index));
     }
 
     pub fn set_source(&self, source: Option<&IDBObjectStore>) {
@@ -470,7 +491,7 @@ impl IDBRequest {
         source: &IDBObjectStore,
         operation_fn: F,
         request: Option<DomRoot<IDBRequest>>,
-        iteration_param: Option<IterationParam>,
+        record_query: Option<RecordQuery>,
     ) -> Fallible<DomRoot<IDBRequest>>
     where
         T: Into<IdbResult> + for<'a> Deserialize<'a> + Serialize + Send + Sync + 'static,
@@ -507,7 +528,7 @@ impl IDBRequest {
 
         let response_listener = RequestListener {
             request: Trusted::new(&request),
-            iteration_param: iteration_param.clone(),
+            record_query: record_query.clone(),
             request_id,
         };
 
@@ -537,13 +558,13 @@ impl IDBRequest {
             AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate { .. })
         ) {
             assert!(
-                iteration_param.is_some(),
-                "iteration_param must be provided for Iterate"
+                record_query.is_some(),
+                "record_query must be provided for Iterate"
             );
         } else {
             assert!(
-                iteration_param.is_none(),
-                "iteration_param should not be provided for operation other than Iterate"
+                record_query.is_none(),
+                "record_query should not be provided for operation other than Iterate"
             );
         }
 
@@ -601,8 +622,15 @@ impl IDBRequestMethods<crate::DomTypeHolder> for IDBRequest {
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbrequest-source>
-    fn GetSource(&self) -> Option<DomRoot<IDBObjectStore>> {
-        self.source.get()
+    fn GetSource(&self) -> Option<IDBObjectStoreOrIDBIndex> {
+        self.index_source
+            .get()
+            .map(IDBObjectStoreOrIDBIndex::IDBIndex)
+            .or_else(|| {
+                self.source
+                    .get()
+                    .map(IDBObjectStoreOrIDBIndex::IDBObjectStore)
+            })
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbrequest-transaction>

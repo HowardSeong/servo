@@ -216,11 +216,20 @@ impl ConversionResult {
 }
 
 // https://www.w3.org/TR/IndexedDB-3/#convert-value-to-key
-#[expect(unsafe_code)]
 pub fn convert_value_to_key(
     cx: &mut JSContext,
     input: HandleValue,
     seen: Option<Vec<HandleValue>>,
+) -> Result<ConversionResult, Error> {
+    convert_key(cx, input, seen, false)
+}
+
+#[expect(unsafe_code)]
+fn convert_key(
+    cx: &mut JSContext,
+    input: HandleValue,
+    seen: Option<Vec<HandleValue>>,
+    multi_entry: bool,
 ) -> Result<ConversionResult, Error> {
     // Step 1: If seen was not given, then let seen be a new empty set.
     let mut seen = seen.unwrap_or_default();
@@ -346,6 +355,10 @@ pub fn convert_value_to_key(
                         return Err(Error::JSFailed);
                     }
                     // 3.5.2. If hop is false, return "invalid value".
+                    if !hop && multi_entry {
+                        index += 1;
+                        continue;
+                    }
                     if !hop {
                         return Ok(ConversionResult::Invalid);
                     }
@@ -362,12 +375,22 @@ pub fn convert_value_to_key(
                         ConversionResult::Valid(key) => key,
                         // 3.5.6. If key is "invalid value" or "invalid type"
                         //        abort these steps and return "invalid value".
+                        ConversionResult::Invalid if multi_entry => {
+                            index += 1;
+                            continue;
+                        },
                         ConversionResult::Invalid => return Ok(ConversionResult::Invalid),
                     };
                     // 3.5.7. Append key to keys.
                     keys.push(key);
                     // 3.5.8. Increase index by 1.
                     index += 1;
+                }
+                if multi_entry {
+                    keys.sort_unstable_by(|a, b| {
+                        a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    keys.dedup();
                 }
                 // 3.6. Return a new array key with value keys.
                 return Ok(ConversionResult::Valid(IndexedDBKeyType::Array(keys)));
@@ -842,16 +865,9 @@ pub(crate) fn extract_key(
     // Step 3. Let key be the result of running the steps to convert a value to a key with r if the
     // multiEntry flag is unset, and the result of running the steps to convert a value to a
     // multiEntry key with r otherwise. Rethrow any exceptions.
-    let key = match multi_entry {
-        Some(true) => {
-            // TODO: implement convert_value_to_multientry_key
-            unimplemented!("multiEntry keys are not yet supported");
-        },
-        _ => match convert_value_to_key(cx, r.handle(), None)? {
-            ConversionResult::Valid(key) => key,
-            // Step 4. If key is invalid, return invalid.
-            ConversionResult::Invalid => return Ok(ExtractionResult::Invalid),
-        },
+    let key = match convert_key(cx, r.handle(), None, multi_entry.unwrap_or(false))? {
+        ConversionResult::Valid(key) => key,
+        ConversionResult::Invalid => return Ok(ExtractionResult::Invalid),
     };
 
     // Step 5. Return key.

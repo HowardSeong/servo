@@ -6,7 +6,7 @@ use js::context::JSContext;
 use js::conversions::ToJSValConvertible;
 use js::gc::MutableHandleValue;
 use js::jsapi::Heap;
-use js::jsval::JSVal;
+use js::jsval::{JSVal, UndefinedValue};
 use js::rust::HandleValue;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::IDBIndexBinding::IDBIndexMethods;
@@ -15,19 +15,71 @@ use script_bindings::domstring::TracedDOMString;
 use script_bindings::error::{Error, ErrorResult, Fallible};
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::str::DOMString;
-use storage_traits::indexeddb::{AsyncOperation, AsyncReadOnlyOperation};
+use storage_traits::indexeddb::{
+    AsyncOperation, AsyncReadOnlyOperation, IndexedDBKeyRange, IndexedDBKeyType, IndexedDBRecord,
+};
 
 use crate::dom::bindings::codegen::Bindings::IDBCursorBinding::IDBCursorDirection;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
+use crate::dom::bindings::structuredclone;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::idbobjectstore::KeyPath;
 use crate::dom::indexeddb::idbcursor::{IDBCursor, IterationParam, ObjectStoreOrIndex};
 use crate::dom::indexeddb::idbcursorwithvalue::IDBCursorWithValue;
 use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
-use crate::dom::indexeddb::idbrequest::IDBRequest;
-use crate::dom::indexeddb::key::convert_value_to_key_range;
+use crate::dom::indexeddb::idbrequest::{IDBRequest, IdbResult, RecordQuery};
+use crate::dom::indexeddb::key::{ExtractionResult, convert_value_to_key_range, extract_key};
+
+#[derive(Clone, Copy)]
+enum ReadKind {
+    Value,
+    Key,
+    Values,
+    Keys,
+    Count,
+}
+
+#[derive(Clone)]
+pub(crate) struct IndexRead {
+    index: Trusted<IDBIndex>,
+    range: IndexedDBKeyRange,
+    limit: Option<u32>,
+    kind: ReadKind,
+}
+
+// Multi-entry keys share their serialized value until a result is selected.
+pub(crate) struct RecordView<'a> {
+    pub key: IndexedDBKeyType,
+    pub primary_key: IndexedDBKeyType,
+    pub value: &'a [u8],
+}
+
+impl IndexRead {
+    pub(crate) fn resolve(
+        &self,
+        cx: &mut JSContext,
+        records: &[IndexedDBRecord],
+    ) -> Fallible<IdbResult> {
+        let index = self.index.root();
+        let mut rows = index.records(cx, records, &self.range)?;
+        if let Some(limit) = self.limit.filter(|limit| *limit != 0) {
+            rows.truncate(limit as usize);
+        }
+        Ok(match self.kind {
+            ReadKind::Count => IdbResult::Count(rows.len() as u64),
+            ReadKind::Key => rows.into_iter().next().map(|row| row.primary_key).into(),
+            ReadKind::Value => rows.first().map(|row| row.value.to_vec()).into(),
+            ReadKind::Keys => {
+                IdbResult::Keys(rows.into_iter().map(|row| row.primary_key).collect())
+            },
+            ReadKind::Values => {
+                IdbResult::Values(rows.into_iter().map(|row| row.value.to_vec()).collect())
+            },
+        })
+    }
+}
 
 #[dom_struct]
 pub(crate) struct IDBIndex {
@@ -80,6 +132,85 @@ impl IDBIndex {
             )),
             global,
         )
+    }
+
+    // SQLite stores structured clones keyed by primary key. Only the script realm
+    // can evaluate a key path on that clone. Project the transaction snapshot
+    // before applying index ranges, ordering, and limits.
+    pub(crate) fn records<'a>(
+        &self,
+        cx: &mut JSContext,
+        records: &'a [IndexedDBRecord],
+        range: &IndexedDBKeyRange,
+    ) -> Fallible<Vec<RecordView<'a>>> {
+        let global = self.global();
+        let mut rows = vec![];
+        for record in records {
+            rooted!(&in(cx) let mut value = UndefinedValue());
+            let data = super::decode_record(&record.value).map_err(|_| Error::Data(None))?;
+            structuredclone::read(cx, &global, data, value.handle_mut())?;
+            let ExtractionResult::Key(key) =
+                extract_key(cx, value.handle(), &self.key_path, Some(self.multi_entry))?
+            else {
+                continue;
+            };
+            let mut append = |key| {
+                if range.contains(&key) {
+                    rows.push(RecordView {
+                        key,
+                        primary_key: record.primary_key.clone(),
+                        value: &record.value,
+                    });
+                }
+            };
+            match key {
+                IndexedDBKeyType::Array(keys) if self.multi_entry => {
+                    keys.into_iter().for_each(append)
+                },
+                key => append(key),
+            }
+        }
+        rows.sort_by(|left, right| {
+            (&left.key, &left.primary_key)
+                .partial_cmp(&(&right.key, &right.primary_key))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        Ok(rows)
+    }
+
+    fn read(
+        &self,
+        cx: &mut JSContext,
+        query: HandleValue,
+        limit: Option<u32>,
+        kind: ReadKind,
+    ) -> Fallible<DomRoot<IDBRequest>> {
+        self.verify_not_deleted()?;
+        self.object_store.check_transaction_active()?;
+        let range = convert_value_to_key_range(
+            cx,
+            query,
+            Some(matches!(kind, ReadKind::Value | ReadKind::Key)),
+        )?;
+        let read = IndexRead {
+            index: Trusted::new(self),
+            range,
+            limit,
+            kind,
+        };
+        IDBRequest::execute_async(
+            cx,
+            &self.object_store,
+            |callback| {
+                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
+                    callback,
+                    key_range: IndexedDBKeyRange::default(),
+                })
+            },
+            None,
+            Some(RecordQuery::Index(read)),
+        )
+        .inspect(|request| request.set_index_source(self))
     }
 
     pub(crate) fn object_store(&self) -> DomRoot<IDBObjectStore> {
@@ -165,17 +296,55 @@ impl IDBIndex {
             |callback| {
                 AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                     callback,
-                    key_range: range,
+                    key_range: IndexedDBKeyRange::default(),
                 })
             },
             None,
-            Some(iteration_param),
+            Some(RecordQuery::Cursor(iteration_param)),
         )
-        .inspect(|request| cursor.set_request(request))
+        .inspect(|request| {
+            request.set_index_source(self);
+            cursor.set_request(request);
+        })
     }
 }
 
 impl IDBIndexMethods<crate::DomTypeHolder> for IDBIndex {
+    /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbindex-get>
+    fn Get(&self, cx: &mut JSContext, query: HandleValue) -> Fallible<DomRoot<IDBRequest>> {
+        self.read(cx, query, None, ReadKind::Value)
+    }
+
+    /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbindex-getkey>
+    fn GetKey(&self, cx: &mut JSContext, query: HandleValue) -> Fallible<DomRoot<IDBRequest>> {
+        self.read(cx, query, None, ReadKind::Key)
+    }
+
+    /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbindex-getall>
+    fn GetAll(
+        &self,
+        cx: &mut JSContext,
+        query: HandleValue,
+        count: Option<u32>,
+    ) -> Fallible<DomRoot<IDBRequest>> {
+        self.read(cx, query, count, ReadKind::Values)
+    }
+
+    /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbindex-getallkeys>
+    fn GetAllKeys(
+        &self,
+        cx: &mut JSContext,
+        query: HandleValue,
+        count: Option<u32>,
+    ) -> Fallible<DomRoot<IDBRequest>> {
+        self.read(cx, query, count, ReadKind::Keys)
+    }
+
+    /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbindex-count>
+    fn Count(&self, cx: &mut JSContext, query: HandleValue) -> Fallible<DomRoot<IDBRequest>> {
+        self.read(cx, query, None, ReadKind::Count)
+    }
+
     /// <https://www.w3.org/TR/IndexedDB/#dom-idbindex-name>
     fn Name(&self) -> DOMString {
         self.name.borrow().clone().root()
