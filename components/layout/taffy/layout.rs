@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use app_units::Au;
@@ -106,6 +107,12 @@ struct TaffyContainerContext<'a> {
 
     /// Temporary location for children specific info, which will be moved into child fragments
     child_specific_layout_infos: Vec<Option<SpecificLayoutInfo>>,
+
+    // Siblings sharing computed styles often resolve the same opposing
+    // margins with the same percentage basis. Keep only the four most recent
+    // misses, local to this layout context and its immutable source styles.
+    calc_results: [Cell<Option<(taffy::CalcHandle, u32, f32)>>; 4],
+    next_calc_slot: Cell<usize>,
 }
 
 impl TaffyContainerContext<'_> {
@@ -133,6 +140,8 @@ impl TaffyContainerContext<'_> {
             contributions: Vec::new(),
             source_child_nodes: &grid.children,
             specific_layout_info: None,
+            calc_results: Default::default(),
+            next_calc_slot: Cell::new(0),
             child_specific_layout_infos: Vec::new(),
         };
         taffy::compute_grid_layout(
@@ -707,6 +716,13 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
 
     #[expect(unsafe_code)]
     fn resolve_calc_value(&self, val: taffy::CalcHandle, basis: f32) -> f32 {
+        for entry in &self.calc_results {
+            if let Some((handle, bits, result)) = entry.get() &&
+                handle == val && bits == basis.to_bits()
+            {
+                return result;
+            }
+        }
         // SAFETY:
         // - The calc `val` here is the same pointer we return to Taffy in `convert::length_percentage`
         //   so it is safe to cast the type back to `*const CalcLengthPercentage`
@@ -715,7 +731,11 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
         // - The reference we create here has a lifetime that does not escape this function, so it does
         //   not matter if the pointer is later destroyed.
         let calc = unsafe { &*(val.ptr() as *const CalcLengthPercentage) };
-        calc.resolve(CSSPixelLength::new(basis)).px()
+        let result = calc.resolve(CSSPixelLength::new(basis)).px();
+        let slot = self.next_calc_slot.get();
+        self.calc_results[slot].set(Some((val, basis.to_bits(), result)));
+        self.next_calc_slot.set((slot + 1) % self.calc_results.len());
+        result
     }
 
     fn compute_child_layout(
@@ -1225,6 +1245,8 @@ impl TaffyContainer {
             contributions: Vec::new(),
             source_child_nodes: &self.children,
             specific_layout_info: None,
+            calc_results: Default::default(),
+            next_calc_slot: Cell::new(0),
             child_specific_layout_infos: vec![None; self.children.len()],
         }
     }
@@ -1345,6 +1367,8 @@ impl TaffyContainer {
             contributions: Vec::new(),
             source_child_nodes: &self.children,
             specific_layout_info: None,
+            calc_results: Default::default(),
+            next_calc_slot: Cell::new(0),
             child_specific_layout_infos: vec![None; self.children.len()],
         };
 
