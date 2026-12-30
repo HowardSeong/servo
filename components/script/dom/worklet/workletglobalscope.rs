@@ -21,6 +21,7 @@ use net_traits::request::UpgradeInsecureNavigations;
 use profile_traits::{mem, time};
 use script_bindings::cell::DomRefCell;
 use script_traits::Painter;
+use servo_base::cross_process_instant::CrossProcessInstant;
 #[cfg(feature = "devtools")]
 use servo_base::generic_channel::GenericCallback;
 use servo_base::id::PipelineId;
@@ -53,6 +54,9 @@ use crate::tasks::task_manager::TaskManager;
 pub(crate) struct WorkletGlobalScope {
     /// The global for this worklet.
     globalscope: GlobalScope,
+    /// Worklet events share the creating window's time origin.
+    #[no_trace]
+    time_origin: CrossProcessInstant,
     /// The base URL for this worklet.
     #[no_trace]
     base_url: ServoUrl,
@@ -172,6 +176,7 @@ impl WorkletGlobalScope {
                 false,
             ),
             base_url,
+            time_origin: init.time_origin,
             to_script_thread_sender: init.to_script_thread_sender.clone(),
             executor,
             pipeline_id,
@@ -224,6 +229,10 @@ impl WorkletGlobalScope {
         self.base_url.clone()
     }
 
+    pub(crate) fn time_origin(&self) -> CrossProcessInstant {
+        self.time_origin
+    }
+
     /// The worklet executor.
     pub(crate) fn executor(&self) -> WorkletExecutor {
         self.executor.clone()
@@ -254,6 +263,7 @@ impl From<&Window> for WorkletGlobalScopeInit {
         WorkletGlobalScopeInit {
             processors: Default::default(),
             audio_port: Default::default(),
+            time_origin: window.navigation_start(),
             audio_clock: None,
             to_script_thread_sender: window.main_thread_script_chan().clone(),
             resource_threads: global_scope.resource_threads().clone(),
@@ -278,6 +288,7 @@ impl From<&Window> for WorkletGlobalScopeInit {
 /// Resources required by workletglobalscopes
 #[derive(Clone)]
 pub(crate) struct WorkletGlobalScopeInit {
+    time_origin: CrossProcessInstant,
     pub(crate) audio_clock: Option<Arc<std::sync::atomic::AtomicU64>>,
     pub(crate) audio_port: Arc<std::sync::Mutex<Option<crate::dom::audioworklet::TransferredPort>>>,
     pub(crate) processors: crate::dom::audioworklet::ProcessorRegistry,

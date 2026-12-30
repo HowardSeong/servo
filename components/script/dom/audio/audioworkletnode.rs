@@ -34,6 +34,7 @@ use servo_media::audio::audio_worklet_node::{
     AudioWorkletOptions, AudioWorkletProcessor, ProcessorError,
 };
 use servo_media::audio::block::{Block, Chunk};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -44,7 +45,23 @@ pub(crate) struct AudioWorkletNode {
     parameters: Dom<crate::dom::audioparammap::AudioParamMap>,
 }
 
+// Publish a realtime node after the creating script has wired its inputs.
+// Otherwise the render thread can run process() midway through graph setup.
+#[derive(JSTraceable, MallocSizeOf)]
+struct ActivateProcessor(
+    #[no_trace]
+    #[ignore_malloc_size_of = "Shared flag"]
+    Arc<AtomicBool>,
+);
+
+impl crate::runtime::job_queue::MicrotaskRunnable for ActivateProcessor {
+    fn handler(&self, _: &mut JSContext) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 struct RemoteProcessor {
+    ready: Arc<AtomicBool>,
     executor: WorkletExecutor,
     id: u64,
     names: Vec<String>,
@@ -71,6 +88,9 @@ impl AudioWorkletProcessor for RemoteProcessor {
         values: Vec<Vec<f32>>,
     ) -> Result<bool, ProcessorError> {
         let id = self.id;
+        if !self.ready.load(Ordering::Acquire) {
+            return Ok(true);
+        }
         let (sender, receiver) = mpsc::sync_channel(1);
         let parameters = self.names.iter().cloned().zip(values).collect();
         let mut ports: Vec<_> = outputs.iter_mut().map(Block::take).collect();
@@ -219,11 +239,19 @@ impl AudioWorkletNodeMethods<crate::DomTypeHolder> for AudioWorkletNode {
                 )
             })
             .collect();
+        let ready = Arc::new(AtomicBool::new(context.is_offline()));
+        if !context.is_offline() {
+            crate::event_loop::script_thread::ScriptThread::await_stable_state(
+                cx,
+                Box::new(ActivateProcessor(ready.clone())),
+            );
+        }
         let init = AudioNodeInit::AudioWorkletNode(AudioWorkletOptions {
             parameters,
             inputs,
             output_channels,
             processor: Box::new(RemoteProcessor {
+                ready,
                 executor,
                 id,
                 names,

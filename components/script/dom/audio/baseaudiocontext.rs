@@ -174,7 +174,7 @@ impl BaseAudioContext {
 
     /// Tells whether this is an OfflineAudioContext or not.
     pub(crate) fn is_offline(&self) -> bool {
-        false
+        self.is::<crate::dom::offlineaudiocontext::OfflineAudioContext>()
     }
 
     pub(crate) fn audio_context_impl(&self) -> Arc<Mutex<AudioContext>> {

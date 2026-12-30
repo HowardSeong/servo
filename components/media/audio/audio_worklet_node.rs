@@ -81,8 +81,10 @@ impl AudioNodeEngine for AudioWorkletNode {
     }
 
     fn process(&mut self, mut inputs: Chunk, info: &BlockInfo) -> Chunk {
-        let connected = inputs.blocks.iter().any(|block| block.chan_count() > 0);
-        let render = !self.failed && (self.active_source || connected);
+        // Scheduled sources emit implicit silence outside their playback
+        // interval. Explicit blocks remain active even if all samples are zero.
+        let active_input = inputs.blocks.iter().any(|block| !block.is_silence());
+        let render = !self.failed && (self.active_source || active_input);
         let adaptive = inputs
             .blocks
             .first()
@@ -210,8 +212,9 @@ mod tests {
         let output = render(&mut node, 128, stereo);
         assert_eq!(output.blocks[0].data_chan(1)[127], -0.75);
         assert_eq!(output.blocks[1].data_chan(0)[0], 128. / 48000.);
-        let failed = render(&mut node, 256, Block::default());
+        assert!(render(&mut node, 256, Block::default()).blocks[1].is_silence());
+        let failed = render(&mut node, 256, Block::for_channels_explicit(1));
         assert_eq!(failed.blocks[1].data_chan(0)[0], 0.);
-        assert!(render(&mut node, 384, Block::default()).blocks[1].is_silence());
+        assert!(render(&mut node, 384, Block::for_channels_explicit(1)).blocks[1].is_silence());
     }
 }

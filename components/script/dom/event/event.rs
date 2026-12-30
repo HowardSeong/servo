@@ -1172,9 +1172,15 @@ impl EventMethods<crate::DomTypeHolder> for Event {
 
     /// <https://dom.spec.whatwg.org/#dom-event-timestamp>
     fn TimeStamp(&self, cx: &mut JSContext) -> DOMHighResTimeStamp {
-        self.global()
-            .performance(cx)
-            .to_dom_high_res_time_stamp(self.time_stamp)
+        use crate::dom::performance::performance::ToDOMHighResTimeStamp;
+        use crate::dom::workletglobalscope::WorkletGlobalScope;
+
+        let global = self.global();
+        // Worklets do not expose a Performance object.
+        if let Some(worklet) = global.downcast::<WorkletGlobalScope>() {
+            return (self.time_stamp - worklet.time_origin()).to_dom_high_res_time_stamp();
+        }
+        global.performance(cx).to_dom_high_res_time_stamp(self.time_stamp)
     }
 
     /// <https://dom.spec.whatwg.org/#dom-event-initevent>
