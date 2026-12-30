@@ -47,7 +47,7 @@ use crate::sizing::{
     ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize, Size,
     SizeConstraint, compute_ratio_dependent_block_size,
 };
-use crate::style_ext::{Clamp, ContentBoxSizesAndPBM, LayoutStyle};
+use crate::style_ext::{Clamp, ComputedValuesExt, ContentBoxSizesAndPBM, LayoutStyle};
 
 const DUMMY_NODE_ID: taffy::NodeId = taffy::NodeId::new(u64::MAX);
 
@@ -1674,6 +1674,7 @@ impl TaffyContainer {
                 let child_specific_layout_info: Option<SpecificLayoutInfo> =
                     std::mem::take(&mut container_ctx.child_specific_layout_infos[child_id]);
 
+                let child = &mut *child;
                 let fragment_and_rect = match &mut child.taffy_level_box {
                     TaffyItemBoxInner::InFlowBox(independent_box) => {
                         let mut fragment_info = independent_box.base_fragment_info();
@@ -1681,41 +1682,72 @@ impl TaffyContainer {
                             .flags
                             .insert(FragmentFlags::IS_FLEX_OR_GRID_ITEM);
                         let is_block_container = independent_box.is_block_container();
+                        let sides = PhysicalBoxSides { padding, border, margin };
+                        let baselines = Baselines {
+                            first: child.taffy_baselines.first.map(|baseline| {
+                                Au::from_f32_px(baseline) - padding.top - border.top
+                            }),
+                            last: child.taffy_baselines.last.map(|baseline| {
+                                Au::from_f32_px(baseline) - padding.top - border.top
+                            }),
+                        };
+                        let logical_content_rect = LogicalRect::from_physical(
+                            content_rect,
+                            container_style.writing_mode,
+                            container_content_size,
+                        );
+
+                        // A cached line keeps its identity across sibling edits. Only
+                        // reuse the outer box when rebuilding it would place the same
+                        // line at the same local rect with the same box geometry.
+                        // The parent still sets the item's new origin and overflow.
+                        if is_block_container &&
+                            container_style.writing_mode.is_horizontal() &&
+                            independent_box.style().writing_mode.is_horizontal() &&
+                            child_specific_layout_info.is_none() &&
+                            child.positioning_context.is_empty() &&
+                            let [line] = &child.child_fragments.0[..] &&
+                            let Fragment::Positioning(current) = &line.fragment &&
+                            let [Fragment::Box(previous)] = &independent_box.base.fragments()[..] &&
+                            let [Fragment::Positioning(old)] = &previous.children[..] &&
+                            Arc::ptr_eq(old, current) &&
+                            std::ptr::eq(&**previous.style(), &**independent_box.style()) &&
+                            previous.base.flags.bits() == fragment_info.flags.bits() &&
+                            previous.content_rect().size == content_rect.size &&
+                            previous.padding() == padding &&
+                            previous.border() == border &&
+                            previous.margin() == margin &&
+                            previous.baselines().first == baselines.first &&
+                            previous.baselines().last == baselines.last &&
+                            !independent_box.style().establishes_scroll_container(fragment_info.flags) &&
+                            current.base.rect() == line.logical_rect.to_physical(
+                                independent_box.style().writing_mode,
+                                LogicalVec2::from_physical_size(
+                                    &content_rect.size,
+                                    independent_box.style().writing_mode,
+                                ),
+                            )
+                        {
+                            let fragment = Fragment::Box(previous.clone());
+                            child.child_fragments.0.clear();
+                            return FragmentAndLogicalRect::new(fragment, logical_content_rect);
+                        }
+
                         let mut box_fragment = BoxFragment::new(
                             fragment_info,
                             independent_box.style().clone(),
                             std::mem::take(&mut child.child_fragments),
                             content_rect.size,
-                            PhysicalBoxSides {
-                                padding,
-                                border,
-                                margin,
-                            },
+                            sides,
                             child_specific_layout_info,
                         )
-                        .with_baselines(
-                            Baselines {
-                                first: child.taffy_baselines.first.map(|baseline| {
-                                    Au::from_f32_px(baseline) - padding.top - border.top
-                                }),
-                                last: child.taffy_baselines.last.map(|baseline| {
-                                    Au::from_f32_px(baseline) - padding.top - border.top
-                                }),
-                            },
-                            container_style.writing_mode,
-                            is_block_container,
-                        );
+                        .with_baselines(baselines, container_style.writing_mode, is_block_container);
 
                         child.positioning_context.layout_collected_children(
                             container_ctx.layout_context,
                             &mut box_fragment,
                         );
 
-                        let logical_content_rect = LogicalRect::from_physical(
-                            content_rect,
-                            container_style.writing_mode,
-                            container_content_size,
-                        );
                         child
                             .positioning_context
                             .adjust_static_position_of_hoisted_fragments(
