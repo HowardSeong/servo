@@ -299,12 +299,8 @@ fn navigate_to_fragment(
     history_handling: NavigationHistoryBehavior,
 ) {
     let doc = window.Document();
-    // Step 1. Let navigation be navigable's active window's navigation API.
-    // TODO
-    // Step 2. Let destinationNavigationAPIState be navigable's active session history entry's navigation API state.
-    // TODO
-    // Step 3. If navigationAPIState is not null, then set destinationNavigationAPIState to navigationAPIState.
-    // TODO
+    // Steps 1-3. History owns the Navigation object and its per-entry state.
+    let history = doc.history(cx);
 
     // Step 4. Let continue be the result of firing a push/replace/reload navigate event
     // at navigation with navigationType set to historyHandling, isSameDocument set to true,
@@ -314,20 +310,9 @@ fn navigate_to_fragment(
     // Step 5. If continue is false, then return.
     // TODO
 
-    // Step 6. Let historyEntry be a new session history entry, with
-    // Step 7. Let entryToReplace be navigable's active session history entry if historyHandling is "replace", otherwise null.
-    // Step 8. Let history be navigable's active document's history object.
-    // Step 9. Let scriptHistoryIndex be history's index.
-    // Step 10. Let scriptHistoryLength be history's length.
-    // Step 11. If historyHandling is "push", then:
-    // Step 13. Set navigable's active session history entry to historyEntry.
-    window.send_to_constellation(ScriptToConstellationMessage::NavigatedToFragment(
-        url.clone(),
-        history_handling,
-    ));
-    // Step 12. Set navigable's active document's URL to url.
+    // Steps 6-13. Commit before dispatching currententrychange and popstate.
     let old_url = doc.url();
-    doc.set_url(url.clone());
+    history.commit_fragment(cx, url, history_handling == NavigationHistoryBehavior::Replace);
     // Step 14. Update document for history step application given navigable's active document,
     // historyEntry, true, scriptHistoryIndex, scriptHistoryLength, and historyHandling.
     doc.update_document_for_history_step_application(&old_url, url);

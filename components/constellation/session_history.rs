@@ -17,12 +17,10 @@ use crate::browsingcontext::NewBrowsingContextInfo;
 /// <https://html.spec.whatwg.org/multipage/#joint-session-history>
 #[derive(Debug)]
 pub struct JointSessionHistory {
-    /// Diffs used to traverse to past entries. Oldest entries are at the back,
-    /// the most recent entries are at the front.
+    /// The last diff is the next one applied by back traversal.
     pub past: Vec<SessionHistoryDiff>,
 
-    /// Diffs used to traverse to future entries. Oldest entries are at the back,
-    /// the most recent entries are at the front.
+    /// The last diff is the next one applied by forward traversal.
     pub future: Vec<SessionHistoryDiff>,
 }
 
@@ -60,7 +58,7 @@ impl JointSessionHistory {
             new_history_state_id,
             new_url,
             ..
-        }) = self.past.iter_mut().find(|diff| match diff {
+        }) = self.past.iter_mut().rev().find(|diff| match diff {
             SessionHistoryDiff::Pipeline {
                 pipeline_reloader: NeedsToReload::No(id),
                 ..
@@ -75,7 +73,7 @@ impl JointSessionHistory {
             old_history_state_id,
             old_url,
             ..
-        }) = self.future.iter_mut().find(|diff| match diff {
+        }) = self.future.iter_mut().rev().find(|diff| match diff {
             SessionHistoryDiff::Pipeline {
                 pipeline_reloader: NeedsToReload::No(id),
                 ..

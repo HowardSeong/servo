@@ -33,6 +33,7 @@ use crate::dom::bindings::structuredclone;
 use crate::dom::event::Event;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::hashchangeevent::HashChangeEvent;
+use crate::dom::navigation::Navigation;
 use crate::dom::popstateevent::PopStateEvent;
 use crate::dom::window::Window;
 
@@ -46,6 +47,7 @@ enum PushOrReplace {
 pub(crate) struct History {
     reflector_: Reflector,
     window: Dom<Window>,
+    navigation: Dom<Navigation>,
     #[ignore_malloc_size_of = "mozjs"]
     state: Heap<JSVal>,
     #[no_trace]
@@ -53,23 +55,55 @@ pub(crate) struct History {
 }
 
 impl History {
-    pub(crate) fn new_inherited(window: &Window) -> History {
+    pub(crate) fn new_inherited(window: &Window, navigation: &Navigation) -> History {
         History {
             reflector_: Reflector::new(),
             window: Dom::from_ref(window),
+            navigation: Dom::from_ref(navigation),
             state: Heap::default(),
             state_id: Cell::new(None),
         }
     }
 
     pub(crate) fn new(cx: &mut JSContext, window: &Window) -> DomRoot<History> {
-        let dom_root = reflect_dom_object(cx, Box::new(History::new_inherited(window)), window);
+        let navigation = Navigation::new(cx, window);
+        let dom_root = reflect_dom_object(
+            cx,
+            Box::new(History::new_inherited(window, &navigation)),
+            window,
+        );
         dom_root.state.set(NullValue());
         dom_root
     }
 }
 
 impl History {
+    pub(crate) fn navigation(&self) -> DomRoot<Navigation> {
+        DomRoot::from_ref(&self.navigation)
+    }
+
+    /// Give each fragment entry its own traversal identity, even when two URLs
+    /// are identical. Location changes inherit only the Navigation API state.
+    pub(crate) fn commit_fragment(&self, cx: &mut JSContext, url: &ServoUrl, replace: bool) {
+        let id = HistoryStateId::new();
+        let message = if replace {
+            ScriptToConstellationMessage::ReplaceHistoryState(id, url.clone())
+        } else {
+            ScriptToConstellationMessage::PushHistoryState(id, url.clone())
+        };
+        self.window.send_to_constellation(message);
+        self.state_id.set(Some(id));
+        self.state.set(NullValue());
+        self.window.Document().set_url(url.clone());
+        self.navigation.commit(cx, id, replace, true);
+        PopStateEvent::dispatch_jsval(
+            cx,
+            self.window.upcast::<EventTarget>(),
+            &self.window,
+            self.state.as_handle_value(),
+        );
+    }
+
     fn traverse_history(&self, direction: TraversalDirection) -> ErrorResult {
         if !self.window.Document().is_fully_active() {
             return Err(Error::Security(Some("Document is not fully active".into())));
@@ -149,6 +183,8 @@ impl History {
                 self.state.set(NullValue());
             },
         }
+
+        self.navigation.traverse(cx, state_id);
 
         // TODO: Queue events on DOM Manipulation task source if non-blocking flag is set.
         // Step 16.1
@@ -295,8 +331,12 @@ impl History {
         // Step 12
         self.state.set(state.get());
 
-        // TODO: Step 13 Update Document's latest entry to current entry
-        // https://github.com/servo/servo/issues/19158
+        self.navigation.commit(
+            cx,
+            state_id,
+            matches!(push_or_replace, PushOrReplace::Replace),
+            false,
+        );
 
         Ok(())
     }

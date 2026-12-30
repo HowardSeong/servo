@@ -14,3 +14,6 @@ pub(crate) mod useractivation;
 #[allow(clippy::module_inception, reason = "The interface name is Window")]
 pub(crate) mod window;
 pub(crate) mod windowproxy;
+pub(crate) mod navigation;
+pub(crate) mod navigationhistoryentry;
+pub(crate) mod navigationcurrententrychangeevent;

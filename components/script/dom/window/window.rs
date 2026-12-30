@@ -1714,6 +1714,10 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         self.Document().history(cx)
     }
 
+    fn Navigation(&self, cx: &mut JSContext) -> DomRoot<crate::dom::navigation::Navigation> {
+        self.History(cx).navigation()
+    }
+
     /// <https://w3c.github.io/IndexedDB/#factory-interface>
     fn IndexedDB(&self, cx: &mut JSContext) -> DomRoot<IDBFactory> {
         self.upcast::<GlobalScope>().ensure_indexeddb_factory(cx)
