@@ -2255,10 +2255,13 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
     // https://drafts.csswg.org/cssom-view/#dom-window-innerheight
     // TODO Include Scrollbar
     fn InnerHeight(&self) -> i32 {
+        // CSSOM exposes integer layout dimensions. At fractional device
+        // scales keep the visual viewport subpixel-precise and round here.
         self.viewport_details
             .get()
             .size
             .height
+            .round()
             .to_i32()
             .unwrap_or(0)
     }
@@ -2266,7 +2269,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
     // https://drafts.csswg.org/cssom-view/#dom-window-innerwidth
     // TODO Include Scrollbar
     fn InnerWidth(&self) -> i32 {
-        self.viewport_details.get().size.width.to_i32().unwrap_or(0)
+        self.viewport_details.get().size.width.round().to_i32().unwrap_or(0)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scrollx>
