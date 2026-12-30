@@ -1126,7 +1126,21 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                 },
                 _ => false,
             },
-            LayoutBox::TaffyItemBox(..) => false,
+            LayoutBox::TaffyItemBox(item) => {
+                // A change inside an in-flow grid item can replace its contents
+                // without changing the container's item list or order. Require
+                // the exact same computed style so the Taffy wrapper remains
+                // valid. Parent track sizing and placement still run normally.
+                let mut item = item.borrow_mut();
+                if !ServoArc::ptr_eq(&item.style, &info.style) {
+                    return false;
+                }
+                let TaffyItemBoxInner::InFlowBox(context) = &mut item.taffy_level_box else {
+                    return false;
+                };
+                context.rebuild(layout_context, &info);
+                true
+            },
             LayoutBox::Text(..) => unreachable!("An element should never be a text node"),
             LayoutBox::Widget(..) => unreachable!("Widgets are always pseudo-elements."),
         };
