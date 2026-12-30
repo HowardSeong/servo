@@ -4018,10 +4018,18 @@ impl Document {
         true
     }
 
-    pub(crate) fn set_embedding_clip(&self, clip: Option<[i32; 4]>) {
-        if self.embedding_clip.replace(clip) != clip {
-            self.add_rendering_update_reason(RenderingUpdateReason::IntersectionObserverStartedObservingTarget);
+    /// Retain the embedding viewport even before a target starts observing.
+    /// Only observers and nested frames need a rendering update for this change.
+    pub(crate) fn set_embedding_clip(&self, clip: Option<[i32; 4]>) -> bool {
+        if self.embedding_clip.replace(clip) == clip ||
+            (self.intersection_observers.borrow().is_empty() && self.iframes.iter().next().is_none())
+        {
+            return false;
         }
+        self.add_rendering_update_reason(
+            RenderingUpdateReason::IntersectionObserverStartedObservingTarget,
+        );
+        true
     }
 
     pub(crate) fn embedding_clip(&self) -> Option<[i32; 4]> {

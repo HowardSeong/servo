@@ -2086,8 +2086,13 @@ impl ScriptThread {
                 }
             },
             ScriptThreadMessage::IFrameIntersection(id, clip) => {
-                if let Some(document) = self.documents.borrow().find_document(id) {
-                    document.set_embedding_clip(clip);
+                if let Some(document) = self.documents.borrow().find_document(id) &&
+                    document.set_embedding_clip(clip)
+                {
+                    // This geometry came from a rendering opportunity in the
+                    // parent. Process it at the end of this turn instead of
+                    // waiting for the child thread's independent fallback timer.
+                    self.set_needs_rendering_update();
                 }
             },
             ScriptThreadMessage::IFrameLoadFinished {
