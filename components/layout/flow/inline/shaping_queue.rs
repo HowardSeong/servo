@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use fonts::{ShapedText, ShapedTextSlice, ShapedTextSlicer, ShapingOptions, TrailingWhiteSpace};
 use icu_properties::props::{EnumeratedProperty, GeneralCategory, LineBreak};
-use icu_segmenter::options::LineBreakOptions;
 use servo_base::text::{AssumeUnder4GB, Utf8CodeUnits, Utf32CodeUnits};
 use style::computed_values::line_break::T as CssLineBreak;
 use style::computed_values::text_wrap_mode::T as TextWrapMode;
@@ -18,7 +17,7 @@ use style::properties::style_structs::InheritedText;
 use unicode_script::Script;
 
 use crate::ArcRefCell;
-use crate::flow::inline::line_breaker::LineBreaker;
+use crate::flow::inline::line_breaker::InlineBreaks;
 use crate::flow::inline::text_run::{FontAndScriptInfo, TextRun, TextRunItem, script_is_specific};
 
 /// An entry on the shaping queue that represents text that needs to be shaped.
@@ -77,7 +76,7 @@ impl ShapingQueueEntry {
 struct BatchSlicer<'a> {
     slicer: ShapedTextSlicer,
     text: &'a str,
-    line_breaker: &'a mut LineBreaker,
+    line_breaker: &'a mut InlineBreaks,
     character_offset_origin: Utf32CodeUnits,
 }
 
@@ -96,6 +95,7 @@ impl BatchSlicer<'_> {
             self.line_breaker.take_additional_break_at_start() == Some(range.start);
         let linebreaks = self
             .line_breaker
+            .for_style(self.text, parent_style)
             .advance_to_linebreaks_in_range(segment.byte_range.clone());
         let linebreak_iter = linebreaks.iter().chain(std::iter::once(&range.end));
 
@@ -315,7 +315,7 @@ pub(crate) struct ShapingQueue<'a> {
     /// The text that will be used for shaping.
     text: &'a str,
     /// The line breaker that will be used to slice shaping results across on line break boundaries.
-    line_breaker: LineBreaker,
+    line_breaker: InlineBreaks,
     /// The byte range of the text to shape in [`Self::text`] for the current batch.
     /// Only contiguous ranges can be shaped together.
     byte_range: Range<Utf8CodeUnits>,
@@ -328,11 +328,11 @@ pub(crate) struct ShapingQueue<'a> {
 }
 
 impl<'a> ShapingQueue<'a> {
-    pub(crate) fn new(text: &'a str, line_break_options: LineBreakOptions<'_>) -> Self {
+    pub(crate) fn new(text: &'a str) -> Self {
         Self {
             queue: Default::default(),
             text,
-            line_breaker: LineBreaker::new(text, line_break_options),
+            line_breaker: InlineBreaks::default(),
             byte_range: Default::default(),
             character_range: Default::default(),
             resolved_script: None,

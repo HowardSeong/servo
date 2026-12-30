@@ -6,10 +6,13 @@ use std::cell::RefCell;
 use std::ops::Range;
 
 use icu_locale_core::LanguageIdentifier;
-use icu_segmenter::options::LineBreakOptions;
+use icu_segmenter::options::{LineBreakOptions, LineBreakStrictness, LineBreakWordOption};
 use icu_segmenter::{LineSegmenter, LineSegmenterBorrowed};
 use servo_base::text::Utf8CodeUnits;
 use smallvec::SmallVec;
+use style::computed_values::line_break::T as LineBreak;
+use style::computed_values::word_break::T as WordBreak;
+use style::properties::ComputedValues;
 
 // ICU resolves several complex-script data tables in new_auto. Adjacent
 // formatting contexts typically use the same language and CSS rules. Retain
@@ -48,8 +51,6 @@ fn segmenter_for(options: LineBreakOptions<'_>) -> LineSegmenterBorrowed<'static
 pub(crate) struct LineBreaker {
     linebreaks: SmallVec<[Utf8CodeUnits; 4]>,
     current_linebreak_offset: usize,
-    /// Whether or not the line breaker should include a break at this starting index.
-    additional_break_at_start: Option<Utf8CodeUnits>,
 }
 
 impl LineBreaker {
@@ -68,7 +69,6 @@ impl LineBreaker {
                 .map(|offset| Utf8CodeUnits(offset as u32))
                 .collect(),
             current_linebreak_offset: 0,
-            additional_break_at_start: None,
         }
     }
 
@@ -103,6 +103,58 @@ impl LineBreaker {
         }
         linebreaks_range.end = ending_linebreak_index;
         linebreaks_range
+    }
+}
+
+/// Segment the entire paragraph so that context at style boundaries survives.
+/// Share a cursor across all runs with equivalent ICU options. The common
+/// single-style case needs no heap allocation for the list of cursors.
+#[derive(Default)]
+pub(super) struct InlineBreaks {
+    cursors: SmallVec<[(BreakRules, LineBreaker); 1]>,
+    // break-spaces can introduce an opportunity for a differently styled run.
+    additional_break_at_start: Option<Utf8CodeUnits>,
+}
+
+#[derive(PartialEq)]
+struct BreakRules {
+    strictness: LineBreakStrictness,
+    word: LineBreakWordOption,
+    // ICU tailors its CSS line breaking rules for Japanese and Chinese.
+    // Keep the number of segmentations bounded independently of lang tags.
+    ja_zh: bool,
+}
+
+impl InlineBreaks {
+    pub(super) fn for_style(&mut self, text: &str, style: &ComputedValues) -> &mut LineBreaker {
+        let inherited = style.get_inherited_text();
+        let lang = &style.get_font()._x_lang.0;
+        let locale = LanguageIdentifier::try_from_locale_bytes(lang.as_bytes()).ok();
+        let rules = BreakRules {
+            strictness: match inherited.line_break {
+                LineBreak::Loose => LineBreakStrictness::Loose,
+                LineBreak::Normal | LineBreak::Auto => LineBreakStrictness::Normal,
+                LineBreak::Strict => LineBreakStrictness::Strict,
+                LineBreak::Anywhere => LineBreakStrictness::Anywhere,
+            },
+            word: match inherited.word_break {
+                WordBreak::BreakAll => LineBreakWordOption::BreakAll,
+                // keep-all suppression is applied when slicing the shaped text.
+                WordBreak::Normal | WordBreak::KeepAll | WordBreak::BreakWord => {
+                    LineBreakWordOption::Normal
+                },
+            },
+            ja_zh: locale.as_ref().is_some_and(|id| matches!(id.language.as_str(), "ja" | "zh")),
+        };
+        if let Some(index) = self.cursors.iter().position(|(existing, _)| existing == &rules) {
+            return &mut self.cursors[index].1;
+        }
+        let mut options = LineBreakOptions::default();
+        options.strictness = Some(rules.strictness);
+        options.word_option = Some(rules.word);
+        options.content_locale = locale.as_ref();
+        self.cursors.push((rules, LineBreaker::new(text, options)));
+        &mut self.cursors.last_mut().unwrap().1
     }
 
     pub(crate) fn set_additional_break_at_start(&mut self, index: Utf8CodeUnits) {

@@ -91,9 +91,7 @@ use atomic_refcell::AtomicRef;
 use bitflags::bitflags;
 use construct::InlineFormattingContextBuilder;
 use fonts::{BaselineSet, FontMetrics, FontRef, ShapedTextSlice, TypographicMode};
-use icu_locale_core::LanguageIdentifier;
 use icu_properties::props::{EnumeratedProperty, LineBreak as ICULineBreak};
-use icu_segmenter::options::{LineBreakOptions, LineBreakStrictness, LineBreakWordOption};
 use inline_box::{InlineBox, InlineBoxContainerState, InlineBoxIdentifier, InlineBoxes};
 use layout_api::LayoutNode;
 use line::{
@@ -104,7 +102,6 @@ use script::layout_dom::ServoLayoutNode;
 use servo_arc::Arc as ServoArc;
 use servo_base::text::{Utf8CodeUnits, Utf32CodeUnits};
 use style::Zero;
-use style::computed_values::line_break::T as LineBreak;
 use style::computed_values::text_wrap_mode::T as TextWrapMode;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::computed_values::word_break::T as WordBreak;
@@ -2288,42 +2285,7 @@ impl InlineFormattingContext {
             .last()
             .expect("Should have at least one SharedInlineStyle for the root of an IFC")
             .clone();
-        let (word_break, line_break, lang) = {
-            let styles = shared_inline_styles.style.borrow();
-            let text_style = styles.get_inherited_text();
-            (
-                text_style.word_break,
-                text_style.line_break,
-                styles.get_font()._x_lang.clone(),
-            )
-        };
-
-        let mut options = LineBreakOptions::default();
-
-        // TODO: These settings need to be handled on an inline box basis and not based
-        // on the paragraph's style.
-        options.strictness = Some(match line_break {
-            LineBreak::Loose => LineBreakStrictness::Loose,
-            LineBreak::Normal => LineBreakStrictness::Normal,
-            LineBreak::Strict => LineBreakStrictness::Strict,
-            LineBreak::Anywhere => LineBreakStrictness::Anywhere,
-            // For `auto`, the UA determines the set of line-breaking restrictions to use.
-            // So it's fine if we always treat it as `normal`.
-            LineBreak::Auto => LineBreakStrictness::Normal,
-        });
-        options.word_option = Some(match word_break {
-            WordBreak::Normal | WordBreak::KeepAll => LineBreakWordOption::Normal,
-            // TODO: also apply `overflow-wrap: anywhere` for `break-word` once overflow-wrap is supported
-            WordBreak::BreakWord => LineBreakWordOption::Normal,
-            WordBreak::BreakAll => LineBreakWordOption::BreakAll,
-        });
-
-        // Enable Chinese/Japanese line breaking behavior when this inline formatting context
-        // has a Japanese or Chinese language set.
-        let content_locale = LanguageIdentifier::try_from_locale_bytes(lang.0.as_bytes()).ok();
-        options.content_locale = content_locale.as_ref();
-
-        let mut shaping_queue = ShapingQueue::new(&text_content, options);
+        let mut shaping_queue = ShapingQueue::new(&text_content);
         for item in &mut builder.inline_items {
             match item {
                 InlineItem::TextRun(text_run) => {
