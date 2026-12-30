@@ -78,7 +78,7 @@ pub(crate) struct SVGSVGElement {
     graphics_bounds: AtomicRefCell<Option<GraphicsBounds>>,
     // Serialized SVG paint runs, indexed by the number of preceding HTML subtrees.
     #[no_trace]
-    cached_paint_sources: AtomicRefCell<Option<Result<Vec<(usize, ServoUrl)>, ()>>>,
+    cached_paint_sources: AtomicRefCell<Option<Result<Vec<(layout_api::SVGPaintLayer, ServoUrl)>, ()>>>,
 }
 
 impl SVGSVGElement {
@@ -165,7 +165,10 @@ impl SVGSVGElement {
                 );
             }
         }
-        let sources = paint::paint_sources(cx, &cloned_node);
+        let user_size = self.upcast::<Element>().GetAttribute("viewBox".into())
+            .and_then(|value| self.view_box_dimensions(&value))
+            .or_else(|| viewport.map(|(w, h)| (w.to_f32_px(), h.to_f32_px())));
+        let sources = paint::paint_sources(cx, &cloned_node, self.upcast(), user_size);
         if self.cached_paint_sources.borrow().as_ref() == Some(&sources) {
             return false;
         }

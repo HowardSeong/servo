@@ -91,6 +91,7 @@ pub(crate) struct BoxFragmentRareData {
     /// If the associated [`BoxFragment`] establishes a clip via CSS this holds the
     /// [`ClipId`] for the generated clip set during stacking context tree construction.
     pub generated_clip_id: Option<ClipId>,
+    pub svg_mask: Option<webrender_api::ImageKey>,
 
     /// If the associated [`BoxFragment`] establishes a spatial node via CSS this holds the
     /// [`ScrollTreeNodeId`] for the generated node set during stacking context tree construction.
@@ -107,6 +108,7 @@ impl BoxFragmentRareData {
                     resolved_sticky_insets: None,
                     specific_layout_info: Some(info),
                     generated_clip_id: None,
+                    svg_mask: None,
                     generated_scroll_tree_node_id: None,
                 })))
             })
@@ -407,6 +409,10 @@ impl BoxFragment {
 
     pub(crate) fn set_resolved_sticky_insets(&self, sticky_insets: PhysicalSides<AuOrAuto>) {
         self.ensure_rare_data().resolved_sticky_insets = Some(sticky_insets.into());
+    }
+
+    pub(crate) fn svg_mask(&self) -> Option<webrender_api::ImageKey> {
+        self.rare_data.get()?.borrow().svg_mask
     }
 
     pub(crate) fn generated_clip_id(&self) -> Option<ClipId> {

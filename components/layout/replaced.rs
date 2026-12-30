@@ -305,6 +305,7 @@ impl ReplacedContents {
             Some(svg_source_result) => svg_source_result.ok(),
         };
 
+        let mut foreign_objects = ForeignObject::collect(node, context);
         let layers = svg_source.unwrap_or_default().into_iter().filter_map(|(position, url)| {
             let image = context.image_resolver.get_cached_image_for_url(
                 node.opaque(), url, LayoutImageDestination::BoxTreeConstruction, InternalRequest::Yes,
@@ -313,14 +314,22 @@ impl ReplacedContents {
                 unreachable!("SVG element cannot contain a raster image.");
             };
             image.svg_id = Some(SVGElementData::layer_id(svg_data.svg_id, position));
-            Some((position, image))
+            match position {
+                layout_api::SVGPaintLayer::Graphics(index) => Some((index, image)),
+                layout_api::SVGPaintLayer::ForeignObjectMask(index) => {
+                    if let Some(object) = foreign_objects.get_mut(index) {
+                        object.mask = Some(image);
+                    }
+                    None
+                },
+            }
         }).collect();
 
         (
             ReplacedContentKind::SVGElement {
                 layers,
                 viewport: svg_data.viewport,
-                foreign_objects: ForeignObject::collect(node, context),
+                foreign_objects,
             },
             natural_size,
         )
@@ -663,7 +672,7 @@ impl ReplacedContents {
                 }
                 let mut html = foreign_objects.iter().enumerate().peekable();
                 let append_html = |object: &ForeignObject, fragments: &mut Vec<_>| {
-                    if let Some((fragment, bounds)) = object.layout(layout_context, size) {
+                    if let Some((fragment, bounds)) = object.layout(layout_context, size, tag.node) {
                         fragments.push(FragmentAndLogicalRect::new(fragment, logical_rect(bounds)));
                     }
                 };

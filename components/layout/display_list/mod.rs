@@ -555,6 +555,7 @@ impl DisplayListBuilder<'_> {
             })
         });
 
+        let mut mask = None;
         let mix_blend_mode;
         let mut filters: Vec<_>;
         let mut stacking_context_flags = StackingContextFlags::empty();
@@ -575,7 +576,17 @@ impl DisplayListBuilder<'_> {
 
                 // WebRender only uses the stacking context to apply certain effects. If we don't
                 // actually need to create a stacking context, just avoid creating one.
-                if !is_blend_container &&
+                // Mask the flattened surface once. A mask affects neither hit
+                // testing nor the clip chain of individual child primitives.
+                if let Some(image) = fragment.svg_mask() {
+                    let rect = BuilderForBoxFragment::new(
+                        &fragment.with_style(),
+                        stacking_context.containing_block_origin,
+                    ).border_rect;
+                    mask = Some(wr::ImageMask { image, rect });
+                    stacking_context_flags.insert(StackingContextFlags::FORCED_ISOLATION);
+                }
+                if mask.is_none() && !is_blend_container &&
                     effects.filter.0.is_empty() &&
                     effects.backdrop_filter.0.is_empty() &&
                     effects.opacity == 1.0 &&
@@ -621,6 +632,13 @@ impl DisplayListBuilder<'_> {
             clip_id => Some(self.clip_chain_id(clip_id)),
         };
         let spatial_id = self.spatial_id(stacking_context.scroll_tree_node_id);
+
+        let clip_chain_id = if let Some(mask) = mask {
+            let id = self.wr().define_clip_image_mask(spatial_id, mask, &[], wr::FillRule::Nonzero);
+            Some(self.wr().define_clip_chain(clip_chain_id, [id]))
+        } else {
+            clip_chain_id
+        };
 
         self.wr().push_stacking_context(
             spatial_id,

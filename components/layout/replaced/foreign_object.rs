@@ -132,6 +132,7 @@ pub(crate) struct ForeignObject {
     style: ServoArc<ComputedValues>,
     flow: BlockFormattingContext,
     clip: Option<RectClip>,
+    pub(super) mask: Option<VectorImage>,
     matrix: [f32; 6],
     #[ignore_malloc_size_of = "inline viewBox coordinates"]
     viewport: Option<[f32; 4]>,
@@ -210,6 +211,7 @@ impl ForeignObject {
             };
             objects.push(Self {
                 clip,
+                mask: None,
                 info,
                 style,
                 flow,
@@ -260,21 +262,11 @@ impl ForeignObject {
         &self,
         context: &LayoutContext,
         size: PhysicalSize<Au>,
+        svg_node: style::dom::OpaqueNode,
     ) -> Option<(Fragment, PhysicalRect<Au>)> {
         let (vw, vh) = (size.width.to_f32_px(), size.height.to_f32_px());
         let [_, _, w, h] = self.viewport.unwrap_or([0., 0., vw, vh]);
-        // Resolve CSS geometry, including presentation attributes, in SVG user units.
-        use style::values::computed::Size;
-        let resolve = |length: &Size, basis| match length {
-            Size::LengthPercentage(value) => value.0.to_used_value(basis).to_f32_px(),
-            _ => 0.,
-        };
-        let horizontal = Au::from_f32_px(w);
-        let vertical = Au::from_f32_px(h);
-        let x = self.style.get_x().to_used_value(horizontal).to_f32_px();
-        let y = self.style.get_y().to_used_value(vertical).to_f32_px();
-        let width = resolve(self.style.get_width(), horizontal);
-        let height = resolve(self.style.get_height(), vertical);
+        let [x, y, width, height] = SVGElementData::foreign_object_rect(&self.style, w, h);
         if width <= 0. || height <= 0. || w <= 0. || h <= 0. {
             return None;
         }
@@ -333,6 +325,17 @@ impl ForeignObject {
             PhysicalBoxSides::zero(),
             layout.specific_layout_info,
         );
+        if let Some(mask) = &self.mask {
+            let scale = context.style_context.device_pixel_ratio();
+            let raster_size = Size2D::new(
+                size.width.scale_by(scale.0).to_px(),
+                size.height.scale_by(scale.0).to_px(),
+            );
+            fragment.ensure_rare_data().svg_mask = context
+                .image_resolver
+                .rasterize_vector_image(mask.id, raster_size, svg_node, mask.svg_id)
+                .and_then(|image| image.id);
+        }
         positioning.layout_collected_children(context, &mut fragment);
         Some((
             Fragment::Box(Arc::new(fragment)),

@@ -181,9 +181,15 @@ pub struct HTMLCanvasData {
     pub height: u32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, MallocSizeOf)]
+pub enum SVGPaintLayer {
+    Graphics(usize),
+    ForeignObjectMask(usize),
+}
+
 pub struct SVGElementData<'dom> {
     /// Ordered SVG images keyed by the number of preceding foreign objects.
-    pub source: Option<Result<Vec<(usize, ServoUrl)>, ()>>,
+    pub source: Option<Result<Vec<(SVGPaintLayer, ServoUrl)>, ()>>,
     pub viewport: Option<(Au, Au)>,
     pub view_box_ratio: Option<f32>,
     pub width: Option<&'dom AttrValue>,
@@ -192,10 +198,31 @@ pub struct SVGElementData<'dom> {
 }
 
 impl SVGElementData<'_> {
+    /// Use the same user-space geometry for the HTML box and SVG mask.
+    pub fn foreign_object_rect(style: &ComputedValues, w: f32, h: f32) -> [f32; 4] {
+        // Resolve CSS geometry, including presentation attributes, in SVG user units.
+        use style::values::computed::Size;
+        let resolve = |length: &Size, basis| match length {
+            Size::LengthPercentage(value) => value.0.to_used_value(basis).to_f32_px(),
+            _ => 0.,
+        };
+        let horizontal = Au::from_f32_px(w);
+        let vertical = Au::from_f32_px(h);
+        let x = style.get_x().to_used_value(horizontal).to_f32_px();
+        let y = style.get_y().to_used_value(vertical).to_f32_px();
+        let width = resolve(style.get_width(), horizontal);
+        let height = resolve(style.get_height(), vertical);
+        [x, y, width, height]
+    }
+
     /// The raster cache tracks the most recent image per identity. Distinct
     /// runs in one SVG must not evict each other as they become available.
-    pub fn layer_id(root: Uuid, position: usize) -> Uuid {
-        Uuid::from_u128(root.as_u128() ^ position as u128)
+    pub fn layer_id(root: Uuid, layer: SVGPaintLayer) -> Uuid {
+        let key = match layer {
+            SVGPaintLayer::Graphics(index) => index as u128,
+            SVGPaintLayer::ForeignObjectMask(index) => (1u128 << 64) | index as u128,
+        };
+        Uuid::from_u128(root.as_u128() ^ key)
     }
 }
 
