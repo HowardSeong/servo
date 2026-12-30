@@ -526,8 +526,10 @@ impl HTMLInputElement {
     }
 
     #[inline]
-    pub(crate) fn changed_by_user_while_focused(&self) -> bool {
-        self.changed_by_user_while_focused.get()
+    pub(crate) fn take_uncommitted_change(&self) -> bool {
+        let modified = self.text_input.borrow_mut().end_focus_edit();
+        self.changed_by_user_while_focused.replace(false) &&
+            (!self.is_textual_or_password() || modified)
     }
 
     pub(crate) fn set_user_validity(&self, no_gc: &NoGC, value: bool) {
@@ -1365,6 +1367,13 @@ impl TextControlElement for HTMLInputElement {
         self.maybe_queue_compositionend_event_for_interrupted_composition();
     }
 
+    fn commit_user_edit(&self, cx: &mut JSContext) {
+        self.changed_by_user_while_focused.set(self.upcast::<Element>().focus_state());
+        self.value_dirty.set(true);
+        self.handle_text_content_changed(cx);
+        self.maybe_update_shared_selection();
+    }
+
     fn handle_key_reaction(&self, cx: &mut JSContext, action: KeyReaction) {
         match action {
             KeyReaction::TriggerDefaultAction => {
@@ -1372,9 +1381,7 @@ impl TextControlElement for HTMLInputElement {
             },
             KeyReaction::DispatchInput(text, input_type) => {
                 self.queue_input_event(text, input_type);
-                self.value_dirty.set(true);
-                self.handle_text_content_changed(cx);
-                self.maybe_update_shared_selection();
+                self.commit_user_edit(cx);
             },
             KeyReaction::DispatchCompositionEnd(text) => {
                 self.queue_composition_event(atom!("compositionend"), text);
@@ -2600,6 +2607,10 @@ impl HTMLInputElement {
                 .embedder_controls()
                 .hide_embedder_control_for_element(self.upcast());
         } else if *event_type == *"focus" {
+            self.changed_by_user_while_focused.set(false);
+            if self.is_textual_or_password() {
+                self.text_input.borrow_mut().begin_focus_edit();
+            }
             let input_type = &*self.input_type();
             let Ok(mut input_method_type) = input_type.try_into() else {
                 return;
@@ -2973,6 +2984,9 @@ impl VirtualMethods for HTMLInputElement {
     }
 
     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
+        if self.is_textual_or_password() && self.take_uncommitted_change() {
+            self.commit_removed_edit();
+        }
         // Always attempt to hide IME when unbinding input elements from the tree.
         self.owner_document_unrooted(cx.no_gc())
             .embedder_controls()

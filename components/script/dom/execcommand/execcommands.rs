@@ -130,7 +130,9 @@ impl Document {
         // > the editing host of its end node is not an EditContext editing host,
         // TODO
         // > and there is some editing host that is an inclusive ancestor of both its start node and its end node.
-        // TODO
+        if start_container_editing_host != end_container_editing_host {
+            return None;
+        }
 
         if !command_name.is_enabled(cx, &range, &start_container_editing_host) {
             return None;
@@ -182,6 +184,12 @@ impl Document {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum CommandSource {
+    Script,
+    User,
+}
+
 pub(crate) trait DocumentExecCommandSupport {
     fn is_command_supported(&self, command_id: DOMString) -> bool;
     fn is_command_indeterminate(&self, cx: &mut JSContext, command_id: DOMString) -> bool;
@@ -197,6 +205,7 @@ pub(crate) trait DocumentExecCommandSupport {
         cx: &mut JSContext,
         command_id: DOMString,
         value: DOMString,
+        source: CommandSource,
     ) -> bool;
 }
 
@@ -270,6 +279,7 @@ impl DocumentExecCommandSupport for Document {
         cx: &mut JSContext,
         command_id: DOMString,
         value: DOMString,
+        source: CommandSource,
     ) -> bool {
         let window = self.window();
         // Step 3. If command is not supported or not enabled, return false.
@@ -290,30 +300,33 @@ impl DocumentExecCommandSupport for Document {
                 return false;
             };
 
-            // Step 4.2. Fire an event named "beforeinput" at affected editing host using InputEvent,
-            // with its bubbles and cancelable attributes initialized to true, and its data attribute initialized to null
-            let event = InputEvent::new(
-                cx,
-                window,
-                None,
-                atom!("beforeinput"),
-                InputEventFlags::BUBBLES | InputEventFlags::CANCELABLE,
-                Some(window),
-                0,
-                None,
-                mapped_value_of_command(command),
-            );
-            let event = event.upcast::<Event>();
-            // Step 4.3. If the value returned by the previous step is false, return false.
-            if !event.fire(cx, affected_editing_host.upcast()) {
-                return false;
-            }
+            // Only user-initiated editing is cancellable via beforeinput.
+            if source == CommandSource::User {
+                // Step 4.2. Fire an event named "beforeinput" at affected editing host using InputEvent,
+                // with its bubbles and cancelable attributes initialized to true, and its data attribute initialized to null
+                let event = InputEvent::new(
+                    cx,
+                    window,
+                    None,
+                    atom!("beforeinput"),
+                    InputEventFlags::BUBBLES | InputEventFlags::CANCELABLE,
+                    Some(window),
+                    0,
+                    None,
+                    mapped_value_of_command(command),
+                );
+                let event = event.upcast::<Event>();
+                // Step 4.3. If the value returned by the previous step is false, return false.
+                if !event.fire(cx, affected_editing_host.upcast()) {
+                    return false;
+                }
 
-            // Step 4.4. If command is not enabled, return false.
-            let Some(new_selection) = self.selection_if_command_is_enabled(cx, command) else {
-                return false;
-            };
-            selection = new_selection;
+                // Step 4.4. If command is not enabled, return false.
+                let Some(new_selection) = self.selection_if_command_is_enabled(cx, command) else {
+                    return false;
+                };
+                selection = new_selection;
+            }
 
             // Step 4.5. Let affected editing host be the editing host that is an inclusive ancestor
             // of the active range's start node and end node, and is not the ancestor of any editing host
@@ -334,6 +347,7 @@ impl DocumentExecCommandSupport for Document {
         }
 
         // Step 5. Take the action for command, passing value to the instructions as an argument.
+        let input_data = (command == CommandName::InsertText).then(|| value.clone());
         let result = command.execute(cx, self, &selection, value);
         // Step 6. If the previous step returned false, return false.
         if !result {
@@ -351,10 +365,11 @@ impl DocumentExecCommandSupport for Document {
                 InputEventFlags::BUBBLES,
                 Some(window),
                 0,
-                None,
+                input_data,
                 mapped_value_of_command(command),
             );
             let event = event.upcast::<Event>();
+            event.set_composed(true);
             event.set_trusted(true);
             event.fire(cx, affected_editing_host.upcast());
         }

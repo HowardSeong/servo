@@ -16,12 +16,13 @@ use layout_api::QueryMsg;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::inheritance::Castable;
 use script_bindings::refcounted::Trusted;
-use servo_base::text::Utf16CodeUnits;
+use servo_base::text::{AssumeUnder4GB, Utf16CodeUnits};
 use stylo_atoms::Atom;
 
 use crate::dom::bindings::codegen::Bindings::HTMLFormElementBinding::SelectionMode;
 use crate::dom::bindings::error::{Error, ErrorResult};
 use crate::dom::bindings::reflector::DomGlobal;
+use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::event::inputevent::{InputEvent, InputEventFlags};
 use crate::dom::event::{EventBubbles, EventCancelable, EventFlags};
@@ -35,6 +36,34 @@ use crate::dom::node::{Node, NodeTraits};
 use crate::dom::text_input::{EmbedderClipboardProvider, InputEventType, KeyReaction};
 use crate::dom::types::CompositionEvent;
 use crate::dom::{Element, Event};
+
+fn fire_control_input(
+    cx: &mut JSContext,
+    target: &EventTarget,
+    data: Option<String>,
+    input_type: InputEventType,
+) {
+    let global = target.global();
+    let window = global.as_window();
+    let mut flags = InputEventFlags::BUBBLES;
+    if input_type.is_composing() {
+        flags |= InputEventFlags::COMPOSING;
+    }
+    let event = InputEvent::new(
+        cx,
+        window,
+        None,
+        atom!("input"),
+        flags,
+        Some(window),
+        0,
+        data.map(DOMString::from),
+        input_type.as_str().into(),
+    );
+    let event = event.upcast::<Event>();
+    event.set_composed(true);
+    event.fire(cx, target);
+}
 
 pub(crate) trait TextControlElement {
     fn as_element(&self) -> &Element;
@@ -55,6 +84,44 @@ pub(crate) trait TextControlElement {
     fn is_read_only_or_disabled(&self) -> bool;
     fn handle_text_content_changed(&self, cx: &mut JSContext);
     fn handle_key_reaction(&self, cx: &mut JSContext, action: KeyReaction);
+
+    fn commit_user_edit(&self, cx: &mut JSContext);
+
+    // Chromium commits an outstanding text edit on removal. Do not run the
+    // ordinary blur steps or enter script while the DOM mutation is in flight.
+    fn commit_removed_edit(&self) {
+        let element = self.as_element();
+        let target = DomRoot::from_ref(element);
+        element.owner_document().add_delayed_task(
+            task!(CommitRemovedEdit: |cx, target: DomRoot<Element>| {
+                if !target.upcast::<Node>().is_connected() {
+                    target.upcast::<EventTarget>().fire_bubbling_event(cx, atom!("change"));
+                }
+            }),
+        );
+    }
+
+    // Script editing commands synchronously notify listeners after the value,
+    // selection and validity have been updated. Keyboard input remains queued.
+    fn dispatch_command_input(&self, cx: &mut JSContext, data: Option<String>, kind: InputEventType) {
+        self.commit_user_edit(cx);
+        fire_control_input(cx, self.as_element().upcast(), data, kind);
+    }
+
+    fn insert_command_text(&self, cx: &mut JSContext, mut text: String, line_break: bool) {
+        let mut input = self.text_input_mut();
+        let start = input.selection_start_utf16();
+        let selected = input.selection_start() != input.selection_end();
+        input.insert(&text);
+        let inserted = input.selection_start_utf16().saturating_sub(start);
+        drop(input);
+        if inserted.0 == 0 && !selected {
+            return;
+        }
+        // maxlength is measured in UTF-16 units. Report only the characters accepted.
+        text.truncate(usize::from(inserted.to_utf8_code_units_in(AssumeUnder4GB, &text)));
+        self.dispatch_command_input(cx, (!line_break).then_some(text), InputEventType::InsertText);
+    }
 
     fn insert_content(&self, cx: &mut JSContext, text_content: &str) {
         self.text_input_mut().insert(text_content);
@@ -179,26 +246,7 @@ pub(crate) trait TextControlElement {
             .user_interaction_task_source()
             .queue(task!(fire_input_event: move |cx| {
                 let target = target.root();
-                let global = target.global();
-                let window = global.as_window();
-                let mut flags = InputEventFlags::BUBBLES;
-                if input_type.is_composing() {
-                    flags |= InputEventFlags::COMPOSING;
-                }
-                let event = InputEvent::new(
-                    cx,
-                    window,
-                    None,
-                    atom!("input"),
-                    flags,
-                    Some(window),
-                    0,
-                    data.map(DOMString::from),
-                    input_type.as_str().into(),
-                );
-                let event = event.upcast::<Event>();
-                event.set_composed(true);
-                event.fire(cx, &target);
+                fire_control_input(cx, &target, data, input_type);
             }));
     }
 

@@ -175,7 +175,7 @@ use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::execcommand::basecommand::{CommandName, DefaultSingleLineContainerName};
-use crate::dom::execcommand::execcommands::DocumentExecCommandSupport;
+use crate::dom::execcommand::execcommands::{CommandSource, DocumentExecCommandSupport};
 use crate::dom::focusevent::FocusEvent;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::hashchangeevent::HashChangeEvent;
@@ -668,7 +668,9 @@ pub(crate) struct Document {
     dirty_canvases: DomRefCell<Vec<Dom<HTMLCanvasElement>>>,
     /// Whether or not animated images need to have their contents updated.
     has_pending_animated_image_update: Cell<bool>,
-    /// <https://w3c.github.io/slection-api/#dfn-selection>
+    /// Reject recursive calls from script input listeners.
+    executing_edit_command: Cell<bool>,
+    /// <https://w3c.github.io/selection-api/#dfn-selection>
     selection: MutNullableDom<Selection>,
     /// A timeline for animations which is used for synchronizing animations.
     /// <https://drafts.csswg.org/web-animations/#timeline>
@@ -4790,6 +4792,7 @@ impl Document {
             media_controls: DomRefCell::new(HashMap::new()),
             dirty_canvases: DomRefCell::new(Default::default()),
             has_pending_animated_image_update: Cell::new(false),
+            executing_edit_command: Cell::new(false),
             selection: MutNullableDom::new(None),
             timeline: Dom::from_ref(timeline),
             animation_manager: AnimationManager::new(),
@@ -8151,13 +8154,20 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             }
         };
 
-        Ok(self.exec_command_for_command_id(cx, command_id, value))
+        if !self.is_fully_active() || self.executing_edit_command.replace(true) {
+            return Ok(false);
+        }
+        let result = self.execute_focused_command(cx, &command_id, &value)
+            .unwrap_or_else(|| self.exec_command_for_command_id(cx, command_id, value, CommandSource::Script));
+        self.executing_edit_command.set(false);
+        Ok(result)
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#querycommandenabled()>
     fn QueryCommandEnabled(&self, cx: &mut JSContext, command_id: DOMString) -> bool {
         // Step 2. Return true if command is both supported and enabled, false otherwise.
-        self.check_support_and_enabled(cx, &command_id).is_some()
+        self.is_fully_active() && self.focused_command_enabled(&command_id)
+            .unwrap_or_else(|| self.check_support_and_enabled(cx, &command_id).is_some())
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#querycommandsupported()>
@@ -8165,7 +8175,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         // > When the queryCommandSupported(command) method on the Document interface is invoked,
         // the user agent must return true if command is supported and available
         // within the current script on the current site, and false otherwise.
-        self.is_command_supported(command_id)
+        command_id.str().eq_ignore_ascii_case("selectall") || self.is_command_supported(command_id)
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#querycommandindeterm()>

@@ -575,12 +575,18 @@ impl DocumentFocusHandler {
                 let Some(input) = element.downcast::<HTMLInputElement>() &&
                 input.does_change_event_apply() &&
                 !input.has_defined_activation_behavior() &&
-                input.changed_by_user_while_focused()
+                input.take_uncommitted_change()
             {
                 // Step 2.1.1: Set entry's user validity to true.
                 input.set_user_validity(cx.no_gc(), true);
                 // Step 2.1.2: Fire an event named change at the element, with the bubbles attribute initialized to true.
                 input.fire_value_change_events(cx, ValueChangeEvents::Change);
+            } else if let Some(element) = entry.element() &&
+                let Some(area) = element.downcast::<HTMLTextAreaElement>() &&
+                area.take_uncommitted_change()
+            {
+                area.set_user_validity(cx.no_gc(), true);
+                area.upcast::<EventTarget>().fire_bubbling_event(cx, atom!("change"));
             }
 
             // Step 2.2:

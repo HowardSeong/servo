@@ -160,6 +160,9 @@ pub struct TextInput<T: ClipboardProvider> {
     /// Was last change made by set_content?
     was_last_change_by_set_content: bool,
 
+    /// Value when a focused editing session began, updated by script assignments.
+    focus_value: Option<String>,
+
     /// The range of the current composition inside this [`TextInput`]. This is distinct
     /// from the selection and controlled by composition events from the embedder.
     #[no_trace]
@@ -180,6 +183,7 @@ pub struct TextInput<T: ClipboardProvider> {
 pub enum InputEventType {
     InsertText,
     InsertLineBreak,
+    InsertParagraph,
     InsertFromPaste,
     InsertCompositionText,
     DeleteByCut,
@@ -192,6 +196,7 @@ impl InputEventType {
         match *self {
             Self::InsertText => "insertText",
             Self::InsertLineBreak => "insertLineBreak",
+            Self::InsertParagraph => "insertParagraph",
             Self::InsertFromPaste => "insertFromPaste",
             Self::InsertCompositionText => "insertCompositionText",
             Self::DeleteByCut => "deleteByCut",
@@ -233,6 +238,7 @@ impl<T: ClipboardProvider> TextInput<T> {
             min_length: Default::default(),
             selection_direction: SelectionDirection::None,
             was_last_change_by_set_content: true,
+            focus_value: None,
             composition_range: None,
             interrupted_composition: None,
             previous_selection_range: Default::default(),
@@ -264,6 +270,14 @@ impl<T: ClipboardProvider> TextInput<T> {
 
     pub fn set_min_length(&mut self, length: Option<Utf16CodeUnits>) {
         self.min_length = length;
+    }
+
+    pub(crate) fn begin_focus_edit(&mut self) {
+        self.focus_value = Some(self.rope.contents());
+    }
+
+    pub(crate) fn end_focus_edit(&mut self) -> bool {
+        self.focus_value.take().is_some_and(|original| original != self.rope.contents())
     }
 
     /// Was last edit made by set_content?
@@ -861,6 +875,9 @@ impl<T: ClipboardProvider> TextInput<T> {
 
         self.rope = Rope::new(content.str().replace("\r\n", "\n").replace("\r", "\n"));
         self.was_last_change_by_set_content = true;
+        if self.focus_value.is_some() {
+            self.begin_focus_edit();
+        }
 
         self.edit_point = self.rope.normalize_index(self.edit_point());
         self.selection_origin = self

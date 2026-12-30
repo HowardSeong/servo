@@ -187,6 +187,11 @@ impl HTMLTextAreaElement {
         self.update_user_valid_state(cx.no_gc());
     }
 
+    pub(crate) fn take_uncommitted_change(&self) -> bool {
+        let modified = self.text_input.borrow_mut().end_focus_edit();
+        self.changed_by_user_while_focused.get() && modified
+    }
+
     fn handle_focus_event(&self, cx: &mut JSContext, event: &FocusEvent) {
         let document = self.owner_document();
         let event_type = event.upcast::<Event>().type_();
@@ -197,6 +202,8 @@ impl HTMLTextAreaElement {
                 .hide_embedder_control_for_element(self.upcast());
             self.set_user_validity(cx.no_gc(), self.changed_by_user_while_focused.get());
         } else if *event_type == *"focus" {
+            self.changed_by_user_while_focused.set(false);
+            self.text_input.borrow_mut().begin_focus_edit();
             // If there is a Document selection collapse it. This isn't really specified
             // and there are quite a few open specification issues about the interaction
             // of input and Document selection:
@@ -378,15 +385,19 @@ impl TextControlElement for HTMLTextAreaElement {
         self.maybe_queue_compositionend_event_for_interrupted_composition();
     }
 
+    fn commit_user_edit(&self, cx: &mut JSContext) {
+        self.changed_by_user_while_focused.set(true);
+        self.value_dirty.set(true);
+        self.handle_text_content_changed(cx);
+        self.maybe_update_shared_selection();
+    }
+
     fn handle_key_reaction(&self, cx: &mut JSContext, action: KeyReaction) {
         match action {
             KeyReaction::TriggerDefaultAction => (),
             KeyReaction::DispatchInput(text, input_type) => {
                 self.queue_input_event(text, input_type);
-                self.changed_by_user_while_focused.set(true);
-                self.value_dirty.set(true);
-                self.handle_text_content_changed(cx);
-                self.maybe_update_shared_selection();
+                self.commit_user_edit(cx);
             },
             KeyReaction::DispatchCompositionEnd(text) => {
                 self.queue_composition_event(atom!("compositionend"), text);
@@ -801,6 +812,9 @@ impl VirtualMethods for HTMLTextAreaElement {
     }
 
     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
+        if self.take_uncommitted_change() {
+            self.commit_removed_edit();
+        }
         // Always attempt to hide IME when unbinding input elements from the tree.
         self.owner_document()
             .embedder_controls()

@@ -26,11 +26,11 @@ use servo_base::generic_channel::GenericCallback;
 
 use crate::dom::clipboardevent::ClipboardEventType;
 use crate::dom::event::{EventBubbles, EventCancelable};
-use crate::dom::execcommand::execcommands::DocumentExecCommandSupport;
+use crate::dom::execcommand::execcommands::{CommandSource, DocumentExecCommandSupport};
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::selection_range::{RootedSelectionBoundary, SelectionRange};
 use crate::dom::text_control::TextControlElement;
-use crate::dom::text_input::InputEventType;
+use crate::dom::text_input::{InputEventType, KeyReaction, Lines};
 use crate::dom::types::{
     ClipboardEvent, DataTransfer, Event, EventTarget, HTMLInputElement, HTMLTextAreaElement,
     MouseEvent, UIEvent,
@@ -89,6 +89,88 @@ impl MouseButtonSelectionAction {
 }
 
 impl Document {
+    fn focused_text_control(&self) -> Option<TextControlElementEditingContext> {
+        let focus = self.focus_handler().focused_area();
+        let element = focus.element()?;
+        match EditingContext::try_from(element.upcast::<Node>()).ok()? {
+            EditingContext::TextControl(control) => Some(control),
+            EditingContext::Document(_) => None,
+        }
+    }
+
+    pub(super) fn focused_command_enabled(&self, command: &DOMString) -> Option<bool> {
+        if command.str().eq_ignore_ascii_case("selectall") {
+            return Some(true);
+        }
+        let context = self.focused_text_control()?;
+        Some(!context.text_control_element().is_read_only_or_disabled() && matches!(
+            command.str().to_ascii_lowercase().as_str(),
+            "inserttext" | "delete" | "forwarddelete" | "insertlinebreak" | "insertparagraph"
+        ))
+    }
+
+    pub(super) fn execute_focused_command(
+        &self,
+        cx: &mut JSContext,
+        command: &DOMString,
+        value: &DOMString,
+    ) -> Option<bool> {
+        let name = command.str().to_ascii_lowercase();
+        if name == "selectall" {
+            if let Some(control) = self.focused_text_control() {
+                EditingContext::TextControl(control).select_all(cx);
+                return Some(true);
+            }
+            let host = self.focus_handler().focused_area().element()
+                .and_then(|element| element.upcast::<Node>().editing_host_of());
+            if let Some(host) = host {
+                return Some(self.GetSelection(cx).is_some_and(|selection| {
+                    selection.SelectAllChildren(cx, &host).is_ok()
+                }));
+            }
+            EditingContext::Document(DomRoot::from_ref(self)).select_all(cx);
+            return Some(true);
+        }
+        if !self.focused_command_enabled(command)? {
+            return Some(false);
+        }
+        let context = self.focused_text_control()?;
+        let control = context.text_control_element();
+        if name == "inserttext" {
+            let text = value.str().replace("\r\n", "\n").replace('\r', "\n");
+            if control.text_input().mode() == Lines::Single {
+                control.insert_command_text(cx, text.replace('\n', " "), false);
+            } else {
+                for (index, line) in text.split('\n').enumerate() {
+                    if index != 0 {
+                        control.insert_command_text(cx, "\n".into(), true);
+                    }
+                    if !line.is_empty() || text.is_empty() {
+                        control.insert_command_text(cx, line.to_owned(), false);
+                    }
+                }
+            }
+            return Some(true);
+        }
+        let action = match name.as_str() {
+            "delete" => EditingAction::Backspace(EditingMotion::Grapheme),
+            "forwarddelete" => EditingAction::Delete,
+            "insertlinebreak" | "insertparagraph" => {
+                if control.text_input().mode() == Lines::Single {
+                    return Some(true);
+                }
+                EditingAction::InsertNewline
+            },
+            _ => return Some(false),
+        };
+        let reaction = control.text_input_mut().perform_editing_action(action);
+        if let KeyReaction::DispatchInput(data, kind) = reaction {
+            let kind = if name == "insertparagraph" { InputEventType::InsertParagraph } else { kind };
+            control.dispatch_command_input(cx, data, kind);
+        }
+        Some(true)
+    }
+
     pub(crate) fn editing_context(&self, no_gc: &NoGC, node: &Node) -> EditingContext {
         if let Ok(editing_context) = EditingContext::try_from(node) {
             return editing_context;
@@ -443,7 +525,7 @@ impl Document {
             ),
         };
 
-        self.exec_command_for_command_id(cx, command, argument)
+        self.exec_command_for_command_id(cx, command, argument, CommandSource::User)
     }
 
     fn handle_mousedown_event(
