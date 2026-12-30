@@ -192,6 +192,9 @@ impl ExtendableMessageEvent {
             ports,
         );
         Extendablemessageevent.upcast::<Event>().fire(cx, target);
+        Extendablemessageevent
+            .upcast::<ExtendableEvent>()
+            .wait_for_extensions(crate::dom::extendableevent::LifecycleEvent::Functional);
     }
 
     pub(crate) fn dispatch_error(cx: &mut JSContext, target: &EventTarget, scope: &GlobalScope) {
@@ -208,6 +211,9 @@ impl ExtendableMessageEvent {
             Vec::new(),
         );
         ExtendableMsgEvent.upcast::<Event>().fire(cx, target);
+        ExtendableMsgEvent
+            .upcast::<ExtendableEvent>()
+            .wait_for_extensions(crate::dom::extendableevent::LifecycleEvent::Functional);
     }
 }
 

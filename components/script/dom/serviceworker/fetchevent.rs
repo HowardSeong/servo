@@ -34,14 +34,27 @@ use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::{Promise, TracedPromise};
 use script_bindings::cell::DomRefCell;
 
-type Reply = GenericCallback<Result<Option<CustomResponse>, ()>>;
+type FetchResult = Result<Option<CustomResponse>, ()>;
+
+#[derive(Clone, MallocSizeOf)]
+struct Reply {
+    channel: GenericCallback<FetchResult>,
+    complete: crate::dom::serviceworkerglobalscope::ResponseCompletion,
+}
+
+impl Reply {
+    fn send(&self, result: FetchResult) {
+        let _ = self.channel.send(result);
+        self.complete.finish();
+    }
+}
 
 #[derive(JSTraceable, MallocSizeOf)]
 struct FetchRejected(#[no_trace] Reply);
 
 impl Callback for FetchRejected {
     fn callback(&self, _: &mut CurrentRealm, _: HandleValue) {
-        let _ = self.0.send(Err(()));
+        self.0.send(Err(()));
     }
 }
 
@@ -53,7 +66,7 @@ impl Callback for FetchFulfilled {
         let Ok(ConversionResult::Success(response)) =
             DomRoot::<Response>::from_jsval(cx, value, ())
         else {
-            let _ = self.0.send(Err(()));
+            self.0.send(Err(()));
             return;
         };
         if response.BodyUsed()
@@ -62,11 +75,11 @@ impl Callback for FetchFulfilled {
                 ResponseType::Basic | ResponseType::Default | ResponseType::Cors
             )
         {
-            let _ = self.0.send(Err(()));
+            self.0.send(Err(()));
             return;
         }
         let Ok(status) = StatusCode::from_u16(response.Status()) else {
-            let _ = self.0.send(Err(()));
+            self.0.send(Err(()));
             return;
         };
         let mut headers = response.Headers(cx).get_headers_list();
@@ -75,13 +88,12 @@ impl Callback for FetchFulfilled {
         let raw_status =
             net_traits::http_status::HttpStatus::new(status, response.StatusText().into());
         let Some(stream) = response.GetBody() else {
-            let _ = self
-                .0
+            self.0
                 .send(Ok(Some(CustomResponse::new(headers, raw_status, vec![]))));
             return;
         };
         let Ok(reader) = stream.acquire_default_reader(cx) else {
-            let _ = self.0.send(Err(()));
+            self.0.send(Err(()));
             return;
         };
         let success = self.0.clone();
@@ -89,14 +101,14 @@ impl Callback for FetchFulfilled {
         reader.read_all_bytes(
             cx,
             Rc::new(move |_, bytes| {
-                let _ = success.send(Ok(Some(CustomResponse::new(
+                success.send(Ok(Some(CustomResponse::new(
                     headers.clone(),
                     raw_status.clone(),
                     bytes,
                 ))));
             }),
             Rc::new(move |_, _| {
-                let _ = failure.send(Err(()));
+                failure.send(Err(()));
             }),
         );
     }
@@ -142,11 +154,20 @@ impl FetchEvent {
     ) {
         let mut realm = crate::realms::enter_auto_realm(cx, worker);
         let cx = &mut realm.current_realm();
+        // The response body can outlive both dispatch and waitUntil promises.
+        let reply = Reply {
+            channel: message.response_chan,
+            complete: worker.response_completion(),
+        };
         let request = Request::from_immutable_request(cx, worker.upcast(), *message.request);
         if let Some(bytes) = message.body
             && request.attach_worker_body(cx, &bytes).is_err()
         {
-            let _ = message.response_chan.send(Err(()));
+            reply.send(Err(()));
+            worker.lifecycle_settled(
+                crate::dom::extendableevent::LifecycleEvent::Functional,
+                true,
+            );
             return;
         }
         let (client, resulting) = match message.client {
@@ -162,14 +183,16 @@ impl FetchEvent {
         let base = event.upcast::<Event>();
         base.init_event(Atom::from("fetch"), false, true);
         let fallback = base.fire(cx, worker.upcast());
-        let reply = message.response_chan;
+        event
+            .event
+            .wait_for_extensions(crate::dom::extendableevent::LifecycleEvent::Functional);
         let Some(promise) = event
             .response
             .borrow()
             .as_ref()
             .map(|promise| promise.root(cx))
         else {
-            let _ = reply.send(if fallback { Ok(None) } else { Err(()) });
+            reply.send(if fallback { Ok(None) } else { Err(()) });
             return;
         };
         let handler = PromiseNativeHandler::new(

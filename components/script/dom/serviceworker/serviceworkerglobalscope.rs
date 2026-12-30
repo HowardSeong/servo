@@ -292,6 +292,21 @@ impl WorkerEventLoopMethods for ServiceWorkerGlobalScope {
     }
 }
 
+#[derive(Clone, MallocSizeOf)]
+pub(crate) struct ResponseCompletion {
+    sender: GenericSender<ServiceWorkerMsg>,
+    scope: ServoUrl,
+    id: ServiceWorkerId,
+}
+
+impl ResponseCompletion {
+    pub(crate) fn finish(&self) {
+        let _ = self
+            .sender
+            .send(ServiceWorkerMsg::EventSettled(self.scope.clone(), self.id));
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ScriptSnapshot {
     pub(crate) source: Arc<Vec<u8>>,
@@ -839,6 +854,9 @@ impl ServiceWorkerGlobalScope {
 
     pub(crate) fn lifecycle_settled(&self, event: LifecycleEvent, failed: bool) {
         let message = match event {
+            LifecycleEvent::Functional => {
+                ServiceWorkerMsg::EventSettled(self.scope_url(), self.worker_id)
+            },
             LifecycleEvent::Install => {
                 self.checked_imports.borrow_mut().clear();
                 self.imports_frozen.set(true);
@@ -854,6 +872,14 @@ impl ServiceWorkerGlobalScope {
             },
         };
         let _ = self.swmanager_sender.send(message);
+    }
+
+    pub(crate) fn response_completion(&self) -> ResponseCompletion {
+        ResponseCompletion {
+            sender: self.swmanager_sender.clone(),
+            scope: self.scope_url(),
+            id: self.worker_id,
+        }
     }
 
     pub(crate) fn event_loop_sender(&self) -> ScriptEventLoopSender {

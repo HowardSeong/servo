@@ -29,6 +29,7 @@ use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 pub(crate) enum LifecycleEvent {
     Install,
     Activate,
+    Functional,
 }
 
 #[derive(JSTraceable, MallocSizeOf)]

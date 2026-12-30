@@ -100,8 +100,9 @@ impl ServiceWorker {
     }
 
     /// Forward a DOM message to the running service worker scope.
-    fn forward_dom_message(&self, msg: DOMMessage) {
-        let _ = self.send_message(ServiceWorkerScriptMsg::ClientMessage(Box::new(msg)));
+    fn forward_dom_message(&self, msg: DOMMessage) -> bool {
+        self.send_message(ServiceWorkerScriptMsg::ClientMessage(Box::new(msg)))
+            .is_ok()
     }
 
     /// Send a message to the running service worker scope.
@@ -131,6 +132,7 @@ struct WorkerThread {
     context: ThreadSafeJSContext,
     closing: Arc<AtomicBool>,
     skip_waiting: bool,
+    pending_events: std::cell::Cell<usize>,
     source: Option<Arc<Vec<u8>>>,
     imports: Arc<Vec<storage_traits::worker_registry::ImportedScript>>,
 }
@@ -168,6 +170,12 @@ struct ServiceWorkerRegistration {
 }
 
 impl ServiceWorkerRegistration {
+    fn is_idle(&self, id: ServiceWorkerId) -> bool {
+        self.threads
+            .get(&id)
+            .is_none_or(|thread| thread.pending_events.get() == 0)
+    }
+
     fn worker_by_id(&self, id: ServiceWorkerId) -> Option<&ServiceWorker> {
         [
             self.active_worker.as_ref(),
@@ -207,6 +215,7 @@ impl ServiceWorkerRegistration {
                 context,
                 closing,
                 skip_waiting: false,
+                pending_events: Default::default(),
                 source: None,
                 imports: Arc::default(),
             },
@@ -522,11 +531,11 @@ impl ServiceWorkerManager {
         };
         self.wake(mediator.controller);
         if serviceworker_enabled()
-            && let Some(worker) = self
-                .registrations
-                .values()
-                .filter_map(|registration| registration.active_worker.as_ref())
-                .find(|worker| worker.id == mediator.controller)
+            && let Some((worker, thread)) = self.registrations.values().find_map(|registration| {
+                let worker = registration.active_worker.as_ref()?;
+                if worker.id != mediator.controller { return None; }
+                Some((worker, registration.threads.get(&worker.id)?))
+            })
             && worker.script_url.origin() == mediator.request.url.url().origin()
             // clients.claim() can dispatch controllerchange while an
             // activation extension still depends on a client request.
@@ -536,6 +545,9 @@ impl ServiceWorkerManager {
                 worker.send_message(ServiceWorkerScriptMsg::Response(mediator))
             {
                 let _ = request.response_chan.send(Err(()));
+            } else {
+                // Track waitUntil and response consumption independently.
+                thread.pending_events.set(thread.pending_events.get() + 2);
             }
             return true;
         }
@@ -564,6 +576,45 @@ impl ServiceWorkerManager {
                     }
                 }
             },
+            ServiceWorkerMsg::ClientExited => {
+                let scopes: Vec<_> = self
+                    .registrations
+                    .iter()
+                    .filter(|(_, registration)| registration.waiting_worker.is_some())
+                    .map(|(scope, _)| scope.clone())
+                    .collect();
+                for scope in scopes {
+                    self.try_activate_registration(scope);
+                }
+            },
+            ServiceWorkerMsg::EventSettled(scope, id) => {
+                if let Some(thread) = self
+                    .registrations
+                    .get(&scope)
+                    .and_then(|registration| registration.threads.get(&id))
+                {
+                    let remaining = thread.pending_events.get() - 1;
+                    thread.pending_events.set(remaining);
+                    if remaining == 0 {
+                        self.try_activate_registration(scope);
+                    }
+                }
+            },
+            ServiceWorkerMsg::NoControlledClients(scope, active, waiting) => {
+                // A new event, update or unregister may have raced the client query.
+                if let Some(registration) = self.registrations.get_mut(&scope)
+                    && registration.active_worker.as_ref().is_some_and(|worker| {
+                        worker.id == active && worker.state == ServiceWorkerState::Activated
+                    })
+                    && registration
+                        .waiting_worker
+                        .as_ref()
+                        .is_some_and(|worker| worker.id == waiting)
+                    && registration.is_idle(active)
+                {
+                    registration.activate(scope, self.constellation_sender.clone());
+                }
+            },
             ServiceWorkerMsg::SkipWaiting(scope, id) => {
                 if let Some(thread) = self
                     .registrations
@@ -581,8 +632,10 @@ impl ServiceWorkerManager {
                 if msg.origin == scope_url.origin()
                     && let Some(registration) = self.registrations.get(&scope_url)
                     && let Some(worker) = registration.worker_by_id(msg.target)
+                    && let Some(thread) = registration.threads.get(&msg.target)
+                    && worker.forward_dom_message(msg)
                 {
-                    worker.forward_dom_message(msg);
+                    thread.pending_events.set(thread.pending_events.get() + 1);
                 }
             },
             ServiceWorkerMsg::QueryClients(scope, id, include_uncontrolled, reply) => {
@@ -773,7 +826,6 @@ impl ServiceWorkerManager {
             // - The result of running Service Worker Has No Pending Events with registration’s active worker is true,
             // and no service worker client is using registration
             // or registration’s waiting worker’s skip waiting flag is set.
-            // Note: Has No Pending Events is not implemented yet,
             let skip = registration
                 .waiting_worker
                 .as_ref()
@@ -781,6 +833,36 @@ impl ServiceWorkerManager {
                 .is_some_and(|thread| thread.skip_waiting);
             if registration.active_worker.is_none() || skip {
                 registration.activate(url, self.constellation_sender.clone());
+                return;
+            }
+            let active = registration.active_worker.as_ref().unwrap().id;
+            if !registration.is_idle(active) {
+                return;
+            }
+            let waiting = registration.waiting_worker.as_ref().unwrap().id;
+            let sender = self.own_sender.clone();
+            let origin = url.origin();
+            if let Ok(reply) =
+                GenericCallback::<Vec<servo_constellation_traits::ServiceWorkerClient>>::new(
+                    move |result| {
+                        if matches!(result, Ok(clients) if clients.is_empty()) {
+                            let _ = sender.send(ServiceWorkerMsg::NoControlledClients(
+                                url.clone(),
+                                active,
+                                waiting,
+                            ));
+                        }
+                    },
+                )
+            {
+                let _ = self
+                    .constellation_sender
+                    .send(ServiceWorkerManagerMsg::QueryClients(
+                        origin,
+                        self.is_private,
+                        Some(active),
+                        reply,
+                    ));
             }
         }
     }

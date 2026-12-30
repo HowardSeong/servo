@@ -3604,6 +3604,12 @@ where
         };
 
         self.stop_waiting_for_pending_service_worker_state_update(&pipeline_id);
+        if let Some(manager) = self
+            .sw_managers
+            .get(&(pipeline.url.origin(), pipeline.event_loop.is_private()))
+        {
+            let _ = manager.send(ServiceWorkerMsg::ClientExited);
+        }
 
         // Let the embedding layer release resources it is holding on this pipeline's behalf.
         self.constellation_to_embedder_proxy

@@ -396,6 +396,9 @@ pub enum ServiceWorkerMsg {
     /// The initial script has been fetched, validated and evaluated.
     ScriptEvaluated(ServoUrl, ServiceWorkerId, Result<Option<Vec<u8>>, JobError>),
     SkipWaiting(ServoUrl, ServiceWorkerId),
+    ClientExited,
+    EventSettled(ServoUrl, ServiceWorkerId),
+    NoControlledClients(ServoUrl, ServiceWorkerId, ServiceWorkerId),
     InstallSettled(
         ServoUrl,
         ServiceWorkerId,
