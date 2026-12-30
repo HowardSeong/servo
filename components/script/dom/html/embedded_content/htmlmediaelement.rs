@@ -269,6 +269,9 @@ pub(crate) struct HTMLMediaElement {
     text_tracks_list: MutNullableDom<TextTrackList>,
     /// Time of last timeupdate notification.
     next_timeupdate_event: Cell<Instant>,
+    media_source: MutNullableDom<crate::dom::mediasource::MediaSource>,
+    #[no_trace]
+    media_segments: RefCell<BufferedDataSource>,
     /// Latest fetch request context.
     current_fetch_context: RefCell<Option<HTMLMediaElementFetchContext>>,
     /// Media controls id.
@@ -446,6 +449,8 @@ impl HTMLMediaElement {
             text_tracks_list: Default::default(),
             next_timeupdate_event: Cell::new(Instant::now() + Duration::from_millis(250)),
             current_fetch_context: RefCell::new(None),
+            media_source: Default::default(),
+            media_segments: RefCell::new(BufferedDataSource::new()),
             media_controls_id: DomRefCell::new(None),
             did_perform_automatic_track_selection: Default::default(),
             position_when_time_marches_on_ran: Default::default(),
@@ -1648,6 +1653,32 @@ impl HTMLMediaElement {
         // Step 5. Run the appropriate steps from the following list:
         match resource {
             Resource::Url(url) => {
+                if url.scheme() == "blob"
+                    && let Some(source) = self.global().resolve_media_url(url.as_str())
+                {
+                    if !source.attach(self) {
+                        self.resource_selection_algorithm_failure_steps(cx);
+                        return;
+                    }
+                    self.media_source.set(Some(&source));
+                    if let Some(player) = self.player.borrow().as_ref() {
+                        let player = player.lock().unwrap();
+                        let _ = player.set_download_buffering_enabled(false);
+                        let _ = player.set_seekable(false);
+                    }
+                    let target = Trusted::new(self);
+                    let generation = self.generation_id.get();
+                    self.global()
+                        .task_manager()
+                        .media_element_task_source()
+                        .queue(task!(media_source_attached: move |cx| {
+                            let element = target.root();
+                            if generation == element.generation_id.get() {
+                                element.delay_load_event(cx, false);
+                            }
+                        }));
+                    return;
+                }
                 // Step 5.remote.1. Optionally, run the following substeps. This is the expected
                 // behavior if the user agent intends to not attempt to fetch the resource until the
                 // user requests it explicitly (e.g. as a way to implement the preload attribute's
@@ -2378,6 +2409,11 @@ impl HTMLMediaElement {
     }
 
     fn reset_media_player(&self, no_gc: &NoGC) {
+        if let Some(source) = self.media_source.get() {
+            self.media_source.set(None);
+            self.media_segments.borrow_mut().reset();
+            source.detach();
+        }
         if self.player.borrow().is_none() {
             return;
         }
@@ -2528,6 +2564,17 @@ impl HTMLMediaElement {
             return;
         }
 
+        // Decoder EOS follows the last sample. Its PTS can precede the
+        // end of the sample by one frame, especially for remuxed audio.
+        if let Some(source) = self.media_source.get() {
+            let end = source.cutoff().unwrap_or_else(|| self.Duration());
+            if end.is_finite() {
+                self.current_playback_position.set(end);
+                self.official_playback_position.set(end);
+            } else if let Ok(duration) = Duration::try_from_secs_f64(self.current_playback_position.get()) {
+                self.playback_duration_changed(Some(duration));
+            }
+        }
         match self.direction_of_playback() {
             PlaybackDirection::Forwards => self.end_of_playback_in_forwards_direction(cx),
             PlaybackDirection::Backwards => self.end_of_playback_in_backwards_direction(),
@@ -2555,7 +2602,7 @@ impl HTMLMediaElement {
         }
     }
 
-    fn playback_metadata_updated(
+    pub(crate) fn playback_metadata_updated(
         &self,
         cx: &mut JSContext,
         metadata: &servo_media::player::metadata::Metadata,
@@ -2799,7 +2846,7 @@ impl HTMLMediaElement {
         );
     }
 
-    fn playback_duration_changed(&self, duration: Option<Duration>) {
+    pub(crate) fn playback_duration_changed(&self, duration: Option<Duration>) {
         let duration = duration.map_or(f64::INFINITY, |duration| duration.as_secs_f64());
 
         if self.duration.get() == duration {
@@ -2855,7 +2902,59 @@ impl HTMLMediaElement {
         }
     }
 
+    pub(crate) fn queue_media_segment(&self, bytes: Option<Vec<u8>>) -> Result<(), ()> {
+        let player = self.player.borrow();
+        let player = player.as_ref().ok_or(())?;
+        let mut queue = self.media_segments.borrow_mut();
+        match bytes {
+            Some(bytes) => {
+                for chunk in bytes.chunks(65536) {
+                    queue.add_buffer_to_queue(DataBuffer::Payload(chunk.to_vec()));
+                }
+            },
+            None => queue.add_buffer_to_queue(DataBuffer::EndOfStream),
+        }
+        queue.drain_into_player(player, true).or_else(|error| {
+            if error == PlayerError::EnoughData {
+                Ok(())
+            } else {
+                Err(())
+            }
+        })
+    }
+
+    pub(crate) fn media_segment_bytes(&self) -> usize {
+        self.media_segments
+            .borrow()
+            .buffers
+            .iter()
+            .map(|b| match b {
+                DataBuffer::Payload(bytes) => bytes.len(),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    pub(crate) fn media_source_error(&self, cx: &mut JSContext, network: bool) {
+        self.media_data_processing_fatal_steps(
+            cx,
+            if network {
+                MEDIA_ERR_NETWORK
+            } else {
+                MEDIA_ERR_DECODE
+            },
+        );
+    }
+
     fn playback_need_data(&self) {
+        if self.media_source.get().is_some() {
+            if let Some(player) = self.player.borrow().as_ref() {
+                let mut queue = self.media_segments.borrow_mut();
+                queue.set_locked(false);
+                let _ = queue.drain_into_player(player, true);
+            }
+            return;
+        }
         // The media engine signals that the source needs more data. If we already have a valid
         // fetch request, we do nothing. Otherwise, if we have no request and the previous request
         // was cancelled because we got an EnoughData event, we restart fetching where we left.
@@ -2894,6 +2993,10 @@ impl HTMLMediaElement {
     }
 
     fn playback_enough_data(&self) {
+        if self.media_source.get().is_some() {
+            self.media_segments.borrow().set_locked(true);
+            return;
+        }
         // The media engine signals that the source has enough data and asks us to stop pushing bytes
         // to avoid excessive buffer queueing, so we cancel the ongoing fetch request if we are able
         // to restart it from where we left. Otherwise, we continue the current fetch request,
@@ -2908,6 +3011,22 @@ impl HTMLMediaElement {
     fn playback_position_changed(&self, cx: &mut JSContext, position: f64) {
         // Abort the following steps of the current time update if seeking is in progress.
         if self.seeking.get() {
+            return;
+        }
+
+        if let Some(source) = self.media_source.get()
+            && let Some(end) = source.cutoff()
+            && position >= end
+        {
+            if self.current_playback_position.get() < end {
+                if let Some(player) = self.player.borrow().as_ref() {
+                    let _ = player.lock().unwrap().pause();
+                }
+                self.current_playback_position.set(end);
+                self.official_playback_position.set(end);
+                self.playback_duration_changed(Duration::try_from_secs_f64(end).ok());
+                self.playback_end(cx);
+            }
             return;
         }
 
@@ -3001,6 +3120,12 @@ impl HTMLMediaElement {
 
     fn seekable(&self) -> TimeRangesContainer {
         let mut seekable = TimeRangesContainer::default();
+        if let Some(source) = self.media_source.get()
+            && let Some((start, end)) = source.live_range()
+        {
+            let _ = seekable.add(start, end);
+            return seekable;
+        }
         if let Some(ref player) = *self.player.borrow() {
             let ranges = player.lock().unwrap().seekable();
             for range in ranges {
@@ -3624,7 +3749,14 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
         if let Some(ref player) = *self.player.borrow() {
             let ranges = player.lock().unwrap().buffered();
             for range in ranges {
-                let _ = buffered.add(range.start, range.end);
+                let end = self
+                    .media_source
+                    .get()
+                    .and_then(|source| source.cutoff())
+                    .map_or(range.end, |end| end.min(range.end));
+                if range.start < end {
+                    let _ = buffered.add(range.start, end);
+                }
             }
         }
         TimeRanges::new(cx, self.global().as_window(), buffered)
@@ -3943,6 +4075,14 @@ impl BufferedDataSource {
         &mut self,
         player: &Arc<Mutex<dyn Player>>,
     ) -> Result<(), PlayerError> {
+        self.drain_into_player(player, false)
+    }
+
+    fn drain_into_player(
+        &mut self,
+        player: &Arc<Mutex<dyn Player>>,
+        retain_on_backpressure: bool,
+    ) -> Result<(), PlayerError> {
         // Early out if any request for processing should be ignored.
         if self.locked.get() {
             return Ok(());
@@ -3951,7 +4091,17 @@ impl BufferedDataSource {
         while let Some(buffer) = self.buffers.pop_front() {
             match buffer {
                 DataBuffer::Payload(payload) => {
+                    // Network requests can resume from the previous offset. Appended
+                    // segments have no fetch URL, so retain the chunk until accepted.
+                    let retry = retain_on_backpressure.then(|| payload.clone());
                     if let Err(error) = player.lock().unwrap().push_data(payload) {
+                        if error == PlayerError::EnoughData
+                            && let Some(chunk) = retry
+                        {
+                            self.buffers.push_front(DataBuffer::Payload(chunk));
+                            self.set_locked(true);
+                            return Err(error);
+                        }
                         warn!("Could not push input data to player: {error:?}");
                         return Err(error);
                     }
@@ -4434,7 +4584,11 @@ impl HTMLMediaElementEventHandler {
                 element.playback_position_changed(cx, position)
             },
             PlayerEvent::SeekData(offset, seek_lock) => {
-                element.fetch_request(cx, Some(offset), Some(seek_lock))
+                if element.media_source.get().is_some() {
+                    seek_lock.unlock(false);
+                } else {
+                    element.fetch_request(cx, Some(offset), Some(seek_lock))
+                }
             },
             PlayerEvent::SeekDone(position) => element.playback_seek_done(cx, position),
             PlayerEvent::StateChanged(ref state) => element.playback_state_changed(cx, state),

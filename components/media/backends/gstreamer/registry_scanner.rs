@@ -112,6 +112,7 @@ impl GStreamerRegistryScanner {
                 self.supported_codecs.insert("vp9");
                 self.supported_codecs.insert("x-vp9");
                 self.supported_codecs.insert("vp9.0");
+                self.supported_codecs.insert("vp09.*");
             }
 
             if is_opus_supported {
@@ -143,6 +144,7 @@ impl GStreamerRegistryScanner {
         }
 
         if has_element_for_media_type(&audio_decoder_factories, "audio/x-flac") {
+            self.supported_codecs.insert("flac");
             self.supported_mime_types.insert("audio/flac");
             self.supported_mime_types.insert("audio/x-flac");
         }

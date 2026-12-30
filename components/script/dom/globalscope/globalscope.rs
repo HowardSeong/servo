@@ -187,6 +187,9 @@ pub(crate) struct GlobalScope {
     constellation_interest_counts: RefCell<FxHashMap<ConstellationInterest, usize>>,
 
     /// The blobs managed by this global, if any.
+    media_urls: DomRefCell<
+        HashMapTracedValues<String, Dom<crate::dom::mediasource::MediaSource>, FxBuildHasher>,
+    >,
     blob_state: DomRefCell<HashMapTracedValues<BlobId, BlobInfo, FxBuildHasher>>,
 
     /// <https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-registration-object-map>
@@ -452,6 +455,7 @@ impl GlobalScope {
             message_port_state: DomRefCell::new(MessagePortState::UnManaged),
             broadcast_channel_state: DomRefCell::new(BroadcastChannelState::UnManaged),
             constellation_interest_counts: Default::default(),
+            media_urls: Default::default(),
             blob_state: Default::default(),
             eventtarget: EventTarget::new_inherited(),
             registration_map: DomRefCell::new(HashMapTracedValues::new_fx()),
@@ -1635,6 +1639,28 @@ impl GlobalScope {
 
         // Note: the new BlobImpl is a clone, but with it's own BlobId.
         BlobImpl::new_from_bytes(bytes, type_string)
+    }
+
+    pub(crate) fn register_media_url(
+        &self,
+        url: String,
+        source: &crate::dom::mediasource::MediaSource,
+    ) {
+        self.media_urls
+            .borrow_mut()
+            .insert(url, Dom::from_ref(source));
+    }
+    pub(crate) fn resolve_media_url(
+        &self,
+        url: &str,
+    ) -> Option<DomRoot<crate::dom::mediasource::MediaSource>> {
+        self.media_urls
+            .borrow()
+            .get(url)
+            .map(|s| DomRoot::from_ref(&**s))
+    }
+    pub(crate) fn revoke_media_url(&self, url: &str) -> bool {
+        self.media_urls.borrow_mut().remove(url).is_some()
     }
 
     fn track_blob_info(&self, blob_info: BlobInfo, blob_id: BlobId) {

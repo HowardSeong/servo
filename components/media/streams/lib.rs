@@ -50,3 +50,11 @@ pub enum MediaStreamType {
     Video,
     Audio,
 }
+
+/// Interleave independently delivered encoded tracks for a single demuxing player.
+pub trait SegmentMuxer: Send {
+    fn push(&self, audio: bool, payload: Vec<u8>) -> Result<(), ()>;
+    fn finish(&self) -> Result<(), ()>;
+    fn pull(&self) -> Result<Option<Vec<u8>>, ()>;
+    fn ended(&self) -> bool;
+}

@@ -13,6 +13,7 @@ mod media_stream_source;
 pub mod player;
 mod recorder;
 mod registry_scanner;
+mod segment_muxer;
 mod render;
 mod source;
 pub mod webrtc;
@@ -198,6 +199,13 @@ impl GStreamerBackend {
 }
 
 impl Backend for GStreamerBackend {
+    fn segment_muxer(
+        &self,
+        audio_mp4: bool,
+        video_mp4: bool,
+    ) -> Option<Box<dyn servo_media_streams::SegmentMuxer>> {
+        segment_muxer::SegmentMuxer::new(audio_mp4, video_mp4)
+    }
     fn supports_matroska_recording(&self) -> bool {
         gstreamer::ElementFactory::find("matroskamux").is_some()
     }

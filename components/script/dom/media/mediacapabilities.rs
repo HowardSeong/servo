@@ -4,9 +4,10 @@
 
 use crate::dom::RootedPromise;
 use crate::dom::bindings::codegen::Bindings::MediaCapabilitiesBinding::{
-    MediaCapabilitiesDecodingInfo, MediaCapabilitiesEncodingInfo, MediaCapabilitiesInfo,
-    MediaCapabilitiesMethods, MediaConfiguration, MediaDecodingConfiguration, MediaDecodingType,
-    MediaEncodingConfiguration, MediaEncodingType,
+    ColorGamut, MediaCapabilitiesDecodingInfo, MediaCapabilitiesEncodingInfo,
+    MediaCapabilitiesInfo, MediaCapabilitiesMethods, MediaConfiguration,
+    MediaDecodingConfiguration, MediaDecodingType, MediaEncodingConfiguration, MediaEncodingType,
+    TransferFunction,
 };
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::root::DomRoot;
@@ -80,10 +81,17 @@ impl MediaCapabilities {
         let audio = config.audio.as_ref().is_none_or(|a| {
             check(&a.contentType.to_string()) && !a.spatialRendering.unwrap_or(false)
         });
-        let video = config
-            .video
-            .as_ref()
-            .is_none_or(|v| v.width > 0 && v.height > 0 && check(&v.contentType.to_string()));
+        let video = config.video.as_ref().is_none_or(|v| {
+            // The current compositor only guarantees SDR sRGB output. Decoder
+            // availability alone cannot establish HDR or wide gamut support.
+            v.width > 0
+                && v.height > 0
+                && v.hdrMetadataType.is_none()
+                && v.colorGamut.is_none_or(|gamut| gamut == ColorGamut::Srgb)
+                && v.transferFunction
+                    .is_none_or(|transfer| transfer == TransferFunction::Srgb)
+                && check(&v.contentType.to_string())
+        });
         let supported = audio && video;
         // The backend exposes codec support but no measured throughput or
         // hardware power data. Do not promise acceleration or smooth playback.
@@ -147,10 +155,17 @@ impl MediaCapabilitiesMethods<crate::DomTypeHolder> for MediaCapabilities {
             );
             return promise;
         }
-        let file = configuration.type_ == MediaDecodingType::File
-            && configuration.keySystemConfiguration.is_none();
         let parent = Self::query(&configuration.parent, |mime| {
-            file && ServoMedia::get().can_play_type(mime) != SupportsMediaType::No
+            configuration.keySystemConfiguration.is_none()
+                && match configuration.type_ {
+                    MediaDecodingType::File => {
+                        ServoMedia::get().can_play_type(mime) != SupportsMediaType::No
+                    },
+                    MediaDecodingType::Media_source => {
+                        super::mediasource::MediaSource::supported(mime)
+                    },
+                    MediaDecodingType::Webrtc => false,
+                }
         });
         let result = RootedTraceableBox::new(MediaCapabilitiesDecodingInfo {
             parent,

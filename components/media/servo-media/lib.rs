@@ -53,6 +53,13 @@ pub trait Backend: Send + Sync {
         audio_renderer: Option<Arc<Mutex<dyn AudioRenderer>>>,
         gl_context: Box<dyn PlayerGLContext>,
     ) -> Arc<Mutex<dyn Player>>;
+    fn segment_muxer(
+        &self,
+        _audio_mp4: bool,
+        _video_mp4: bool,
+    ) -> Option<Box<dyn streams::SegmentMuxer>> {
+        None
+    }
     fn supports_matroska_recording(&self) -> bool {
         false
     }
