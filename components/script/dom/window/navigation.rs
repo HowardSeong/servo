@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
 use crate::dom::bindings::codegen::Bindings::HistoryBinding::HistoryMethods;
 use crate::dom::bindings::codegen::Bindings::NavigateEventBinding::NavigateEventMethods;
 use crate::dom::bindings::codegen::Bindings::NavigationBinding::{
@@ -55,6 +56,8 @@ pub(crate) struct Navigation {
     entries: DomRefCell<Vec<Dom<NavigationHistoryEntry>>>,
     current: Cell<usize>,
     transition: MutNullableDom<NavigationTransition>,
+    ongoing: MutNullableDom<NavigateEvent>,
+    ongoing_finished: DomRefCell<Option<TracedPromise>>,
     pending: DomRefCell<
         Vec<(
             Dom<NavigationHistoryEntry>,
@@ -77,6 +80,8 @@ impl Navigation {
                 entries: DomRefCell::new(vec![Dom::from_ref(&*first)]),
                 current: Cell::new(0),
                 transition: MutNullableDom::new(None),
+                ongoing: MutNullableDom::new(None),
+                ongoing_finished: DomRefCell::new(None),
                 pending: DomRefCell::new(Vec::new()),
                 fragment_state: DomRefCell::new(None),
             }),
@@ -243,6 +248,7 @@ impl NavigationMethods<crate::DomTypeHolder> for Navigation {
             NavigationType::Push
         };
         let pair = self.result_pair(cx);
+        let mut current_event = None;
         if self.enabled() {
             let destination = NavigationDestination::new(
                 cx,
@@ -261,10 +267,22 @@ impl NavigationMethods<crate::DomTypeHolder> for Navigation {
                 History::can_have_url_rewritten(&document.url(), &url),
                 options.parent.info.as_handle_value(),
             );
-            if !event.upcast::<Event>().fire(cx, &self.target) {
+            // Aborting may itself trigger a navigation from an abort listener.
+            while self.ongoing.get().is_some() {
+                self.interrupt(cx);
+            }
+            self.ongoing.set(Some(&event));
+            current_event = Some(event.clone());
+            if !event.upcast::<Event>().fire(cx, &self.target)
+                || self.ongoing.get().as_deref() != Some(&*event)
+            {
+                if self.ongoing.get().as_deref() == Some(&*event) {
+                    self.interrupt(cx);
+                }
                 self.reject(cx, &pair, Error::Abort(None));
                 return pair;
             }
+            *self.ongoing_finished.borrow_mut() = Some(pair.finished.clone());
             if event.intercepted() {
                 let Some(from) = self.GetCurrentEntry() else {
                     self.reject(cx, &pair, Error::InvalidState(None));
@@ -303,8 +321,18 @@ impl NavigationMethods<crate::DomTypeHolder> for Navigation {
             self.reject(cx, &pair, error);
         } else if same && let Some(entry) = self.GetCurrentEntry() {
             pair.committed.resolve_native(cx, &entry);
-            self.target.fire_event(cx, Atom::from("navigatesuccess"));
-            pair.finished.resolve_native(cx, &entry);
+            if let Some(event) = current_event {
+                let callback = Box::new(FinishNavigation {
+                    navigation: Dom::from_ref(self),
+                    event: Dom::from_ref(&*event),
+                    entry: Dom::from_ref(&*entry),
+                    finished: pair.finished.clone(),
+                });
+                let handler = PromiseNativeHandler::new(cx, &global, Some(callback), None);
+                let promise = Promise::new_resolved(cx, &global, ());
+                let mut realm = crate::realms::enter_auto_realm(cx, &*global);
+                promise.append_native_handler(&mut realm.current_realm(), &handler);
+            }
         }
         pair
     }
@@ -508,6 +536,8 @@ impl Callback for NavigationSettlement {
                 .reject_error(cx, Error::Abort(None));
             return;
         }
+        navigation.ongoing.set(None);
+        navigation.ongoing_finished.borrow_mut().take();
         if self.rejected {
             let event = ErrorEvent::new(
                 cx,
@@ -632,5 +662,72 @@ impl Navigation {
         } else {
             self.target.fire_event(cx, Atom::from("navigatesuccess"));
         }
+    }
+}
+
+#[derive(JSTraceable, MallocSizeOf)]
+struct FinishNavigation {
+    navigation: Dom<Navigation>,
+    event: Dom<NavigateEvent>,
+    entry: Dom<NavigationHistoryEntry>,
+    finished: TracedPromise,
+}
+
+impl Callback for FinishNavigation {
+    fn callback(&self, cx: &mut CurrentRealm, _: HandleValue) {
+        if self.navigation.ongoing.get().as_deref() != Some(&*self.event) {
+            return;
+        }
+        self.navigation.ongoing.set(None);
+        self.navigation.ongoing_finished.borrow_mut().take();
+        self.navigation
+            .target
+            .fire_event(cx, Atom::from("navigatesuccess"));
+        self.finished.resolve_native(cx, &*self.entry);
+    }
+}
+
+impl Navigation {
+    /// A new request can interrupt dispatch or the interval between commit and finish.
+    fn interrupt(&self, cx: &mut JSContext) {
+        let Some(event) = self.ongoing.get() else {
+            return;
+        };
+        self.ongoing.set(None);
+        let finished = self
+            .ongoing_finished
+            .borrow_mut()
+            .take()
+            .map(|p| p.root(cx));
+        let transition = self.GetTransition();
+        self.transition.set(None);
+        if event.upcast::<Event>().dispatching() {
+            event.upcast::<Event>().PreventDefault();
+        }
+        let global = self.global();
+        let mut realm = crate::realms::enter_auto_realm(cx, &*global);
+        let cx = &mut realm.current_realm();
+        rooted!(&in(cx) let mut reason=UndefinedValue());
+        Error::Abort(None).to_jsval(cx, &global, reason.handle_mut());
+        if let Some(finished) = finished {
+            finished.reject(cx, reason.handle());
+        }
+        if let Some(transition) = transition {
+            transition.Finished(cx).reject(cx, reason.handle());
+        }
+        event.Signal().signal_abort(cx, reason.handle());
+        let error_event = ErrorEvent::new(
+            cx,
+            &global,
+            Atom::from("navigateerror"),
+            false.into(),
+            false.into(),
+            DOMString::from("Navigation aborted"),
+            DOMString::new(),
+            0,
+            0,
+            reason.handle(),
+        );
+        error_event.upcast::<Event>().fire(cx, &self.target);
     }
 }
