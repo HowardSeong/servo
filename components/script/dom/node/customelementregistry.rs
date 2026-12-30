@@ -26,9 +26,9 @@ use script_bindings::domstring::TracedDOMString;
 use script_bindings::js::JS_GetProperty;
 use script_bindings::reflector::{DomObject, Reflector, reflect_dom_object_with_proto};
 use script_bindings::settings_stack::{run_a_callback, run_a_script};
-use style::attr::AttrValue;
 
 use crate::DomTypeHolder;
+use crate::dom::attr::ParsedAttributeValue;
 use crate::dom::bindings::callback::{ExceptionHandling, RootedCallback, TracedCallback};
 use crate::dom::bindings::codegen::Bindings::CustomElementRegistryBinding::{
     CustomElementConstructor, CustomElementRegistryMethods, ElementDefinitionOptions,
@@ -49,6 +49,7 @@ use crate::dom::bindings::trace::HashMapTracedValues;
 use crate::dom::document::Document;
 use crate::dom::domexception::{DOMErrorName, DOMException};
 use crate::dom::element::Element;
+use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlformelement::{FormControl, HTMLFormElement};
@@ -1050,7 +1051,7 @@ pub(crate) fn upgrade_element(
         custom_element_reaction_stack.enqueue_callback_reaction(
             cx,
             element,
-            CallbackReaction::AttributeChanged(local_name, None, Some(&*attr.value()), namespace),
+            CallbackReaction::AttributeChanged(local_name, None, Some(attr), namespace),
             Some(definition.clone()),
         );
     }
@@ -1272,8 +1273,8 @@ pub(crate) enum CallbackReaction<'a> {
     Adopted(DomRoot<Document>, DomRoot<Document>),
     AttributeChanged(
         LocalName,
-        Option<&'a AttrValue>,
-        Option<&'a AttrValue>,
+        Option<&'a ParsedAttributeValue>,
+        Option<AttrRef<'a>>,
         Namespace,
     ),
     FormAssociated(Option<DomRoot<HTMLFormElement>>),
@@ -1411,12 +1412,12 @@ impl CustomElementReactionStack {
 
                 rooted!(&in(cx) let mut old_value = NullValue());
                 if let Some(old_val) = old_val {
-                    old_val.to_jsval(cx, old_value.handle_mut());
+                    old_val.to_dom_string().to_jsval(cx, old_value.handle_mut());
                 }
 
                 rooted!(&in(cx) let mut value = NullValue());
                 if let Some(val) = val {
-                    val.to_jsval(cx, value.handle_mut());
+                    val.to_dom_string().to_jsval(cx, value.handle_mut());
                 }
 
                 rooted!(&in(cx) let mut namespace_value = NullValue());

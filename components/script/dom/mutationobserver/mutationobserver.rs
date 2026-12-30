@@ -12,8 +12,8 @@ use rustc_hash::FxHashMap;
 use script_bindings::callback::{OwnerWindow, RootedCallback, TracedCallback};
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
-use style::attr::AttrValue;
 
+use crate::dom::attr::ParsedAttributeValue;
 use crate::dom::bindings::codegen::Bindings::MutationObserverBinding::MutationObserver_Binding::MutationObserverMethods;
 use crate::dom::bindings::codegen::Bindings::MutationObserverBinding::{
     MutationCallback, MutationObserverInit,
@@ -43,7 +43,7 @@ pub(crate) enum Mutation<'a> {
     Attribute {
         name: LocalName,
         namespace: Namespace,
-        old_value: Option<&'a AttrValue>,
+        old_value: Option<&'a ParsedAttributeValue>,
     },
     CharacterData {
         old_value: atomic_refcell::AtomicRef<'a, String>,
@@ -229,10 +229,8 @@ impl MutationObserver {
                         // 3.2.2 If interestedObservers[mo] does not exist, then set interestedObservers[mo] to null.
                         if registered.options.attribute_old_value {
                             // 3.2.3 ... type is "attributes" and options["attributeOldValue"] is true ...
-                            interested_observers.insert(
-                                mo,
-                                old_value.map(|attr_value| DOMString::from(&**attr_value)),
-                            );
+                            interested_observers
+                                .insert(mo, old_value.map(ParsedAttributeValue::to_dom_string));
                         } else {
                             // 3.2.2 If interestedObservers[mo] does not exist, then set interestedObservers[mo] to null.
                             interested_observers.entry(mo).or_insert(None);

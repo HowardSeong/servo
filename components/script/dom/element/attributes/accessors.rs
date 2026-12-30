@@ -10,6 +10,7 @@ use servo_arc::Arc as ServoArc;
 use style::attr::AttrValue;
 use stylo_atoms::Atom;
 
+use crate::dom::attr::ParsedAttributeValue;
 use crate::dom::bindings::codegen::UnionTypes::{TrustedHTMLOrString, TrustedScriptURLOrUSVString};
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::element::Element;
@@ -158,7 +159,11 @@ impl Element {
         local_name: &LocalName,
         value: DOMString,
     ) {
-        self.set_attribute(cx, local_name, AttrValue::from_atomic(value.into()));
+        self.set_parsed_attribute(
+            cx,
+            local_name,
+            ParsedAttributeValue::parse(value, |value| AttrValue::from_atomic(value.into())),
+        );
     }
 
     pub(crate) fn set_bool_attribute(
@@ -217,8 +222,7 @@ impl Element {
     }
 
     pub(crate) fn get_string_attribute(&self, local_name: &LocalName) -> DOMString {
-        self.get_attribute_string_value(local_name)
-            .map(|value| value.into())
+        self.with_attribute(&ns!(), local_name, |attr| attr.to_dom_string())
             .unwrap_or_default()
     }
 
@@ -228,7 +232,11 @@ impl Element {
         local_name: &LocalName,
         value: DOMString,
     ) {
-        self.set_attribute(cx, local_name, String::from(value).into());
+        self.set_parsed_attribute(
+            cx,
+            local_name,
+            ParsedAttributeValue::parse(value, |value| String::from(value).into()),
+        );
     }
 
     /// Used for string attribute reflections where absence of the attribute returns `null`,
@@ -237,8 +245,7 @@ impl Element {
         &self,
         local_name: &LocalName,
     ) -> Option<DOMString> {
-        self.get_attribute_string_value(local_name)
-            .map(DOMString::from)
+        self.with_attribute(&ns!(), local_name, |attr| attr.to_dom_string())
     }
 
     /// Used for string attribute reflections where setting `null`/`undefined` removes the
@@ -383,7 +390,10 @@ impl Element {
         target_element.attrs().reserve_exact(attribute_count);
         for attr in self.attrs().borrow().iter() {
             // Step 2.5.1. Let copyAttribute be the result of cloning a single node given attribute, document, and null.
-            let new_value = self.compute_attribute_value_with_style_fast_path(attr);
+            let new_value = ParsedAttributeValue {
+                parsed: self.compute_attribute_value_with_style_fast_path(attr),
+                unpaired: attr.as_attr().and_then(|node| node.unpaired_code_units()),
+            };
             // Step 2.5.2. Append copyAttribute to copy.
             target_element.push_new_attribute(
                 cx,

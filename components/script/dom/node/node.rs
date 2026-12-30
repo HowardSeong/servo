@@ -3489,7 +3489,7 @@ impl Node {
                     cx,
                     &document,
                     attr.local_name().clone(),
-                    attr.value().clone(),
+                    attr.cloned_value(),
                     attr.name().clone(),
                     attr.namespace().clone(),
                     attr.prefix().cloned(),

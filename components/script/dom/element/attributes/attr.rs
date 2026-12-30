@@ -23,6 +23,39 @@ use crate::dom::element::Element;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::trustedtypes::trustedtypepolicyfactory::TrustedTypePolicyFactory;
 
+/// Stylo consumes a scalar string. Keep the original Web IDL code units
+/// for DOM access only when the scalar representation is lossy.
+#[derive(Clone, malloc_size_of_derive::MallocSizeOf)]
+pub(crate) struct ParsedAttributeValue {
+    pub(crate) parsed: AttrValue,
+    pub(crate) unpaired: Option<Box<[u16]>>,
+}
+
+impl ParsedAttributeValue {
+    pub(crate) fn to_dom_string(&self) -> DOMString {
+        match &self.unpaired {
+            Some(units) => DOMString::from_code_units(units),
+            None => DOMString::from(&*self.parsed),
+        }
+    }
+
+    pub(crate) fn parse(value: DOMString, parse: impl FnOnce(DOMString) -> AttrValue) -> Self {
+        Self {
+            unpaired: value.unpaired_code_units(),
+            parsed: parse(value),
+        }
+    }
+}
+
+impl From<AttrValue> for ParsedAttributeValue {
+    fn from(parsed: AttrValue) -> Self {
+        Self {
+            parsed,
+            unpaired: None,
+        }
+    }
+}
+
 // https://dom.spec.whatwg.org/#interface-attr
 #[dom_struct]
 pub(crate) struct Attr {
@@ -30,7 +63,7 @@ pub(crate) struct Attr {
     #[no_trace]
     identifier: AttrIdentifier,
     #[no_trace]
-    value: DomRefCell<AttrValue>,
+    value: DomRefCell<ParsedAttributeValue>,
 
     /// the element that owns this attribute.
     owner: MutNullableDom<Element>,
@@ -40,7 +73,7 @@ impl Attr {
     fn new_inherited(
         document: &Document,
         local_name: LocalName,
-        value: AttrValue,
+        value: ParsedAttributeValue,
         name: LocalName,
         namespace: Namespace,
         prefix: Option<Prefix>,
@@ -63,7 +96,7 @@ impl Attr {
         cx: &mut js::context::JSContext,
         document: &Document,
         local_name: LocalName,
-        value: AttrValue,
+        value: impl Into<ParsedAttributeValue>,
         name: LocalName,
         namespace: Namespace,
         prefix: Option<Prefix>,
@@ -72,7 +105,13 @@ impl Attr {
         Node::reflect_node(
             cx,
             Box::new(Attr::new_inherited(
-                document, local_name, value, name, namespace, prefix, owner,
+                document,
+                local_name,
+                value.into(),
+                name,
+                namespace,
+                prefix,
+                owner,
             )),
             document,
         )
@@ -102,8 +141,7 @@ impl AttrMethods<crate::DomTypeHolder> for Attr {
 
     /// <https://dom.spec.whatwg.org/#dom-attr-value>
     fn Value(&self) -> DOMString {
-        // FIXME(ajeffrey): convert directly from AttrValue to DOMString
-        DOMString::from(&**self.value())
+        self.value.borrow().to_dom_string()
     }
 
     /// <https://dom.spec.whatwg.org/#set-an-existing-attribute-value>
@@ -125,7 +163,9 @@ impl AttrMethods<crate::DomTypeHolder> for Attr {
             )?;
             if let Some(owner) = self.owner() {
                 // Step 2.4. Change attribute to verifiedValue.
-                let value = owner.parse_attribute(self.namespace(), self.local_name(), value);
+                let value = ParsedAttributeValue::parse(value, |value| {
+                    owner.parse_attribute(self.namespace(), self.local_name(), value)
+                });
                 owner.change_attribute(cx, self, value);
             } else {
                 // Step 2.3. If attribute’s element is null, then set attribute’s value to verifiedValue, and return.
@@ -170,8 +210,16 @@ impl AttrMethods<crate::DomTypeHolder> for Attr {
 
 impl Attr {
     /// Used to replace the attribute's value without triggering mutation events
-    pub(crate) fn replace_value(&self, value: AttrValue) -> AttrValue {
+    pub(crate) fn replace_value(&self, value: ParsedAttributeValue) -> ParsedAttributeValue {
         mem::replace(&mut *self.value.borrow_mut(), value)
+    }
+
+    pub(crate) fn unpaired_code_units(&self) -> Option<Box<[u16]>> {
+        self.value.borrow().unpaired.clone()
+    }
+
+    pub(crate) fn cloned_value(&self) -> ParsedAttributeValue {
+        self.value.borrow().clone()
     }
 
     pub(crate) fn identifier(&self) -> &AttrIdentifier {
@@ -179,11 +227,12 @@ impl Attr {
     }
 
     pub(crate) fn value(&self) -> Ref<'_, AttrValue> {
-        self.value.borrow()
+        Ref::map(self.value.borrow(), |value| &value.parsed)
     }
 
     fn set_value(&self, value: DOMString) {
-        *self.value.borrow_mut() = AttrValue::String(value.into());
+        *self.value.borrow_mut() =
+            ParsedAttributeValue::parse(value, |value| AttrValue::String(value.into()));
     }
 
     pub(crate) fn local_name(&self) -> &LocalName {
@@ -225,7 +274,7 @@ impl Attr {
 impl<'dom> LayoutDom<'dom, Attr> {
     #[inline]
     pub(crate) fn value(self) -> &'dom AttrValue {
-        unsafe { self.unsafe_get().value.borrow_for_layout() }
+        unsafe { &self.unsafe_get().value.borrow_for_layout().parsed }
     }
 
     #[inline]

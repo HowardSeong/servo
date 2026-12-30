@@ -360,21 +360,11 @@ impl std::fmt::Debug for DOMStringType {
 /// what to do with values being passed from JavaScript to Rust that contain
 /// unpaired surrogates.
 ///
-/// The hypothesis is that it does not matter much how exactly those values are
-/// transformed, because  passing unpaired surrogates into the DOM is very rare.
-/// Instead Servo will replace the unpaired surrogate by a U+FFFD replacement
-/// character.
+/// Keep the original code units for ill-formed UTF-16 alongside a scalar
+/// view for consumers that require Rust strings. Converting to an owned
+/// Rust String or editing that view discards the original units.
 ///
-/// Currently, the lack of crash reports about this issue provides some
-/// evidence to support the hypothesis. This evidence will hopefully be used to
-/// convince other browser vendors that it would be safe to replace unpaired
-/// surrogates at the boundary between JavaScript and native code. (This would
-/// unify the `DOMString` and `USVString` types, both in the WebIDL standard
-/// and in Servo.)
-///
-/// Note: the above appears refuted by the needs of `dom/encoding`.
-///
-/// This string class will keep either the Reference to the mozjs object alive
+////// This string class will keep either the Reference to the mozjs object alive
 /// or will have an internal rust string.
 /// We currently default to doing most of the string operation on the rust side.
 /// You should use `str()` to get the Rust string (represented by a `StringView`
@@ -468,7 +458,6 @@ impl DOMString {
         // Step 2: Let x be ? ToString(V).
         // Step 3: Return the IDL DOMString value that represents the same sequence of
         // code units as the one the JavaScript String value x represents.
-        // Note: this implementation does not preserve the same sequence of code units.
         rooted!(&in(cx) let string_ptr = unsafe { js::rust::ToString(cx, value) });
         unsafe { DOMString::from_raw_js_string(cx, *string_ptr) }
     }
@@ -493,10 +482,17 @@ impl DOMString {
                 let h = Heap::boxed(string_ptr);
                 DOMStringType::JSString(h)
             } else {
-                // We need to convert the string anyway as it is not just latin1
-                DOMStringType::Rust(unsafe {
-                    jsstr_to_string(cx, NonNull::new(string_ptr).unwrap())
-                })
+                let mut length = 0;
+                // SAFETY: the caller keeps the JS string alive. No GC can run
+                // while from_code_units copies the data into Rust storage.
+                let chars =
+                    unsafe { JS_GetTwoByteStringCharsAndLength(cx, string_ptr, &mut length) };
+                if chars.is_null() {
+                    return Err(DOMStringErrorType::JSConversionError);
+                }
+                return Ok(Self::from_code_units(unsafe {
+                    slice::from_raw_parts(chars, length)
+                }));
             };
             Ok(TracedDOMString(RefCell::new(inner)).root())
         }
@@ -592,6 +588,14 @@ impl TracedDOMString {
     fn ensure_rust_string(&self) -> RefMut<'_, String> {
         let inner = self.0.borrow_mut();
         RefMut::map(inner, |inner| inner.ensure_rust_string())
+    }
+
+    /// Original units only when the Rust view cannot represent the value.
+    pub fn unpaired_code_units(&self) -> Option<Box<[u16]>> {
+        match &*self.0.borrow() {
+            DOMStringType::Unpaired(value) => Some(value.1.clone().into_boxed_slice()),
+            _ => None,
+        }
     }
 
     /// Debug the current  state of the string without modifying it.
@@ -824,6 +828,12 @@ impl TracedDOMString {
     pub fn strip_newlines(&mut self) {
         // > To strip newlines from a string, remove any U+000A LF and U+000D CR code
         // > points from the string.
+        if let Some(units) = self.unpaired_code_units() {
+            let mut units = units.into_vec();
+            units.retain(|unit| !matches!(*unit, 10 | 13));
+            *self = DOMString::from_code_units(&units).traced();
+            return;
+        }
         self.0
             .borrow_mut()
             .ensure_rust_string()
