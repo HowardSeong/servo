@@ -54,7 +54,8 @@ pub(crate) fn Platform() -> DOMString {
 #[expect(non_snake_case)]
 #[cfg(target_os = "macos")]
 pub(crate) fn Platform() -> DOMString {
-    DOMString::from_static("Mac")
+    // Legacy web platform identifier, including on Apple silicon.
+    DOMString::from_static("MacIntel")
 }
 
 #[expect(non_snake_case)]
@@ -69,8 +70,9 @@ pub(crate) fn UserAgent(user_agent: &str) -> DOMString {
 }
 
 #[expect(non_snake_case)]
-pub(crate) fn AppVersion() -> DOMString {
-    DOMString::from_static("4.0")
+pub(crate) fn AppVersion(user_agent: &str) -> DOMString {
+    // Keep platform detection in legacy applications consistent with the configured UA.
+    DOMString::from(user_agent.strip_prefix("Mozilla/").unwrap_or(user_agent))
 }
 
 #[expect(non_snake_case)]
