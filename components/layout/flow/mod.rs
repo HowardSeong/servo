@@ -2775,6 +2775,16 @@ impl IndependentFormattingContext {
         }
 
         let get_content_size = || {
+            // Shrink-to-fit uses the parent's inline axis. For a vertical
+            // grid its extent comes from rows, not the cached column sizes.
+            if style.writing_mode.is_vertical() &&
+                !container_writing_mode.is_vertical() &&
+                !tentative_block_size.is_definite() &&
+                let Some(grid) = self.grid_container() &&
+                crate::container_queries::size_containment(style).is_empty()
+            {
+                return grid.grid_intrinsic_sizes(layout_context, None, LogicalAxis::Block).sizes;
+            }
             let constraint_space = if has_quirky_block_size {
                 ConstraintSpace::new_quirky(
                     tentative_block_size,

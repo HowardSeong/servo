@@ -189,23 +189,33 @@ impl TaffyContainerContext<'_> {
         let project_children = self.style.writing_mode.is_bidi_ltr();
         // Taffy groups first baselines. Last baselines also need row
         // membership when all of the items are independent boxes.
-        let last_baselines = input.run_mode == RunMode::PerformLayout &&
-            grid.children.iter().any(|node| {
-                super::contributions::baseline_alignment(self.style, &node.borrow().style)
-                    == AlignFlags::LAST_BASELINE
-            });
-        // Column baseline groups affect intrinsic widths as well as the final
-        // placement. Check explicit self-alignment during the subgrid scan.
+        let check_last = input.run_mode == RunMode::PerformLayout;
+        let mut last_baselines = false;
         let mut column_baselines = project_children &&
             self.style.get_position().justify_items.computed.0.0.value() == AlignFlags::BASELINE;
-        if !inherits_tracks && !last_baselines && !column_baselines &&
-            (!project_children || !grid.children.iter().any(|node| {
-                let child = node.borrow();
+        let mut needs_placement = inherits_tracks || column_baselines;
+        // Inspect each child once. A last-baseline row takes precedence over
+        // independent column groups, even when encountered later in the grid.
+        for node in &grid.children {
+            if needs_placement && !check_last {
+                break;
+            }
+            let child = node.borrow();
+            if check_last &&
+                super::contributions::baseline_alignment(self.style, &child.style)
+                    == AlignFlags::LAST_BASELINE
+            {
+                last_baselines = true;
+                needs_placement = true;
+                break;
+            }
+            if project_children && !needs_placement {
                 column_baselines =
                     child.style.get_position().justify_self.0.value() == AlignFlags::BASELINE;
-                column_baselines || Subgrid::applies(&child.style)
-            }))
-        {
+                needs_placement = column_baselines || Subgrid::applies(&child.style);
+            }
+        }
+        if !needs_placement {
             return;
         }
         let Some(parent) = self.placement_pass(grid, self.subgrid, input) else {
@@ -881,7 +891,11 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                     // TODO: pass min- and max- size
                     let result = if let Some((grid, measurement)) = provisional {
                         *measurement.inline_sizes.get_or_init(|| {
-                            grid.grid_inline_sizes(self.layout_context, Some(&measurement.tracks))
+                            grid.grid_intrinsic_sizes(
+                                self.layout_context,
+                                Some(&measurement.tracks),
+                                LogicalAxis::Inline,
+                            )
                         })
                     } else {
                         independent_context
@@ -1182,7 +1196,7 @@ impl ComputeInlineContentSizes for TaffyContainer {
         layout_context: &LayoutContext,
         _constraint_space: &ConstraintSpace,
     ) -> InlineContentSizesResult {
-        self.grid_inline_sizes(layout_context, None)
+        self.grid_intrinsic_sizes(layout_context, None, LogicalAxis::Inline)
     }
 }
 
@@ -1215,17 +1229,21 @@ impl TaffyContainer {
         }
     }
 
-    fn grid_inline_sizes(
+    pub(crate) fn grid_intrinsic_sizes(
         &self,
         layout_context: &LayoutContext,
         subgrid: Option<&Subgrid>,
+        axis: LogicalAxis,
     ) -> InlineContentSizesResult {
         let style = &self.style;
 
         let max_content_inputs = taffy::LayoutInput {
             run_mode: taffy::RunMode::ComputeSize,
             sizing_mode: taffy::SizingMode::InherentSize,
-            axis: taffy::RequestedAxis::Horizontal,
+            axis: match axis {
+                LogicalAxis::Inline => taffy::RequestedAxis::Horizontal,
+                LogicalAxis::Block => taffy::RequestedAxis::Vertical,
+            },
             vertical_margins_are_collapsible: taffy::Line::FALSE,
 
             known_dimensions_are_definite: taffy::Size {
@@ -1281,10 +1299,14 @@ impl TaffyContainer {
             .padding_border_margin(containing_block)
             .padding_border_sums;
 
+        let content_size = |size: taffy::Size<f32>| match axis {
+            LogicalAxis::Inline => Au::from_f32_px(size.width) - pb_sums.inline,
+            LogicalAxis::Block => Au::from_f32_px(size.height) - pb_sums.block,
+        };
         InlineContentSizesResult {
             sizes: ContentSizes {
-                max_content: Au::from_f32_px(max_content_output.size.width) - pb_sums.inline,
-                min_content: Au::from_f32_px(min_content_output.size.width) - pb_sums.inline,
+                max_content: content_size(max_content_output.size),
+                min_content: content_size(min_content_output.size),
             },
 
             // Standalone intrinsic passes use no parent or known dimensions.
