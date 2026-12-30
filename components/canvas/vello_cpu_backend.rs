@@ -30,8 +30,11 @@ thread_local! {
     static SHARED_FONT_CACHE: RefCell<HashMap<FontIdentifier, peniko::FontData>> = RefCell::default();
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
+    /// The entire bitmap has one color, transparent black or fully opaque.
+    /// Materialize it only when needed for readback or a partial edit.
+    Solid(peniko::color::Rgba8),
     /// Scene is drawing. It will be consumed when rendered.
     Drawing,
     /// Scene is already rendered
@@ -171,6 +174,19 @@ impl VelloCPUDrawTarget {
     fn ensure_drawing(&mut self) {
         match self.state {
             State::Drawing => {},
+            State::Solid(color) => {
+                if color.a != 0 {
+                    self.ignore_clips(|target| {
+                        target.ctx.set_transform(kurbo::Affine::IDENTITY);
+                        target.ctx.set_paint(peniko::Color::from(color));
+                        target.ctx.fill_rect(&kurbo::Rect::from_origin_size(
+                            (0., 0.),
+                            target.size().cast(),
+                        ));
+                    });
+                }
+                self.state = State::Drawing;
+            },
             State::Rendered => {
                 self.ignore_clips(|self_| {
                     self_.ctx.set_transform(kurbo::Affine::IDENTITY);
@@ -203,7 +219,18 @@ impl VelloCPUDrawTarget {
         }
     }
 
+    fn materialize_solid(&mut self) {
+        if let State::Solid(color) = self.state {
+            self.pixmap
+                .data_mut()
+                .fill(peniko::Color::from(color).premultiply().to_rgba8());
+            self.pixmap.set_may_have_transparency(color.a != 255);
+            self.state = State::Rendered;
+        }
+    }
+
     fn pixmap(&mut self) -> &[u8] {
+        self.materialize_solid();
         if self.state == State::Drawing {
             self.ignore_clips(|self_| {
                 self_.ctx.flush();
@@ -229,7 +256,9 @@ impl VelloCPUDrawTarget {
             return false;
         }
         let viewport: Rect<f64> = Rect::from_size(self.get_size().cast());
-        transform.outer_transformed_rect(&rect.cast()).contains_rect(&viewport)
+        transform
+            .outer_transformed_rect(&rect.cast())
+            .contains_rect(&viewport)
     }
 }
 
@@ -281,25 +310,19 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
     fn reset_bitmap(&mut self, alpha: bool) {
         self.opaque = !alpha;
         self.ignore_clips(|target| {
-            target.ctx.reset_and_shrink();
+            if target.state == State::Drawing || !target.clips.is_empty() {
+                target.ctx.reset_and_shrink();
+            }
             target.queued_effect_bytes = 0;
-            target.state = State::Rendered;
-            target.pixmap.data_as_u8_slice_mut().fill(0);
-            target.enforce_opaque_alpha();
+            target.state = State::Solid(
+                peniko::Color::from_rgba8(0, 0, 0, if alpha { 0 } else { 255 }).to_rgba8(),
+            );
         });
     }
 
     fn clear_rect(&mut self, rect: &Rect<f32>, transform: Transform2D<f64>) {
-        // vello_cpu RenderContext only ever grows,
-        // so we need to use every opportunity to shrink it
         if self.is_viewport_cleared(rect, transform) {
-            if self.opaque {
-                self.reset_bitmap(false);
-            } else {
-                self.ctx.reset_and_shrink();
-                self.queued_effect_bytes = 0;
-                self.state = State::Drawing;
-            }
+            self.reset_bitmap(!self.opaque);
             return;
         }
         self.ensure_drawing();
@@ -339,6 +362,7 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
             dest.to_u32(),
             self.pixmap.data_as_u8_slice_mut(),
         );
+        self.pixmap.set_may_have_transparency(!self.opaque);
         self.enforce_opaque_alpha();
     }
 
@@ -452,6 +476,40 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
         composition_options: CompositionOptions,
         transform: Transform2D<f64>,
     ) {
+        // A synchronized bitmap can accept opaque, pixel-aligned spans directly.
+        // Avoid re-encoding the entire previous frame as an image for small edits.
+        if self.state != State::Drawing
+            && self.clips.is_empty()
+            && transform == Transform2D::identity()
+            && composition_options.alpha == 1.0
+            && composition_options.composition_operation
+                == CompositionOrBlending::Composition(CompositionStyle::SourceOver)
+            && composition_options.filters.is_empty()
+            && !composition_options.shadow.need_to_draw_shadow()
+            && let FillOrStrokeStyle::Color(color) = &style
+            && color.alpha == 1.0
+            && *rect == rect.round()
+            && !rect.is_empty()
+        {
+            let size = self.size();
+            if let Some(bounds) = rect.intersection(&Rect::from_size(size.cast())) {
+                let bounds = bounds.to_usize();
+                let color: peniko::Color = (*color).convert();
+                if bounds.size == size.to_usize() {
+                    self.state = State::Solid(color.to_rgba8());
+                    return;
+                }
+                self.materialize_solid();
+                let pixel = color.premultiply().to_rgba8();
+                let stride = size.width as usize;
+                let data = self.pixmap.data_mut();
+                for y in bounds.min_y()..bounds.max_y() {
+                    let start = y * stride + bounds.min_x();
+                    data[start..start + bounds.width()].fill(pixel);
+                }
+            }
+            return;
+        }
         self.ensure_drawing();
         self.with_effects(&composition_options, transform, |self_, transform| {
             self_.ctx.set_transform(transform.cast().into());
@@ -586,14 +644,23 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
         (image_desc, data)
     }
 
-    fn snapshot(&mut self) -> pixels::Snapshot {
+    fn snapshot(&mut self, rect: Option<Rect<u32>>) -> pixels::Snapshot {
+        let size = self.size();
+        let pixels = self.pixmap();
+        let (size, data) = match rect {
+            Some(rect) => (
+                rect.size,
+                pixels::rgba8_get_rect(pixels, size, rect).into_owned(),
+            ),
+            None => (size, pixels.to_vec()),
+        };
         Snapshot::from_vec(
-            self.size().cast(),
+            size,
             SnapshotPixelFormat::RGBA,
             SnapshotAlphaMode::Transparent {
                 premultiplied: true,
             },
-            self.pixmap().to_vec(),
+            data,
         )
     }
 

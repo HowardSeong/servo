@@ -103,7 +103,7 @@ pub(crate) trait GenericDrawTarget {
     fn image_descriptor_and_serializable_data(
         &mut self,
     ) -> (ImageDescriptor, SerializableImageData);
-    fn snapshot(&mut self) -> Snapshot;
+    fn snapshot(&mut self, rect: Option<Rect<u32>>) -> Snapshot;
 }
 
 /// A version of the `Into<T>` trait from the standard library that can be used
