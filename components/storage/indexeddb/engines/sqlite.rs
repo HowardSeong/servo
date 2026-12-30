@@ -79,6 +79,7 @@ impl SqliteEngine {
     ) -> Result<Self, Error> {
         let db_path = path.join("indexeddb.sqlite");
         let connection = Self::init_db(&db_path, db_info)?;
+        create::install_index_cleanup(&connection)?;
 
         for stmt in DB_PRAGMAS {
             // TODO: Handle errors properly
@@ -203,9 +204,94 @@ impl SqliteEngine {
         connection: &Connection,
         store: object_store_model::Model,
         key_range: IndexedDBKeyRange,
+        index_filter: Option<(String, IndexedDBKeyType)>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Error> {
+        if let Some((name, key)) = index_filter {
+            let mut query = connection.prepare_cached(
+                "SELECT key, data FROM object_data WHERE object_store_id = ?1 AND key IN (
+                    SELECT object_data_key FROM index_data WHERE index_id = ?2 AND value = ?3
+                    UNION ALL
+                    SELECT object_data_key FROM unique_index_data WHERE index_id = ?2 AND value = ?3
+                    UNION ALL
+                    SELECT object_data_key FROM pending_index_keys WHERE index_id = ?2
+                ) ORDER BY key",
+            )?;
+            let id: i64 = connection.query_row(
+                "SELECT id FROM object_store_index WHERE object_store_id = ? AND name = ?",
+                params![store.id, name],
+                |row| row.get(0),
+            )?;
+            return query
+                .query_map(params![store.id, id, encoding::serialize(&key)], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect();
+        }
         Self::get_all(connection, store, key_range, None)
             .map(|models| models.into_iter().map(|m| (m.key, m.data)).collect())
+    }
+
+    // One failed request may be canceled by script without aborting its
+    // transaction. Keep the previous value, key generator and secondary
+    // entries intact until every unique key has been accepted.
+    fn put_with_indexes(
+        connection: &Connection,
+        store: object_store_model::Model,
+        key: IndexedDBKeyType,
+        value: Vec<u8>,
+        should_overwrite: bool,
+        next_number: Option<i64>,
+        indexes: Vec<(String, Vec<IndexedDBKeyType>)>,
+    ) -> Result<PutItemResult, Error> {
+        if indexes.is_empty() {
+            return Self::put_item(connection, store, key, value, should_overwrite, next_number);
+        }
+        let transaction = connection.unchecked_transaction()?;
+        let store_id = store.id;
+        let result = Self::put_item(
+            &transaction,
+            store,
+            key,
+            value,
+            should_overwrite,
+            next_number,
+        )?;
+        let PutItemResult::Key(primary_key) = &result else {
+            return Ok(result);
+        };
+        let primary_key = encoding::serialize(primary_key);
+        for (name, keys) in indexes {
+            let (index_id, unique): (i64, bool) = transaction.query_row(
+                "SELECT id, unique_index FROM object_store_index WHERE object_store_id = ? AND name = ?",
+                params![store_id, name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let sql = if unique {
+                "INSERT INTO unique_index_data (index_id, value, object_store_id, object_data_key)
+                 VALUES (?, ?, ?, ?) ON CONFLICT(index_id, value) DO NOTHING"
+            } else {
+                "INSERT INTO index_data (index_id, value, object_store_id, object_data_key)
+                 VALUES (?, ?, ?, ?)"
+            };
+            let mut insert = transaction.prepare_cached(sql)?;
+            for key in keys {
+                if insert.execute(params![
+                    index_id,
+                    encoding::serialize(&key),
+                    store_id,
+                    primary_key
+                ])? == 0
+                {
+                    return Ok(PutItemResult::CannotOverwrite);
+                }
+            }
+            transaction.execute(
+                "DELETE FROM pending_index_keys WHERE index_id = ? AND object_data_key = ?",
+                params![index_id, primary_key],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(result)
     }
 
     fn put_item(
@@ -543,6 +629,7 @@ impl KvsEngine for SqliteEngine {
                         callback,
                         key,
                         value,
+                        index_keys,
                         should_overwrite,
                         key_generator_current_number,
                     }) => {
@@ -576,13 +663,14 @@ impl KvsEngine for SqliteEngine {
                             },
                         };
                         let _ = callback.send(
-                            Self::put_item(
+                            Self::put_with_indexes(
                                 &connection,
                                 object_store,
                                 key,
                                 value,
                                 should_overwrite,
                                 key_generator_current_number,
+                                index_keys,
                             )
                             .map_err(|e| BackendError::DbErr(format!("{:?}", e))),
                         );
@@ -642,10 +730,11 @@ impl KvsEngine for SqliteEngine {
                     },
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                         callback,
+                        index_filter,
                         key_range,
                     }) => {
                         let _ = callback.send(
-                            Self::get_all_records(&connection, object_store, key_range)
+                            Self::get_all_records(&connection, object_store, key_range, index_filter)
                                 .map(|records| {
                                     records
                                         .into_iter()
@@ -1233,6 +1322,7 @@ mod tests {
                             callback: get_callback(put.0),
                             key: Some(IndexedDBKeyType::Number(1.0)),
                             value: vec![1, 2, 3],
+                            index_keys: vec![],
                             should_overwrite: false,
                             key_generator_current_number: None,
                         }),
@@ -1243,6 +1333,7 @@ mod tests {
                             callback: get_callback(put2.0),
                             key: Some(IndexedDBKeyType::String("2.0".to_string())),
                             value: vec![4, 5, 6],
+                            index_keys: vec![],
                             should_overwrite: false,
                             key_generator_current_number: None,
                         }),
@@ -1256,6 +1347,7 @@ mod tests {
                                 IndexedDBKeyType::Number(0.0),
                             ])),
                             value: vec![7, 8, 9],
+                            index_keys: vec![],
                             should_overwrite: false,
                             key_generator_current_number: None,
                         }),
@@ -1267,6 +1359,7 @@ mod tests {
                             callback: get_callback(put_dup.0),
                             key: Some(IndexedDBKeyType::Number(1.0)),
                             value: vec![10, 11, 12],
+                            index_keys: vec![],
                             should_overwrite: false,
                             key_generator_current_number: None,
                         }),
@@ -1277,6 +1370,7 @@ mod tests {
                             callback: get_callback(put_overwrite.0),
                             key: Some(IndexedDBKeyType::Number(1.0)),
                             value: vec![13, 14, 15],
+                            index_keys: vec![],
                             should_overwrite: true,
                             key_generator_current_number: None,
                         }),

@@ -80,3 +80,62 @@ CREATE TABLE unique_index_data (
     conn.execute(UNIQUE_INDEX_DATA, [])?;
     Ok(())
 }
+
+/// Install on both new and existing databases. Cleaning up as part of the
+/// affected statement also handles range deletes, clear and replaced rows.
+pub(super) fn install_index_cleanup(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    // An older database or an index created after writes can have records
+    // without materialized keys. Track those rows even if the index key path
+    // later turns out to be missing. Never exclude them from lookups.
+    let transaction = conn.unchecked_transaction()?;
+    let conn = &transaction;
+    if !conn.table_exists(None, "pending_index_keys")? {
+        conn.execute_batch(
+            "CREATE TABLE pending_index_keys (
+                 index_id INTEGER NOT NULL,
+                 object_data_key BLOB NOT NULL,
+                 PRIMARY KEY(index_id, object_data_key)
+             ) WITHOUT ROWID;
+             INSERT INTO pending_index_keys
+                 SELECT i.id, d.key FROM object_store_index i
+                 JOIN object_data d ON i.object_store_id = d.object_store_id;
+             CREATE TRIGGER pend_existing_keys AFTER INSERT ON object_store_index BEGIN
+                 INSERT INTO pending_index_keys SELECT NEW.id, key FROM object_data
+                 WHERE object_store_id = NEW.object_store_id;
+             END;
+             CREATE TRIGGER remove_pending_index BEFORE DELETE ON object_store_index BEGIN
+                 DELETE FROM pending_index_keys WHERE index_id = OLD.id;
+             END;
+             CREATE TRIGGER remove_pending_record BEFORE DELETE ON object_data BEGIN
+                 DELETE FROM pending_index_keys WHERE object_data_key = OLD.key AND index_id IN
+                     (SELECT id FROM object_store_index WHERE object_store_id = OLD.object_store_id);
+             END;"
+        )?;
+        for event in ["INSERT", "UPDATE"] {
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER pend_record_{event} AFTER {event} ON object_data BEGIN
+                     INSERT OR IGNORE INTO pending_index_keys SELECT id, NEW.key
+                     FROM object_store_index WHERE object_store_id = NEW.object_store_id;
+                 END;"
+            ))?;
+        }
+    }
+    for table in ["index_data", "unique_index_data"] {
+        conn.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS {table}_by_record ON {table}(object_store_id, object_data_key);
+             CREATE TRIGGER IF NOT EXISTS {table}_drop_index BEFORE DELETE ON object_store_index
+             BEGIN
+               DELETE FROM {table} WHERE index_id = OLD.id;
+             END;"
+        ))?;
+        for event in ["DELETE", "UPDATE"] {
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER IF NOT EXISTS {table}_record_{event} BEFORE {event} ON object_data
+                 BEGIN
+                   DELETE FROM {table} WHERE object_store_id = OLD.object_store_id AND object_data_key = OLD.key;
+                 END;"
+            ))?;
+        }
+    }
+    transaction.commit()
+}

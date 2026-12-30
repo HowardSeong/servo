@@ -475,6 +475,7 @@ impl IDBObjectStore {
         let Ok(serialized_value) = postcard::to_stdvec(&cloned_value) else {
             return Err(Error::InvalidState(None));
         };
+        let index_keys = self.index_keys(cx, cloned_js_value.handle())?;
         // Step 12. Let operation be an algorithm to run store a record into an object store with
         // store, clone, key, and no-overwrite flag.
         let request = IDBRequest::execute_async(
@@ -485,6 +486,7 @@ impl IDBObjectStore {
                     callback,
                     key: serialized_key,
                     value: serialized_value,
+                    index_keys,
                     should_overwrite: !no_overwrite,
                     key_generator_current_number: key_generator_current_number_for_put,
                 })
@@ -574,6 +576,7 @@ impl IDBObjectStore {
             |callback| {
                 AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                     callback,
+                    index_filter: None,
                     key_range: range,
                 })
             },
@@ -581,6 +584,25 @@ impl IDBObjectStore {
             Some(RecordQuery::Cursor(iteration_param)),
         )
         .inspect(|request| cursor.set_request(request))
+    }
+
+    // Capture only active indexes at enqueue time. Schema operations later
+    // in the same upgrade transaction must not alter this request.
+    pub(crate) fn index_keys(
+        &self,
+        cx: &mut JSContext,
+        value: HandleValue,
+    ) -> Fallible<Vec<(String, Vec<IndexedDBKeyType>)>> {
+        let indexes: Vec<_> = self
+            .index_set
+            .borrow()
+            .iter()
+            .map(|(name, index)| (name.clone().root().to_string(), index.as_rooted()))
+            .collect();
+        indexes
+            .into_iter()
+            .map(|(name, index)| Ok((name, index.extract_keys(cx, value)?)))
+            .collect()
     }
 
     pub(crate) fn add_index(

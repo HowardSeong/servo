@@ -134,6 +134,20 @@ impl IDBIndex {
         )
     }
 
+    pub(crate) fn extract_keys(
+        &self,
+        cx: &mut JSContext,
+        value: HandleValue,
+    ) -> Fallible<Vec<IndexedDBKeyType>> {
+        Ok(
+            match extract_key(cx, value, &self.key_path, Some(self.multi_entry))? {
+                ExtractionResult::Key(IndexedDBKeyType::Array(keys)) if self.multi_entry => keys,
+                ExtractionResult::Key(key) => vec![key],
+                ExtractionResult::Failure | ExtractionResult::Invalid => vec![],
+            },
+        )
+    }
+
     // SQLite stores structured clones keyed by primary key. Only the script realm
     // can evaluate a key path on that clone. Project the transaction snapshot
     // before applying index ranges, ordering, and limits.
@@ -149,12 +163,7 @@ impl IDBIndex {
             rooted!(&in(cx) let mut value = UndefinedValue());
             let data = super::decode_record(&record.value).map_err(|_| Error::Data(None))?;
             structuredclone::read(cx, &global, data, value.handle_mut())?;
-            let ExtractionResult::Key(key) =
-                extract_key(cx, value.handle(), &self.key_path, Some(self.multi_entry))?
-            else {
-                continue;
-            };
-            let mut append = |key| {
+            for key in self.extract_keys(cx, value.handle())? {
                 if range.contains(&key) {
                     rows.push(RecordView {
                         key,
@@ -162,12 +171,6 @@ impl IDBIndex {
                         value: &record.value,
                     });
                 }
-            };
-            match key {
-                IndexedDBKeyType::Array(keys) if self.multi_entry => {
-                    keys.into_iter().for_each(append)
-                },
-                key => append(key),
             }
         }
         rows.sort_by(|left, right| {
@@ -192,6 +195,10 @@ impl IDBIndex {
             query,
             Some(matches!(kind, ReadKind::Value | ReadKind::Key)),
         )?;
+        // Exact matches can avoid deserializing unrelated structured clones.
+        let index_filter = range
+            .as_singleton()
+            .map(|key| (self.Name().to_string(), key.clone()));
         let read = IndexRead {
             index: Trusted::new(self),
             range,
@@ -204,6 +211,7 @@ impl IDBIndex {
             |callback| {
                 AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                     callback,
+                    index_filter,
                     key_range: IndexedDBKeyRange::default(),
                 })
             },
@@ -296,6 +304,7 @@ impl IDBIndex {
             |callback| {
                 AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                     callback,
+                    index_filter: None,
                     key_range: IndexedDBKeyRange::default(),
                 })
             },

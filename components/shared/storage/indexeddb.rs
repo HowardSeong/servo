@@ -311,6 +311,7 @@ pub enum AsyncReadOnlyOperation {
     },
     Iterate {
         callback: GenericCallback<BackendResult<Vec<IndexedDBRecord>>>,
+        index_filter: Option<(String, IndexedDBKeyType)>,
         key_range: IndexedDBKeyRange,
     },
 }
@@ -335,6 +336,7 @@ pub enum AsyncReadWriteOperation {
         callback: GenericCallback<BackendResult<PutItemResult>>,
         key: Option<IndexedDBKeyType>,
         value: Vec<u8>,
+        index_keys: Vec<(String, Vec<IndexedDBKeyType>)>,
         should_overwrite: bool,
         /// New object store key generator current number to persist if the put succeeds.
         key_generator_current_number: Option<i64>,
