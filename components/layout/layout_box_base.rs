@@ -232,27 +232,43 @@ impl LayoutBoxBase {
         let Some(LayoutResultAndInputs::IndependentFormattingContext(cache)) = &mut *cached else {
             return None;
         };
-        let index = match inputs.axis {
-            taffy::RequestedAxis::Horizontal => usize::from(inputs.known_dimensions.height.is_some()),
-            taffy::RequestedAxis::Vertical => 2,
-            _ => return None,
-        };
-        if let Some(size) = store {
-            let entries = cache.grid_measurements.get_or_insert_with(Default::default);
-            entries[index] = Some(GridMeasurement {
-                inputs,
+        let measurements = &mut cache.grid_measurements;
+        let matches_parent = measurements.as_ref().is_some_and(|saved| {
+            saved.parent_size == parent.size && saved.writing_mode == parent.style.writing_mode
+        });
+        if !matches_parent {
+            if store.is_none() {
+                return None;
+            }
+            *measurements = Some(Box::new(GridMeasurements {
                 parent_size: parent.size.clone(),
                 writing_mode: parent.style.writing_mode,
+                inline: None,
+                constrained_inline: None,
+                block: None,
+            }));
+        }
+        let saved = measurements.as_mut()?;
+        let slot = match inputs.axis {
+            taffy::RequestedAxis::Horizontal if inputs.known_dimensions.height.is_some() =>
+                &mut saved.constrained_inline,
+            taffy::RequestedAxis::Horizontal => &mut saved.inline,
+            taffy::RequestedAxis::Vertical => &mut saved.block,
+            taffy::RequestedAxis::Both => return None,
+        };
+        if let Some(size) = store {
+            *slot = Some(GridMeasurement {
+                inputs,
                 width: size.width,
                 height: size.height,
             });
             return None;
         }
-        let entry = cache.grid_measurements.as_ref()?[index].as_ref()?;
-        (entry.inputs == inputs &&
-            entry.parent_size == parent.size &&
-            entry.writing_mode == parent.style.writing_mode)
-            .then_some(taffy::Size { width: entry.width, height: entry.height })
+        let entry = slot.as_ref()?;
+        (entry.inputs == inputs).then_some(taffy::Size {
+            width: entry.width,
+            height: entry.height,
+        })
     }
 
     pub(crate) fn cached_content_block_size_under_default_constraint_if_applicable(
@@ -474,17 +490,26 @@ pub(crate) struct IndependentFormattingContextLayoutResult {
 struct GridMeasurement {
     #[ignore_malloc_size_of = "LayoutInput contains only inline constraints"]
     inputs: taffy::LayoutInput,
-    parent_size: ContainingBlockSize,
-    writing_mode: WritingMode,
     width: f32,
     height: f32,
+}
+
+/// The three sizing passes share a single containing block. Keep this
+/// allocation separate from the layout cache for non-grid children.
+#[derive(MallocSizeOf)]
+struct GridMeasurements {
+    parent_size: ContainingBlockSize,
+    writing_mode: WritingMode,
+    inline: Option<GridMeasurement>,
+    constrained_inline: Option<GridMeasurement>,
+    block: Option<GridMeasurement>,
 }
 
 /// A collection of layout inputs and a cached layout result for an IndependentFormattingContext for
 /// use in [`LayoutBoxBase`].
 #[derive(MallocSizeOf)]
 pub(crate) struct IndependentFormattingContextLayoutResultAndInputs {
-    grid_measurements: Option<Box<[Option<GridMeasurement>; 3]>>,
+    grid_measurements: Option<Box<GridMeasurements>>,
 
     /// The [`IndependentFormattingContextLayoutResult`] for this layout.
     pub result: IndependentFormattingContextLayoutResult,

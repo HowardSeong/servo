@@ -810,14 +810,24 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                     }
                 }
 
-                // Adjust known_dimensions from border box to content box
-                let ContentBoxSizesAndPBM {
-                    content_box_sizes,
-                    pbm,
-                    ..
-                } = independent_context
-                    .layout_style()
-                    .content_box_sizes_and_padding_border_margin(&child_containing_block);
+                // With both dimensions assigned by the track algorithm, only
+                // the box edges are needed to recover the content dimensions.
+                // Avoid resolving preferred/min/max values on every final pass.
+                let layout_style = independent_context.layout_style();
+                let (sizes, pbm) = if inputs.known_dimensions.width.is_some() &&
+                    inputs.known_dimensions.height.is_some()
+                {
+                    let edges = layout_style
+                        .padding_border_margin_with_writing_mode_and_containing_block_inline_size(
+                            child_containing_block.style.writing_mode,
+                            child_containing_block.inline_size().unwrap_or_default(),
+                        );
+                    (None, edges)
+                } else {
+                    let ContentBoxSizesAndPBM { content_box_sizes, pbm, .. } = layout_style
+                        .content_box_sizes_and_padding_border_margin(&child_containing_block);
+                    (Some(content_box_sizes), pbm)
+                };
                 let pb_sum = pbm.padding_border_sums.map(|v| v.to_f32_px());
                 let content_box_known_dimensions = taffy::Size {
                     width: inputs
@@ -866,6 +876,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                         .map_definite_value(|width| (width - pb_sum.inline).max(0.0));
 
                     let stretch_size = adjusted_available_space.into_option().map(Au::from_f32_px);
+                    let content_box_sizes = sizes.as_ref().expect("indefinite inline size");
                     let (_, min_size, max_size) = content_box_sizes.inline.resolve_each(
                         Size::FitContent,
                         Au::zero,
@@ -891,7 +902,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
 
                 let lazy_block_size = match content_box_known_dimensions.height {
                     None => LazySize::new(
-                        &content_box_sizes.block,
+                        &sizes.as_ref().expect("indefinite block size").block,
                         LogicalAxis::Block,
                         Size::FitContent,
                         Au::zero,
