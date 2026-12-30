@@ -217,7 +217,8 @@ impl Painter {
 
         // Use same texture upload method as Gecko with ANGLE:
         // https://searchfox.org/mozilla-central/source/gfx/webrender_bindings/src/bindings.rs#1215-1219
-        let upload_method = if webrender_gl.get_string(RENDERER).starts_with("ANGLE") {
+        let gl_renderer = webrender_gl.get_string(RENDERER);
+        let upload_method = if gl_renderer.starts_with("ANGLE") {
             UploadMethod::Immediate
         } else {
             UploadMethod::PixelBuffer(ONE_TIME_USAGE_HINT)
@@ -250,6 +251,11 @@ impl Painter {
                 // issue in the emulator's OpenGL emulation layer.
                 // See: https://github.com/servo/servo/issues/31726
                 use_optimized_shaders: true,
+                // Native Windows Intel GL (Iris Xe, 32.0.101.7084) crashes in
+                // igxelpicd64 when WebRender draws a multiply dual-source batch.
+                // Use the backdrop shader there. ANGLE has its own GL backend.
+                allow_dual_source_blending: !(cfg!(target_os = "windows")
+                    && gl_renderer.starts_with("Intel")),
                 resource_override_path: opts::get().shaders_path.clone(),
                 debug_flags: webrender::DebugFlags::empty(),
                 precache_flags: if pref!(gfx_precache_shaders) {
@@ -282,7 +288,6 @@ impl Painter {
         let webrender_api = webrender_api_sender.create_api_by_client(painter_id.into());
         let webrender_document = webrender_api.add_document(rendering_context.size2d().to_i32());
 
-        let gl_renderer = webrender_gl.get_string(gleam::gl::RENDERER);
         let gl_version = webrender_gl.get_string(gleam::gl::VERSION);
         info!("Running on {gl_renderer} with OpenGL version {gl_version}");
 
