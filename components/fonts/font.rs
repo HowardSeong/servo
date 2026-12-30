@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::hash::Hash;
+use std::hash::{BuildHasher, Hash, RandomState};
 use std::ops::Deref;
 use std::sync::{Arc, OnceLock};
 use std::{iter, str};
@@ -209,6 +209,8 @@ struct CachedShapeData {
     glyph_bounds: FxHashMap<GlyphId, Rect<f32>>,
     glyph_indices: FxHashMap<char, Option<GlyphId>>,
     shaped_text: LruCache<ShapeCacheEntry, Arc<ShapedText>>,
+    admission_seed: RandomState,
+    consecutive_misses: u64,
 }
 
 impl Default for CachedShapeData {
@@ -218,6 +220,8 @@ impl Default for CachedShapeData {
             glyph_bounds: Default::default(),
             glyph_indices: Default::default(),
             shaped_text: LruCache::new(MAXIMUM_SHAPE_CACHE_ENTRIES),
+            admission_seed: RandomState::new(),
+            consecutive_misses: 0,
         }
     }
 }
@@ -1051,8 +1055,10 @@ impl Font {
                 font_features: font_features.clone(),
             };
 
-            if let Some(shaped_text) = self.cached_shape_data.write().shaped_text.get(&key) {
-                return shaped_text.clone();
+            let mut cache = self.cached_shape_data.write();
+            if let Some(shaped_text) = cache.shaped_text.get(&key).cloned() {
+                cache.consecutive_misses = 0;
+                return shaped_text;
             }
             lookup_key = Some(key);
         }
@@ -1066,7 +1072,19 @@ impl Font {
 
         if let Some(lookup_key) = lookup_key {
             let mut cache = self.cached_shape_data.write();
-            cache.shaped_text.insert(lookup_key, shaped_text.clone());
+            // A sequential scan just larger than the LRU can evict every entry
+            // before its next use. Only sample insertions on a sustained run
+            // of misses. A hit restores normal admission for short working sets.
+            let admit = if cache.shaped_text.len() < MAXIMUM_SHAPE_CACHE_ENTRIES {
+                true
+            } else {
+                cache.consecutive_misses = cache.consecutive_misses.wrapping_add(1);
+                cache.consecutive_misses <= 32
+                    || cache.admission_seed.hash_one(cache.consecutive_misses) % 4 == 0
+            };
+            if admit {
+                cache.shaped_text.insert(lookup_key, shaped_text.clone());
+            }
         }
 
         shaped_text
