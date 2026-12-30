@@ -398,8 +398,8 @@ impl HTMLCanvasElement {
             Some(context) => context.get_image_data(),
             None => {
                 let size = self.get_size();
-                if size.is_empty() ||
-                    pixels::compute_rgba8_byte_length_if_within_limit(
+                if size.is_empty()
+                    || pixels::compute_rgba8_byte_length_if_within_limit(
                         size.width as usize,
                         size.height as usize,
                     )
@@ -692,14 +692,22 @@ impl HTMLCanvasElementMethods<crate::DomTypeHolder> for HTMLCanvasElement {
     fn CaptureStream(
         &self,
         cx: &mut js::context::JSContext,
-        _frame_request_rate: Option<Finite<f64>>,
-    ) -> DomRoot<MediaStream> {
+        frame_request_rate: Option<Finite<f64>>,
+    ) -> Fallible<DomRoot<MediaStream>> {
+        if !self.origin_is_clean() {
+            return Err(Error::Security(None));
+        }
+        let rate = frame_request_rate.map_or(30., |value| *value);
+        if rate < 0. {
+            return Err(Error::NotSupported(None));
+        }
         let global = self.global();
         let stream = MediaStream::new(cx, &global);
         let track =
             MediaStreamTrack::new(cx, &global, MediaStreamId::new(), MediaStreamType::Video);
+        track.set_canvas(self, rate);
         stream.AddTrack(&track);
-        stream
+        Ok(stream)
     }
 }
 

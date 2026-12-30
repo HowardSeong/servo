@@ -31,7 +31,7 @@ pub static RTP_CAPS_VP8: LazyLock<gstreamer::Caps> = LazyLock::new(|| {
 });
 
 pub struct GStreamerMediaStream {
-    taps: Option<crate::recorder::AudioTaps>,
+    pub(crate) taps: Option<crate::recorder::AudioTaps>,
     id: Option<MediaStreamId>,
     type_: MediaStreamType,
     elements: Vec<gstreamer::Element>,
@@ -39,10 +39,6 @@ pub struct GStreamerMediaStream {
 }
 
 impl MediaStream for GStreamerMediaStream {
-    fn record_audio(&self, bitrate: u32) -> Option<Box<dyn servo_media_streams::AudioRecording>> {
-        crate::recorder::Recorder::start(self.taps.as_ref()?, bitrate)
-    }
-
     fn as_any(&self) -> &dyn Any {
         self
     }

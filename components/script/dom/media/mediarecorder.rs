@@ -25,17 +25,66 @@ use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use servo_constellation_traits::BlobImpl;
 use servo_media::ServoMedia;
-use servo_media::streams::{AudioRecording, MediaStreamType, get_stream};
+use servo_media::streams::{MediaStreamType, Recording};
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 use stylo_atoms::Atom;
 
 const FORMAT: &str = "audio/webm;codecs=opus";
 
+struct VideoClock {
+    size: (u32, u32),
+    start: Instant,
+    last: Option<Duration>,
+    pause: Option<Instant>,
+}
+
+impl VideoClock {
+    fn capture(
+        &mut self,
+        track: &crate::dom::mediastreamtrack::MediaStreamTrack,
+        encoder: &dyn Recording,
+    ) -> Result<(), ()> {
+        let rate = track.rate().min(60.);
+        let elapsed = self.start.elapsed();
+        if let Some(last) = self.last {
+            if rate == 0. || (elapsed - last).as_secs_f64() < 1. / rate {
+                return Ok(());
+            }
+        }
+        let canvas = track.canvas().ok_or(())?;
+        // A canvas can become tainted after captureStream() or start().
+        if !canvas.origin_is_clean() {
+            return Err(());
+        }
+        let mut snapshot = canvas.get_image_data().ok_or(())?;
+        if (snapshot.size().width, snapshot.size().height) != self.size {
+            return Err(());
+        }
+        snapshot.transform(
+            pixels::SnapshotAlphaMode::AsOpaque {
+                premultiplied: true,
+            },
+            pixels::SnapshotPixelFormat::RGBA,
+        );
+        let duration = 1_000_000_000. / rate.max(1.);
+        encoder.video_frame(
+            snapshot.as_raw_bytes().to_vec(),
+            elapsed.as_nanos() as u64,
+            duration as u64,
+        )?;
+        self.last = Some(elapsed);
+        Ok(())
+    }
+}
+
 struct Session {
-    encoder: Box<dyn AudioRecording>,
+    encoder: Box<dyn Recording>,
+    format: &'static str,
+    video: Option<VideoClock>,
     revision: u64,
     paused: bool,
+    started: bool,
     interval: Option<Duration>,
     last: Instant,
     first: Option<Instant>,
@@ -55,6 +104,7 @@ pub(crate) struct MediaRecorder {
     stream: Dom<MediaStream>,
     requested: String,
     bitrate: u32,
+    video_bitrate: u32,
     #[no_trace]
     #[ignore_malloc_size_of = "Native audio encoder"]
     session: DomRefCell<Option<Session>>,
@@ -72,23 +122,64 @@ impl MediaRecorder {
             }));
     }
 
+    // Report start once the muxer has produced data. Synchronous operations
+    // that end or interrupt startup still need an ordered start notification.
+    fn ensure_started(&self, session: &mut Session) {
+        if !session.started {
+            session.started = true;
+            self.notify("start");
+        }
+    }
+
     fn schedule(&self) {
-        self.timer.set(Some(self.global().schedule_callback(
-            OneshotTimerCallback::Recording(Dom::from_ref(self)),
-            Duration::from_millis(50),
-        )));
+        self.timer.set(Some(
+            self.global().schedule_callback(
+                OneshotTimerCallback::Recording(Dom::from_ref(self)),
+                Duration::from_millis(
+                    if self
+                        .session
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|s| s.video.is_some())
+                    {
+                        16
+                    } else {
+                        50
+                    },
+                ),
+            ),
+        ));
     }
     pub(crate) fn tick(&self) {
         self.timer.set(None);
         let (changed, ended, due) = {
-            let session = self.session.borrow();
-            let Some(session) = session.as_ref() else {
+            let mut session = self.session.borrow_mut();
+            let Some(session) = session.as_mut() else {
                 return;
             };
             let tracks = self.stream.get_tracks();
+            let mut changed = self.stream.revision() != session.revision;
+            if !changed && !session.paused {
+                if let Some(video) = &mut session.video
+                    && let Some(track) = tracks
+                        .iter()
+                        .find(|t| t.ty() == MediaStreamType::Video && t.is_live())
+                {
+                    changed = video.capture(track, &*session.encoder).is_err();
+                }
+                if !tracks
+                    .iter()
+                    .any(|t| t.ty() == MediaStreamType::Audio && t.is_live())
+                {
+                    session.encoder.pause(true);
+                }
+            }
+            if !session.started && session.encoder.has_data() {
+                self.ensure_started(session);
+            }
             (
-                self.stream.revision() != session.revision,
-                !tracks.first().is_some_and(|t| t.is_live()),
+                changed,
+                !tracks.iter().any(|t| t.is_live()),
                 !session.paused
                     && session
                         .interval
@@ -105,11 +196,11 @@ impl MediaRecorder {
         self.schedule();
     }
 
-    fn data(&self, cx: &mut JSContext, bytes: Vec<u8>, timecode: f64) {
+    fn data(&self, cx: &mut JSContext, bytes: Vec<u8>, timecode: f64, format: &'static str) {
         let blob = Blob::new(
             cx,
             &self.global(),
-            BlobImpl::new_from_bytes(bytes.into(), FORMAT.to_owned()),
+            BlobImpl::new_from_bytes(bytes.into(), format.to_owned()),
         );
         BlobEvent::data_available(cx, &self.global(), &blob, timecode)
             .upcast::<Event>()
@@ -119,15 +210,19 @@ impl MediaRecorder {
     fn emit(&self, include_empty: bool) -> Fallible<()> {
         let mut session = self.session.borrow_mut();
         let session = session.as_mut().ok_or(Error::InvalidState(None))?;
+        if include_empty {
+            self.ensure_started(session);
+        }
         let bytes = session.encoder.take_bytes();
         if include_empty || !bytes.is_empty() {
+            let format = session.format;
             let timecode = session.timecode();
             let receiver = Trusted::new(self);
             self.global()
                 .task_manager()
                 .dom_manipulation_task_source()
                 .queue(task!(media_recorder_data: move |cx| {
-                    receiver.root().data(cx, bytes, timecode);
+                    receiver.root().data(cx, bytes, timecode,format);
                 }));
         }
         Ok(())
@@ -140,7 +235,9 @@ impl MediaRecorder {
         if let Some(handle) = self.timer.take() {
             self.global().unschedule_callback(handle);
         }
+        self.ensure_started(&mut session);
         session.encoder.pause(true);
+        let format = session.format;
         let timecode = session.timecode();
         let receiver = Trusted::new(self);
         let tasks = self
@@ -157,7 +254,7 @@ impl MediaRecorder {
                     if changed || output.is_err() {
                         recorder.target.fire_event(cx, Atom::from("error"));
                     }
-                    recorder.data(cx, output.unwrap_or_default(), timecode);
+                    recorder.data(cx, output.unwrap_or_default(), timecode,format);
                     recorder.target.fire_event(cx, Atom::from("stop"));
                 }));
             })
@@ -172,7 +269,15 @@ impl MediaRecorder {
         let mut session = self.session.borrow_mut();
         let session = session.as_mut().ok_or(Error::InvalidState(None))?;
         if session.paused != paused {
+            self.ensure_started(session);
             session.encoder.pause(paused);
+            if let Some(video) = &mut session.video {
+                if paused {
+                    video.pause = Some(Instant::now())
+                } else if let Some(start) = video.pause.take() {
+                    video.start += start.elapsed();
+                }
+            }
             session.paused = paused;
             self.notify(if paused { "pause" } else { "resume" });
         }
@@ -196,6 +301,7 @@ impl MediaRecorderMethods<crate::DomTypeHolder> for MediaRecorder {
                 target: EventTarget::new_inherited(),
                 stream: Dom::from_ref(stream),
                 requested: options.mimeType.to_string(),
+                video_bitrate: options.videoBitsPerSecond.unwrap_or(2500000),
                 bitrate: options
                     .bitsPerSecond
                     .or(options.audioBitsPerSecond)
@@ -210,20 +316,48 @@ impl MediaRecorderMethods<crate::DomTypeHolder> for MediaRecorder {
     }
 
     fn IsTypeSupported(_: &Window, kind: DOMString) -> bool {
-        let kind = kind.to_string();
-        if !kind.is_empty() {
-            let Ok(parsed) = kind.parse::<mime::Mime>() else {
+        let kind = kind.to_string().to_ascii_lowercase();
+        let backend = ServoMedia::get();
+        if kind.is_empty() {
+            return backend.supports_webm_audio_recording()
+                || backend.supports_webm_video_recording();
+        }
+        let (base, parameters) = kind.split_once(';').unwrap_or((&kind, ""));
+        let codecs = if parameters.is_empty() {
+            ""
+        } else {
+            let Some((key, value)) = parameters.split_once('=') else {
                 return false;
             };
-            if parsed.essence_str() != "audio/webm"
-                || parsed.params().any(|(key, value)| {
-                    key != "codecs" || !value.as_str().eq_ignore_ascii_case("opus")
-                })
-            {
+            if key.trim() != "codecs" {
                 return false;
             }
+            let value = value.trim();
+            if value.is_empty() {
+                return false;
+            }
+            value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(value)
+        };
+        match base.trim() {
+            "audio/webm" => {
+                matches!(codecs, "" | "opus") && backend.supports_webm_audio_recording()
+            },
+            "video/webm" => {
+                backend.supports_webm_video_recording()
+                    && match codecs {
+                        "" | "vp8" => true,
+                        value if value.starts_with("vp8.") && !value.contains(',') => true,
+                        "vp8,opus" | "vp8, opus" | "opus,vp8" | "opus, vp8" => {
+                            backend.supports_webm_audio_recording()
+                        },
+                        _ => false,
+                    }
+            },
+            _ => false,
         }
-        ServoMedia::get().supports_webm_audio_recording()
     }
 
     fn Stream(&self) -> DomRoot<MediaStream> {
@@ -231,8 +365,8 @@ impl MediaRecorderMethods<crate::DomTypeHolder> for MediaRecorder {
     }
 
     fn MimeType(&self) -> DOMString {
-        if self.session.borrow().is_some() {
-            FORMAT.into()
+        if let Some(session) = self.session.borrow().as_ref().filter(|s| s.started) {
+            session.format.into()
         } else {
             self.requested.clone().into()
         }
@@ -243,7 +377,7 @@ impl MediaRecorderMethods<crate::DomTypeHolder> for MediaRecorder {
     }
 
     fn VideoBitsPerSecond(&self) -> u32 {
-        0
+        self.video_bitrate
     }
 
     fn State(&self) -> RecordingState {
@@ -262,22 +396,58 @@ impl MediaRecorderMethods<crate::DomTypeHolder> for MediaRecorder {
         if !tracks.iter().any(|t| t.is_live()) {
             return Err(Error::NotSupported(None));
         }
-        if tracks.len() != 1 || tracks[0].ty() != MediaStreamType::Audio {
+        let mut audio = None;
+        let mut video = None;
+        for track in tracks.iter().filter(|t| t.is_live()) {
+            match track.ty() {
+                MediaStreamType::Audio if audio.is_none() => audio = Some(track.id()),
+                MediaStreamType::Video if video.is_none() => {
+                    let canvas = track.canvas().ok_or(Error::NotSupported(None))?;
+                    if !canvas.origin_is_clean() {
+                        return Err(Error::Security(None));
+                    }
+                    let size = canvas.get_size();
+                    if size.is_empty() || size.width > 16383 || size.height > 16383 {
+                        return Err(Error::NotSupported(None));
+                    }
+                    video = Some((size.width, size.height));
+                },
+                _ => return Err(Error::NotSupported(None)),
+            }
+        }
+        if video.is_some()
+            && self
+                .requested
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("audio/")
+        {
             return Err(Error::NotSupported(None));
         }
-        let track = &tracks[0];
-        let encoder = get_stream(&track.id())
-            .and_then(|stream| stream.lock().ok()?.record_audio(self.bitrate))
+        let format = match (video.is_some(), audio.is_some()) {
+            (true, true) => "video/webm;codecs=vp8,opus",
+            (true, false) => "video/webm;codecs=vp8",
+            _ => FORMAT,
+        };
+        let encoder = ServoMedia::get()
+            .record_webm(audio, video, self.bitrate, self.video_bitrate)
             .ok_or(Error::NotSupported(None))?;
         self.session.borrow_mut().replace(Session {
             encoder,
+            format,
+            video: video.map(|size| VideoClock {
+                size,
+                start: Instant::now(),
+                last: None,
+                pause: None,
+            }),
             revision: self.stream.revision(),
             paused: false,
+            started: false,
             interval: timeslice.map(|ms| Duration::from_millis(ms.into())),
             last: Instant::now(),
             first: None,
         });
-        self.notify("start");
         self.schedule();
         Ok(())
     }

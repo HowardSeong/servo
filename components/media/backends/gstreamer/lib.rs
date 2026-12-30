@@ -4,7 +4,6 @@
 
 pub mod audio_decoder;
 pub mod audio_sink;
-mod recorder;
 pub mod audio_stream_reader;
 mod datachannel;
 mod device_monitor;
@@ -12,6 +11,7 @@ pub mod media_capture;
 pub mod media_stream;
 mod media_stream_source;
 pub mod player;
+mod recorder;
 mod registry_scanner;
 mod render;
 mod source;
@@ -198,6 +198,31 @@ impl GStreamerBackend {
 }
 
 impl Backend for GStreamerBackend {
+    fn supports_webm_video_recording(&self) -> bool {
+        recorder::video_available()
+    }
+    fn record_webm(
+        &self,
+        audio: Option<MediaStreamId>,
+        video: Option<(u32, u32)>,
+        audio_rate: u32,
+        video_rate: u32,
+    ) -> Option<Box<dyn servo_media_streams::Recording>> {
+        let taps = if let Some(id) = audio {
+            let source = servo_media_streams::get_stream(&id)?;
+            let mut source = source.lock().ok()?;
+            Some(
+                source
+                    .as_mut_any()
+                    .downcast_mut::<GStreamerMediaStream>()?
+                    .taps
+                    .clone()?,
+            )
+        } else {
+            None
+        };
+        recorder::Recorder::start(taps.as_ref(), video, audio_rate, video_rate)
+    }
     fn supports_webm_audio_recording(&self) -> bool {
         recorder::available()
     }

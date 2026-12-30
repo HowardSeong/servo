@@ -4,7 +4,6 @@
 
 use crate::dom::bindings::codegen::Bindings::BlobEventBinding::{BlobEventInit, BlobEventMethods};
 use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
-use crate::dom::bindings::codegen::Bindings::PerformanceBinding::DOMHighResTimeStamp;
 use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot};
@@ -22,7 +21,7 @@ use stylo_atoms::Atom;
 pub(crate) struct BlobEvent {
     event: Event,
     data: Dom<Blob>,
-    timecode: DOMHighResTimeStamp,
+    timecode: f64,
 }
 impl BlobEventMethods<crate::DomTypeHolder> for BlobEvent {
     fn Constructor(
@@ -37,7 +36,7 @@ impl BlobEventMethods<crate::DomTypeHolder> for BlobEvent {
             Box::new(Self {
                 event: Event::new_inherited(),
                 data: Dom::from_ref(&init.data),
-                timecode: init.timecode,
+                timecode: init.timecode.map_or(f64::NAN, |value| *value),
             }),
             window.as_global_scope(),
             proto,
@@ -52,7 +51,7 @@ impl BlobEventMethods<crate::DomTypeHolder> for BlobEvent {
     fn Data(&self) -> DomRoot<Blob> {
         DomRoot::from_ref(&*self.data)
     }
-    fn Timecode(&self) -> DOMHighResTimeStamp {
+    fn Timecode(&self) -> f64 {
         self.timecode
     }
     fn IsTrusted(&self) -> bool {
@@ -71,7 +70,7 @@ impl BlobEvent {
             Box::new(Self {
                 event: Event::new_inherited(),
                 data: Dom::from_ref(data),
-                timecode: DOMHighResTimeStamp::new(timecode).unwrap(),
+                timecode,
             }),
             global,
             None,

@@ -7,9 +7,9 @@
 interface BlobEvent : Event {
   [Throws] constructor(DOMString type, BlobEventInit eventInitDict);
   readonly attribute Blob data;
-  readonly attribute DOMHighResTimeStamp timecode;
+  readonly attribute unrestricted double timecode;
 };
 dictionary BlobEventInit : EventInit {
   required Blob data;
-  DOMHighResTimeStamp timecode = 0;
+  DOMHighResTimeStamp timecode;
 };

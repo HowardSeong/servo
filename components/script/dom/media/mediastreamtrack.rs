@@ -12,10 +12,11 @@ use crate::dom::bindings::codegen::Bindings::MediaStreamTrackBinding::{
     MediaStreamTrackMethods, MediaStreamTrackState,
 };
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::html::htmlcanvaselement::HTMLCanvasElement;
 
 #[dom_struct]
 pub(crate) struct MediaStreamTrack {
@@ -24,6 +25,8 @@ pub(crate) struct MediaStreamTrack {
     source: MediaStreamId,
     track_id: String,
     ended: Cell<bool>,
+    canvas: MutNullableDom<HTMLCanvasElement>,
+    rate: Cell<f64>,
     #[no_trace]
     ty: MediaStreamType,
 }
@@ -35,6 +38,8 @@ impl MediaStreamTrack {
             source: id,
             track_id: uuid::Uuid::new_v4().to_string(),
             ended: Cell::new(false),
+            canvas: MutNullableDom::new(None),
+            rate: Cell::new(0.),
             ty,
         }
     }
@@ -50,6 +55,17 @@ impl MediaStreamTrack {
             Box::new(MediaStreamTrack::new_inherited(id, ty)),
             global,
         )
+    }
+
+    pub(crate) fn set_canvas(&self, canvas: &HTMLCanvasElement, rate: f64) {
+        self.canvas.set(Some(canvas));
+        self.rate.set(rate);
+    }
+    pub(crate) fn canvas(&self) -> Option<DomRoot<HTMLCanvasElement>> {
+        self.canvas.get()
+    }
+    pub(crate) fn rate(&self) -> f64 {
+        self.rate.get()
     }
 
     pub(crate) fn id(&self) -> MediaStreamId {
@@ -84,6 +100,9 @@ impl MediaStreamTrackMethods<crate::DomTypeHolder> for MediaStreamTrack {
         // A clone shares the backend source, but has its own identity and lifecycle.
         let track = MediaStreamTrack::new(cx, &self.global(), self.source, self.ty);
         track.ended.set(self.ended.get());
+        if let Some(canvas) = self.canvas() {
+            track.set_canvas(&canvas, self.rate());
+        }
         track
     }
 

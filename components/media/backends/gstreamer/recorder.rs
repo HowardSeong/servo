@@ -7,7 +7,7 @@
 use gst::prelude::*;
 use gstreamer as gst;
 use gstreamer_app::{AppSink, AppSinkCallbacks, AppSrc};
-use servo_media_streams::AudioRecording;
+use servo_media_streams::Recording;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -65,7 +65,9 @@ impl Input {
 
 pub(crate) struct Recorder {
     pipeline: gst::Pipeline,
-    input: Arc<Input>,
+    input: Option<Arc<Input>>,
+    video: Option<AppSrc>,
+    has_frame: AtomicBool,
     bytes: Arc<Mutex<Vec<u8>>>,
 }
 
@@ -82,23 +84,72 @@ pub(crate) fn available() -> bool {
     .all(|name| gst::ElementFactory::find(name).is_some())
 }
 
+pub(crate) fn video_available() -> bool {
+    [
+        "appsrc",
+        "videoconvert",
+        "vp8enc",
+        "webmmux",
+        "appsink",
+        "queue",
+    ]
+    .iter()
+    .all(|name| gst::ElementFactory::find(name).is_some())
+}
+
 impl Recorder {
-    pub(crate) fn start(taps: &AudioTaps, bitrate: u32) -> Option<Box<dyn AudioRecording>> {
-        let pipeline = gst::parse::launch(
-            "appsrc name=input format=time is-live=true ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! opusenc name=encoder ! webmmux streamable=true max-cluster-duration=100000000 ! appsink name=output sync=false async=false"
-        ).ok()?.downcast::<gst::Pipeline>().ok()?;
-        pipeline
-            .by_name("encoder")?
-            .set_property("bitrate", bitrate.clamp(4000, 650000) as i32);
-        let src = pipeline.by_name("input")?.downcast::<AppSrc>().ok()?;
+    pub(crate) fn start(
+        taps: Option<&AudioTaps>,
+        video: Option<(u32, u32)>,
+        bitrate: u32,
+        video_rate: u32,
+    ) -> Option<Box<dyn Recording>> {
+        let mut description = String::from(
+            "webmmux name=mux streamable=true max-cluster-duration=100000000 ! appsink name=output sync=false async=false",
+        );
+        if taps.is_some() {
+            description.push_str(" appsrc name=input format=time is-live=true ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! opusenc name=encoder ! queue ! mux.audio_0");
+        }
+        if video.is_some() {
+            description.push_str(" appsrc name=video format=time is-live=true ! videoconvert ! video/x-raw,format=I420 ! vp8enc name=vp8 deadline=1 keyframe-max-dist=60 ! queue ! mux.video_0");
+        }
+        let pipeline = gst::parse::launch(&description)
+            .ok()?
+            .downcast::<gst::Pipeline>()
+            .ok()?;
+        let video = if let Some((width, height)) = video {
+            let src = pipeline.by_name("video")?.downcast::<AppSrc>().ok()?;
+            pipeline
+                .by_name("vp8")?
+                .set_property("target-bitrate", video_rate.clamp(1000, 100000000) as i32);
+            src.set_caps(Some(
+                &gst::Caps::builder("video/x-raw")
+                    .field("format", "RGBA")
+                    .field("width", i32::try_from(width).ok()?)
+                    .field("height", i32::try_from(height).ok()?)
+                    .field("framerate", gst::Fraction::new(0, 1))
+                    .build(),
+            ));
+            Some(src)
+        } else {
+            None
+        };
+        let input = if taps.is_some() {
+            pipeline
+                .by_name("encoder")?
+                .set_property("bitrate", bitrate.clamp(4000, 650000) as i32);
+            let src = pipeline.by_name("input")?.downcast::<AppSrc>().ok()?;
+            Some(Arc::new(Input {
+                src,
+                paused: AtomicBool::new(false),
+                failed: AtomicBool::new(false),
+                timestamp: AtomicU64::new(0),
+                format: Mutex::new(None),
+            }))
+        } else {
+            None
+        };
         let sink = pipeline.by_name("output")?.downcast::<AppSink>().ok()?;
-        let input = Arc::new(Input {
-            src,
-            paused: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
-            timestamp: AtomicU64::new(0),
-            format: Mutex::new(None),
-        });
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let output = bytes.clone();
         sink.set_callbacks(
@@ -122,17 +173,39 @@ impl Recorder {
         let recorder = Box::new(Self {
             pipeline,
             input,
+            video,
+            has_frame: AtomicBool::new(false),
             bytes,
         });
         recorder.pipeline.set_state(gst::State::Playing).ok()?;
-        taps.0.lock().ok()?.push(Arc::downgrade(&recorder.input));
+        if let (Some(taps), Some(input)) = (taps, &recorder.input) {
+            taps.0.lock().ok()?.push(Arc::downgrade(input));
+        }
         Some(recorder)
     }
 }
 
-impl AudioRecording for Recorder {
+impl Recording for Recorder {
+    fn has_data(&self) -> bool {
+        self.bytes.lock().is_ok_and(|bytes| !bytes.is_empty())
+    }
+    fn video_frame(&self, rgba: Vec<u8>, pts_ns: u64, duration_ns: u64) -> Result<(), ()> {
+        let video = self.video.as_ref().ok_or(())?;
+        if video.current_level_bytes() > 16 * 1024 * 1024 {
+            return Ok(());
+        }
+        let mut buffer = gst::Buffer::from_mut_slice(rgba);
+        let frame = buffer.make_mut();
+        frame.set_pts(gst::ClockTime::from_nseconds(pts_ns));
+        frame.set_duration(gst::ClockTime::from_nseconds(duration_ns));
+        video.push_buffer(buffer).map_err(|_| ())?;
+        self.has_frame.store(true, Ordering::Release);
+        Ok(())
+    }
     fn pause(&self, paused: bool) {
-        self.input.paused.store(paused, Ordering::Release);
+        if let Some(input) = &self.input {
+            input.paused.store(paused, Ordering::Release);
+        }
     }
     fn take_bytes(&self) -> Vec<u8> {
         self.bytes
@@ -142,15 +215,22 @@ impl AudioRecording for Recorder {
     }
     fn finish(self: Box<Self>) -> Result<Vec<u8>, ()> {
         self.pause(true);
-        // Drain a push that already passed the pause check before sending EOS.
-        drop(self.input.format.lock().map_err(|_| ())?);
-        if self.input.failed.load(Ordering::Acquire) {
-            return Err(());
+        let mut has_data = self.has_frame.load(Ordering::Acquire);
+        if let Some(input) = &self.input {
+            // Drain a push that already passed the pause check before sending EOS.
+            drop(input.format.lock().map_err(|_| ())?);
+            if input.failed.load(Ordering::Acquire) {
+                return Err(());
+            }
+            has_data |= input.timestamp.load(Ordering::Acquire) > 0;
+            input.src.end_of_stream().map_err(|_| ())?;
         }
-        if self.input.timestamp.load(Ordering::Acquire) == 0 {
+        if let Some(video) = &self.video {
+            video.end_of_stream().map_err(|_| ())?;
+        }
+        if !has_data {
             return Ok(Vec::new());
         }
-        self.input.src.end_of_stream().map_err(|_| ())?;
         let message = self
             .pipeline
             .bus()
@@ -160,7 +240,7 @@ impl AudioRecording for Recorder {
                 &[gst::MessageType::Eos, gst::MessageType::Error],
             )
             .ok_or(())?;
-        if message.type_() != gst::MessageType::Eos || self.input.failed.load(Ordering::Acquire) {
+        if message.type_() != gst::MessageType::Eos {
             return Err(());
         }
         Ok(self.take_bytes())

@@ -53,6 +53,18 @@ pub trait Backend: Send + Sync {
         audio_renderer: Option<Arc<Mutex<dyn AudioRenderer>>>,
         gl_context: Box<dyn PlayerGLContext>,
     ) -> Arc<Mutex<dyn Player>>;
+    fn supports_webm_video_recording(&self) -> bool {
+        false
+    }
+    fn record_webm(
+        &self,
+        _audio: Option<MediaStreamId>,
+        _video: Option<(u32, u32)>,
+        _audio_rate: u32,
+        _video_rate: u32,
+    ) -> Option<Box<dyn streams::Recording>> {
+        None
+    }
     fn supports_webm_audio_recording(&self) -> bool {
         false
     }
