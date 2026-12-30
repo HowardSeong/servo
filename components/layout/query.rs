@@ -94,6 +94,56 @@ bitflags! {
     }
 }
 
+/// A single in-flow box needs only ancestor content origins when no scroll
+/// offsets or spatial transforms apply. Require the actual fragment chain
+/// to match every parent edge, including the root. Anonymous wrappers,
+/// fragmentation and out-of-flow placement use the general query instead.
+pub(crate) fn in_flow_border_box(
+    tree: &FragmentTree,
+    mut node: ServoLayoutNode<'_>,
+) -> Option<PhysicalRect<Au>> {
+    fn single_box(node: ServoLayoutNode<'_>) -> Option<Arc<BoxFragment>> {
+        node.with_fragments(|fragments| match fragments {
+            [Fragment::Box(fragment)] => Some(fragment.clone()),
+            _ => None,
+        })
+    }
+
+    let mut current = single_box(node)?;
+    let mut rect = current.border_rect();
+    loop {
+        let flags = current.base.flags;
+        {
+            let style = current.style();
+            if style.get_box().position != Position::Static ||
+                style.has_transform_or_perspective_style() ||
+                style.establishes_scroll_container(flags) ||
+                style.in_top_layer() ||
+                flags.intersects(FragmentFlags::IS_COLLAPSED | FragmentFlags::IS_SVG_FOREIGN_OBJECT)
+            {
+                return None;
+            }
+        }
+        if current.is_root_element() {
+            if !Arc::ptr_eq(&tree.root_box_fragment()?, &current) {
+                return None;
+            }
+            rect = rect.translate(tree.initial_containing_block.origin.to_vector());
+            return transform_au_rectangle(rect, FastLayoutTransform::identity());
+        }
+
+        node = node.offset_parent_candidate()?;
+        let parent = single_box(node)?;
+        if !parent.children.iter().any(|child| {
+            matches!(child, Fragment::Box(fragment) if Arc::ptr_eq(fragment, &current))
+        }) {
+            return None;
+        }
+        rect = rect.translate(parent.content_rect().origin.to_vector());
+        current = parent;
+    }
+}
+
 pub(crate) fn process_box_area_request(
     layout_thread: &LayoutThread,
     stacking_context_tree: &StackingContextTree,

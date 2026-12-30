@@ -27,6 +27,10 @@ pub struct FragmentTree {
     ///   that have the initial containing block.
     pub(crate) root_fragments: Vec<Fragment>,
 
+    /// Verify a single path at most once per tree. Bulk geometry reads should
+    /// share the normal stacking tree instead of repeatedly scanning siblings.
+    pub(crate) tried_in_flow_border_box: Cell<bool>,
+
     /// The scrollable overflow rectangle for the entire tree
     /// <https://drafts.csswg.org/css-overflow/#scrollable>
     scrollable_overflow: Cell<Option<PhysicalRect<Au>>>,
@@ -46,6 +50,7 @@ impl FragmentTree {
     ) -> Self {
         Self {
             root_fragments,
+            tried_in_flow_border_box: Cell::new(false),
             scrollable_overflow: Cell::default(),
             initial_containing_block,
             viewport_scroll_sensitivity,

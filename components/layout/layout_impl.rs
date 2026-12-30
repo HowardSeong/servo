@@ -469,6 +469,23 @@ impl Layout for LayoutThread {
         })
     }
 
+    fn try_in_flow_border_box(&self, node: TrustedNodeAddress) -> Option<Rect<Au, CSSPixel>> {
+        if !self.need_new_stacking_context_tree.get() ||
+            !self.saved_scroll_offsets.borrow().is_empty()
+        {
+            return None;
+        }
+        with_layout_state(|| {
+            let tree = self.fragment_tree.borrow();
+            let tree = tree.as_ref()?;
+            if tree.tried_in_flow_border_box.replace(true) {
+                return None;
+            }
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            crate::query::in_flow_border_box(tree, node)
+        })
+    }
+
     /// Part of <https://drafts.csswg.org/cssom-view-1/#element-get-the-bounding-box>.
     #[servo_tracing::instrument(skip_all)]
     fn query_box_area(
@@ -1183,6 +1200,19 @@ impl LayoutThread {
         }
     }
 
+    fn necessary_reflow_phases(&self, goal: &ReflowGoal) -> ReflowPhases {
+        // A synchronous geometry read can shrink a scroller temporarily.
+        // Commit clamps and report scroll events before script can grow it again.
+        if matches!(
+            goal,
+            ReflowGoal::LayoutQuery(QueryMsg::OffsetSizeQuery | QueryMsg::InFlowBorderBox)
+        ) && !self.saved_scroll_offsets.borrow().is_empty()
+        {
+            return ReflowPhases::StackingContextTreeConstruction;
+        }
+        ReflowPhases::necessary(goal)
+    }
+
     /// In some cases, if a restyle isn't necessary we can skip doing any work for layout
     /// entirely. This check allows us to return early from layout without doing any work
     /// at all.
@@ -1202,7 +1232,7 @@ impl LayoutThread {
 
         // If we have a fragment tree and it's up-to-date and this reflow
         // doesn't need more reflow results, we can skip the rest of layout.
-        let necessary_phases = ReflowPhases::necessary(&reflow_request.reflow_goal);
+        let necessary_phases = self.necessary_reflow_phases(&reflow_request.reflow_goal);
         if necessary_phases.is_empty() {
             return true;
         }
@@ -1843,7 +1873,7 @@ impl LayoutThread {
     }
 
     fn build_stacking_context_tree_for_reflow(&self, reflow_request: &ReflowRequest) -> bool {
-        if !ReflowPhases::necessary(&reflow_request.reflow_goal)
+        if !self.necessary_reflow_phases(&reflow_request.reflow_goal)
             .contains(ReflowPhases::StackingContextTreeConstruction)
         {
             return false;
@@ -1921,7 +1951,7 @@ impl LayoutThread {
         image_resolver: &Arc<ImageResolver>,
         reflow_statistics: &mut ReflowStatistics,
     ) -> bool {
-        if !ReflowPhases::necessary(&reflow_request.reflow_goal)
+        if !self.necessary_reflow_phases(&reflow_request.reflow_goal)
             .contains(ReflowPhases::DisplayListConstruction)
         {
             return false;
@@ -2494,6 +2524,7 @@ impl ReflowPhases {
                 QueryMsg::OffsetParentQuery |
                 QueryMsg::ScrollingAreaOrOffsetQuery |
                 QueryMsg::TextIndexOrSegmentQuery => Self::StackingContextTreeConstruction,
+                QueryMsg::InFlowBorderBox |
                 QueryMsg::OffsetSizeQuery |
                 QueryMsg::ClientRectQuery |
                 QueryMsg::CurrentCSSZoomQuery |

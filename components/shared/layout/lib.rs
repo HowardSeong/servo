@@ -433,6 +433,8 @@ pub trait Layout {
         possible_descendant: TrustedNodeAddress,
     ) -> bool;
     fn query_padding(&self, node: TrustedNodeAddress) -> Option<PhysicalSides<Au>>;
+    /// Try to answer a border box query before building the full spatial tree.
+    fn try_in_flow_border_box(&self, node: TrustedNodeAddress) -> Option<Rect<Au, CSSPixel>>;
     fn query_box_area(
         &self,
         node: TrustedNodeAddress,
@@ -687,6 +689,7 @@ pub enum ScrollContainerResponse {
 #[derive(Debug, PartialEq)]
 pub enum QueryMsg {
     BoxArea,
+    InFlowBorderBox,
     BoxAreas,
     ClientRectQuery,
     CurrentCSSZoomQuery,

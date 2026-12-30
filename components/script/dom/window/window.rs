@@ -3382,7 +3382,18 @@ impl Window {
         area: BoxAreaType,
         exclude_transform_and_inline: bool,
     ) -> Option<Rect<Au, CSSPixel>> {
-        self.layout_reflow(cx, QueryMsg::BoxArea);
+        if matches!(area, BoxAreaType::Border) && !exclude_transform_and_inline {
+            self.layout_reflow(cx, QueryMsg::InFlowBorderBox);
+            if let Some(rect) = self
+                .layout
+                .borrow()
+                .try_in_flow_border_box(node.to_trusted_node_address())
+            {
+                return Some(rect);
+            }
+        } else {
+            self.layout_reflow(cx, QueryMsg::BoxArea);
+        }
         self.box_area_query_without_reflow(node, area, exclude_transform_and_inline)
     }
 
