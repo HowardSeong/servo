@@ -3160,6 +3160,13 @@ impl GlobalScope {
         self.inherited_secure_context
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#cross-origin-isolated-capability>
+    pub(crate) fn cross_origin_isolated(&self) -> bool {
+        // Servo does not yet establish isolated agent clusters. Neither a
+        // secure context nor response headers alone confer this capability.
+        false
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#secure-context>
     pub(crate) fn is_secure_context(&self) -> bool {
         // This differs from the specification, but it seems that
