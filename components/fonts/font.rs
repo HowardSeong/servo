@@ -1342,6 +1342,37 @@ impl FontGroup {
         }
     }
 
+    /// Return a single already-resolved primary font only when every printable
+    /// ASCII character in the run can use it. Missing coverage or a pending
+    /// stylesheet face must go through the normal per-character lookup.
+    pub fn cached_font_for_printable_ascii(&self, text: &str) -> Option<FontRef> {
+        if self.descriptor.variant == font_variant_caps::T::SmallCaps ||
+            !text.as_bytes().first().is_some_and(u8::is_ascii)
+        {
+            return None;
+        }
+        let family = self.families.first()?;
+        if !family.stylesheet_faces.get()?.is_empty() {
+            return None;
+        }
+        let member = family.members.get()?.first()?;
+        let font = member.font.get()?.as_ref()?;
+        // Digits, '*' and '#' prefer text presentation. Leave color fonts
+        // and unicode-range filtering to the normal selection algorithm.
+        if font.has_color_bitmap_or_colr_table() || member.template.descriptor().unicode_range.is_some() {
+            return None;
+        }
+        let cache = font.cached_shape_data.read();
+        for byte in text.bytes() {
+            if !(b' '..=b'~').contains(&byte) ||
+                !matches!(cache.glyph_indices.get(&char::from(byte)), Some(Some(_)))
+            {
+                return None;
+            }
+        }
+        Some(font.clone())
+    }
+
     /// Finds the first font, or else the first fallback font, which contains a glyph for
     /// `codepoint`. If no such font is found, returns the first available font or fallback font
     /// (which will cause a "glyph not found" character to be rendered). If no font at all can be

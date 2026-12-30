@@ -616,6 +616,57 @@ impl TextRun {
 
         let text_run_text =
             &formatting_context_text[Utf8CodeUnits::to_usize_range(&self.text_range)];
+        let make_info = |font: FontRef, script, orientation, bidi_level| {
+            let alternates = layout_context
+                .font_context
+                .resolve_font_variant_alternate_identifiers_for(
+                    &font,
+                    &alternates,
+                    layout_context.style_context.stylist,
+                );
+            FontAndScriptInfo {
+                script,
+                orientation,
+                font_info: Arc::new(FontInfo {
+                    font,
+                    bidi_level,
+                    language: language.clone(),
+                    language_override,
+                    word_spacing,
+                    letter_spacing,
+                    text_rendering,
+                    kerning,
+                    ligatures,
+                    numeric,
+                    east_asian,
+                    feature_settings: feature_settings.clone(),
+                    alternates,
+                    position,
+                }),
+            }
+        };
+
+        // Printable ASCII has only Latin and Common script characters. With
+        // no bidi levels or vertical orientation to split the run, one check
+        // of the primary font's glyph cache can prove the entire segment.
+        if bidi_levels.info.is_none() &&
+            !parent_style.writing_mode.is_vertical() &&
+            let Some(font) = font_group.cached_font_for_printable_ascii(text_run_text)
+        {
+            let script = if text_run_text.bytes().any(|byte| byte.is_ascii_alphabetic()) {
+                Script::Latin
+            } else {
+                Script::Common
+            };
+            let info = make_info(font, script, TypesetOrientation::Horizontal, Level::ltr());
+            results.push(TextRunItem::TextSegment(Box::new(TextRunSegment::new(
+                info,
+                self.text_range.clone(),
+                self.run_data.character_range_in_ifc_text.clone(),
+            ))));
+            return results;
+        }
+
         let char_iterator = TwoCharsAtATimeIterator::new(text_run_text.chars());
 
         // The next bytes index of the character within the entire inline formatting context's text.
@@ -710,34 +761,7 @@ impl TextRun {
                 continue;
             };
 
-            let alternates = layout_context
-                .font_context
-                .resolve_font_variant_alternate_identifiers_for(
-                    &font,
-                    &alternates,
-                    layout_context.style_context.stylist,
-                );
-            let info = FontAndScriptInfo {
-                script,
-                orientation,
-                font_info: Arc::new(FontInfo {
-                    font,
-                    bidi_level,
-                    language: language.clone(),
-                    language_override,
-                    word_spacing,
-                    letter_spacing,
-                    text_rendering,
-                    kerning,
-                    ligatures,
-                    numeric,
-                    east_asian,
-                    feature_settings: feature_settings.clone(),
-                    alternates,
-                    position,
-                }),
-            };
-
+            let info = make_info(font, script, orientation, bidi_level);
             finish_current_segment(&mut current, &mut results);
             assert!(current.is_none());
 
