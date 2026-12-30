@@ -49,6 +49,8 @@ mod sharedworker_manager;
 pub mod test;
 mod unminify;
 mod url;
+#[cfg(feature = "v8-native")]
+mod v8_native;
 mod window_named_properties;
 mod xpath;
 

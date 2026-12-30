@@ -17,6 +17,7 @@ path = "lib.rs"
 [features]
 # Optional XML name and parent-dependent structural selector rules.
 legacy-dom = []
+v8-native = []
 bluetooth = ['servo-bluetooth-traits', 'script_bindings/bluetooth']
 # Allow brotli to be used in stream/compressionstream
 brotli-compression-stream = ["dep:brotli"]

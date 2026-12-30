@@ -4953,6 +4953,20 @@ impl ScriptThread {
         let mut realm = enter_auto_realm(cx, global_scope);
         let cx = &mut realm.current_realm();
 
+        #[cfg(feature = "v8-native")]
+        if script == "/* rook-v8-fixture-v1 */" {
+            let value = crate::v8_native::run(cx, &window.Document());
+            let _ = self.senders.pipeline_to_constellation_sender.send((
+                webview_id,
+                pipeline_id,
+                ScriptToConstellationMessage::FinishJavaScriptEvaluation(
+                    evaluation_id,
+                    Ok(embedder_traits::JSValue::String(value)),
+                ),
+            ));
+            return;
+        }
+
         rooted!(&in(cx) let mut return_value = UndefinedValue());
         if let Err(err) = global_scope.evaluate_js_on_global(
             cx,
