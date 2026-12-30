@@ -5,7 +5,6 @@
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
-use std::thread::Builder;
 
 use byte_slice_cast::*;
 use gstreamer;
@@ -114,18 +113,15 @@ impl AudioSink for GStreamerAudioSink {
         // Allow only a single chunk.
         self.appsrc.set_max_bytes(1);
 
-        let appsrc = self.appsrc.clone();
-        Builder::new()
-            .name("GstAppSrcCallbacks".to_owned())
-            .spawn(move || {
-                let need_data = move |_: &AppSrc, _: u32| {
-                    if let Err(e) = graph_thread_channel.send(AudioRenderThreadMsg::SinkNeedData) {
-                        log::warn!("Error sending need data event: {:?}", e);
-                    }
-                };
-                appsrc.set_callbacks(AppSrcCallbacks::builder().need_data(need_data).build());
-            })
-            .unwrap();
+        // Install before play() can request the first quantum. GStreamer
+        // invokes this callback on its own streaming thread.
+        let need_data = move |_: &AppSrc, _: u32| {
+            if let Err(e) = graph_thread_channel.send(AudioRenderThreadMsg::SinkNeedData) {
+                log::warn!("Error sending need data event: {:?}", e);
+            }
+        };
+        self.appsrc
+            .set_callbacks(AppSrcCallbacks::builder().need_data(need_data).build());
 
         let appsrc = self.appsrc.as_ref().clone().upcast();
         let resample = gstreamer::ElementFactory::make("audioresample")
