@@ -667,14 +667,7 @@ impl ServiceWorkerGlobalScope {
                 let cx = &mut realm.current_realm();
 
                 rooted!(&in(cx) let mut message = UndefinedValue());
-                let client = Client::new(
-                    cx,
-                    scope.upcast(),
-                    self.swmanager_sender.clone(),
-                    self.scope_url.clone(),
-                    msg.client,
-                    self.worker_id,
-                );
+                let client = self.client_object(cx, msg.client);
                 if let Ok(ports) =
                     structuredclone::read(cx, scope.upcast(), msg.data, message.handle_mut())
                 {
@@ -753,6 +746,38 @@ impl ServiceWorkerGlobalScope {
 
     pub(crate) fn event_loop_sender(&self) -> ScriptEventLoopSender {
         ScriptEventLoopSender::ServiceWorker(self.own_sender.clone())
+    }
+
+    pub(crate) fn client_object(
+        &self,
+        cx: &mut JSContext,
+        client: servo_constellation_traits::ServiceWorkerClient,
+    ) -> DomRoot<Client> {
+        Client::new(
+            cx,
+            self.upcast(),
+            self.swmanager_sender.clone(),
+            self.scope_url(),
+            client,
+            self.worker_id,
+        )
+    }
+
+    pub(crate) fn query_clients(
+        &self,
+        include_uncontrolled: bool,
+        reply: servo_base::generic_channel::GenericCallback<
+            Vec<servo_constellation_traits::ServiceWorkerClient>,
+        >,
+    ) -> bool {
+        self.swmanager_sender
+            .send(ServiceWorkerMsg::QueryClients(
+                self.scope_url(),
+                self.worker_id,
+                include_uncontrolled,
+                reply,
+            ))
+            .is_ok()
     }
 
     pub(crate) fn claim_clients(

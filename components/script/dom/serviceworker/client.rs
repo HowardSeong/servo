@@ -65,16 +65,16 @@ impl Client {
         client: ServiceWorkerClient,
         worker_id: ServiceWorkerId,
     ) -> DomRoot<Client> {
-        reflect_dom_object(
-            cx,
-            Box::new(Client::new_inherited(
-                swmanager_sender,
-                scope_url,
-                client,
-                worker_id,
-            )),
-            global,
-        )
+        let is_window = !matches!(client.frame, ServiceWorkerClientFrame::Worker);
+        let client = Client::new_inherited(swmanager_sender, scope_url, client, worker_id);
+        if is_window {
+            return DomRoot::upcast(crate::dom::windowclient::WindowClient::new(cx, global, client));
+        }
+        reflect_dom_object(cx, Box::new(client), global)
+    }
+
+    pub(crate) fn snapshot(&self) -> &ServiceWorkerClient {
+        &self.client
     }
 
     /// <https://w3c.github.io/ServiceWorker/#dom-client-postmessage-message-options>
@@ -148,6 +148,14 @@ impl ClientMethods<crate::DomTypeHolder> for Client {
             ServiceWorkerClientFrame::TopLevel => FrameType::Top_level,
             ServiceWorkerClientFrame::Auxiliary => FrameType::Auxiliary,
             ServiceWorkerClientFrame::Worker => FrameType::None,
+        }
+    }
+
+    fn Type(&self) -> crate::dom::bindings::codegen::Bindings::ClientsBinding::ClientType {
+        use crate::dom::bindings::codegen::Bindings::ClientsBinding::ClientType;
+        match self.client.frame {
+            ServiceWorkerClientFrame::Worker => ClientType::Worker,
+            _ => ClientType::Window,
         }
     }
 

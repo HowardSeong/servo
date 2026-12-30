@@ -166,6 +166,17 @@ pub enum ScriptThreadMessage {
         /// The active registration and competing scopes.
         claim: servo_constellation_traits::ServiceWorkerClaim,
     },
+    /// Snapshot a same-origin window for a service worker.
+    QueryWindowClient {
+        /// Candidate document.
+        pipeline_id: PipelineId,
+        /// Origin checked again against the live document.
+        origin: ImmutableOrigin,
+        /// Required controller unless uncontrolled clients are included.
+        controller: Option<ServiceWorkerId>,
+        /// None for inactive or ineligible documents.
+        reply: GenericCallback<Option<servo_constellation_traits::ServiceWorkerClient>>,
+    },
     /// Fire an updatefound event on a service worker registration.
     ServiceWorkerUpdateFound {
         /// The identity of the service worker registration.

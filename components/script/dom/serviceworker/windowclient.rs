@@ -16,7 +16,32 @@ pub(crate) struct WindowClient {
     client: Client,
 }
 
+impl WindowClient {
+    pub(crate) fn new(
+        cx: &mut JSContext,
+        global: &crate::dom::globalscope::GlobalScope,
+        client: Client,
+    ) -> script_bindings::root::DomRoot<Self> {
+        script_bindings::reflector::reflect_dom_object(cx, Box::new(Self { client }), global)
+    }
+}
+
 impl WindowClientMethods<crate::DomTypeHolder> for WindowClient {
+    fn Focused(&self) -> bool {
+        self.client.snapshot().focused
+    }
+
+    fn VisibilityState(
+        &self,
+    ) -> crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentVisibilityState {
+        use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentVisibilityState;
+        if self.client.snapshot().visible {
+            DocumentVisibilityState::Visible
+        } else {
+            DocumentVisibilityState::Hidden
+        }
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#dom-windowclient-focus>
     fn Focus(&self, cx: &mut JSContext) -> RootedPromise {
         // TODO: Implement

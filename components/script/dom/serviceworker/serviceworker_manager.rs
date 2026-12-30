@@ -465,6 +465,24 @@ impl ServiceWorkerManager {
                     worker.forward_dom_message(msg);
                 }
             },
+            ServiceWorkerMsg::QueryClients(scope, id, include_uncontrolled, reply) => {
+                if self
+                    .registrations
+                    .get(&scope)
+                    .and_then(|registration| registration.worker_by_id(id))
+                    .is_none()
+                    || self
+                        .constellation_sender
+                        .send(ServiceWorkerManagerMsg::QueryClients(
+                            scope.origin(),
+                            (!include_uncontrolled).then_some(id),
+                            reply.clone(),
+                        ))
+                        .is_err()
+                {
+                    let _ = reply.send(Vec::new());
+                }
+            },
             ServiceWorkerMsg::ClaimClients(scope, id, reply) => {
                 let Some(worker) = self
                     .registrations

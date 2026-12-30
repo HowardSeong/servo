@@ -313,14 +313,37 @@ impl ServiceWorkerContainer {
         self.result_callback()
     }
 
-    pub(crate) fn message_client(
-        &self,
-        frame: servo_constellation_traits::ServiceWorkerClientFrame,
-    ) -> servo_constellation_traits::ServiceWorkerClient {
+    pub(crate) fn message_client(&self) -> servo_constellation_traits::ServiceWorkerClient {
+        use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
+            DocumentMethods, DocumentVisibilityState,
+        };
+        use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+        use servo_constellation_traits::ServiceWorkerClientFrame;
+        let global = self.global();
+        let (frame, focused, visible) =
+            if let Some(window) = global.downcast::<crate::dom::window::Window>() {
+                let frame = if !window.is_top_level() {
+                    ServiceWorkerClientFrame::Nested
+                } else if window.window_proxy().has_opener() {
+                    ServiceWorkerClientFrame::Auxiliary
+                } else {
+                    ServiceWorkerClientFrame::TopLevel
+                };
+                let document = window.Document();
+                (
+                    frame,
+                    document.HasFocus(),
+                    document.VisibilityState() == DocumentVisibilityState::Visible,
+                )
+            } else {
+                (ServiceWorkerClientFrame::Worker, false, false)
+            };
         servo_constellation_traits::ServiceWorkerClient {
-            url: self.global().creation_url(),
+            url: global.creation_url(),
             id: self.client_id.clone(),
             frame,
+            focused,
+            visible,
             destination: self.result_callback(),
         }
     }

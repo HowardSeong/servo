@@ -135,22 +135,10 @@ impl ServiceWorker {
         use crate::dom::window::Window;
         use crate::dom::workerglobalscope::WorkerGlobalScope;
 
-        use servo_constellation_traits::ServiceWorkerClientFrame;
-
         let client = if let Some(window) = incumbent.downcast::<Window>() {
-            let frame = if !window.is_top_level() {
-                ServiceWorkerClientFrame::Nested
-            } else if window.window_proxy().has_opener() {
-                ServiceWorkerClientFrame::Auxiliary
-            } else {
-                ServiceWorkerClientFrame::TopLevel
-            };
-            window.Navigator(cx).ServiceWorker(cx).message_client(frame)
+            window.Navigator(cx).ServiceWorker(cx).message_client()
         } else if let Some(worker) = incumbent.downcast::<WorkerGlobalScope>() {
-            worker
-                .Navigator(cx)
-                .ServiceWorker(cx)
-                .message_client(ServiceWorkerClientFrame::Worker)
+            worker.Navigator(cx).ServiceWorker(cx).message_client()
         } else {
             return Err(Error::InvalidState(None));
         };

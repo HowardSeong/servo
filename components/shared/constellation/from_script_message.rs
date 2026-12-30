@@ -101,6 +101,12 @@ pub struct ServiceWorkerClaim {
 #[derive(Debug, Deserialize, Serialize)]
 pub enum ServiceWorkerManagerMsg {
     ClaimClients(ServiceWorkerClaim, GenericCallback<bool>),
+    /// Collect live window clients for a service worker.
+    QueryClients(
+        ImmutableOrigin,
+        Option<ServiceWorkerId>,
+        GenericCallback<Vec<ServiceWorkerClient>>,
+    ),
     /// <https://w3c.github.io/ServiceWorker/#update-worker-state>
     UpdateWorkerState {
         /// The identity of the service worker.
@@ -318,6 +324,8 @@ pub enum ServiceWorkerClientFrame {
 pub struct ServiceWorkerClient {
     pub id: String,
     pub url: ServoUrl,
+    pub focused: bool,
+    pub visible: bool,
     pub frame: ServiceWorkerClientFrame,
     pub destination: GenericCallback<ServiceWorkerAlgorithmResult>,
 }
@@ -351,6 +359,13 @@ pub struct SWManagerSenders {
 #[derive(Debug, Deserialize, Serialize)]
 pub enum ServiceWorkerMsg {
     ClaimClients(ServoUrl, ServiceWorkerId, GenericCallback<bool>),
+    /// Collect live window clients for a service worker.
+    QueryClients(
+        ServoUrl,
+        ServiceWorkerId,
+        bool,
+        GenericCallback<Vec<ServiceWorkerClient>>,
+    ),
     /// Timeout message sent by active service workers
     Timeout(ServoUrl),
     /// Message sent by constellation to forward to a running service worker

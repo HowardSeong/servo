@@ -1831,6 +1831,29 @@ impl ScriptThread {
             } => {
                 self.handle_service_worker_update_found(pipeline_id, registration_id);
             },
+            ScriptThreadMessage::QueryWindowClient {
+                pipeline_id,
+                origin,
+                controller,
+                reply,
+            } => {
+                let global = self.documents.borrow().find_global(pipeline_id);
+                let client = global.and_then(|global| {
+                    if !global.is_secure_context() || *global.origin().immutable() != origin {
+                        return None;
+                    }
+                    let window = global.as_window();
+                    if !window.Document().is_fully_active() {
+                        return None;
+                    }
+                    let container = window.Navigator(cx).ServiceWorker(cx);
+                    if controller.is_some() && controller != container.controller_id() {
+                        return None;
+                    }
+                    Some(container.message_client())
+                });
+                let _ = reply.send(client);
+            },
             ScriptThreadMessage::ClaimClient { pipeline_id, claim } => {
                 let global = self.documents.borrow().find_global(pipeline_id);
                 if let Some(global) = global {

@@ -5,5 +5,14 @@
 // https://w3c.github.io/ServiceWorker/#clients-interface
 [Exposed=ServiceWorker, Pref="dom_serviceworker_enabled"]
 interface Clients {
+  [NewObject] Promise<(Client or undefined)> get(DOMString id);
+  [NewObject] Promise<sequence<Client>> matchAll(optional ClientQueryOptions options = {});
   [NewObject] Promise<undefined> claim();
+};
+
+enum ClientType { "window", "worker", "sharedworker", "all" };
+
+dictionary ClientQueryOptions {
+  boolean includeUncontrolled = false;
+  ClientType type = "window";
 };

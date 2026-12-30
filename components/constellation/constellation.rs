@@ -1335,6 +1335,46 @@ where
 
     fn handle_request_from_service_worker_manager(&mut self, message: ServiceWorkerManagerMsg) {
         match message {
+            ServiceWorkerManagerMsg::QueryClients(origin, controller, reply) => {
+                use servo_constellation_traits::ServiceWorkerClient;
+                // The last callback handle closes even if a document disappears before replying.
+                struct Collection {
+                    clients: Vec<ServiceWorkerClient>,
+                    reply: GenericCallback<Vec<ServiceWorkerClient>>,
+                }
+                impl Drop for Collection {
+                    fn drop(&mut self) {
+                        self.clients.sort_by_key(|client| !client.focused);
+                        let _ = self.reply.send(std::mem::take(&mut self.clients));
+                    }
+                }
+                let mut collection = Collection {
+                    clients: Vec::new(),
+                    reply,
+                };
+                if let Ok(callback) =
+                    GenericCallback::<Option<ServiceWorkerClient>>::new(move |result| {
+                        if let Ok(Some(client)) = result {
+                            collection.clients.push(client);
+                        }
+                    })
+                {
+                    for pipeline in self
+                        .pipelines
+                        .values()
+                        .filter(|pipeline| pipeline.url.origin() == origin)
+                    {
+                        let _ = pipeline
+                            .event_loop
+                            .send(ScriptThreadMessage::QueryWindowClient {
+                                pipeline_id: pipeline.id,
+                                origin: origin.clone(),
+                                controller,
+                                reply: callback.clone(),
+                            });
+                    }
+                }
+            },
             ServiceWorkerManagerMsg::ClaimClients(claim, reply) => {
                 let origin = claim.controller.scope_url.origin();
                 for pipeline in self
