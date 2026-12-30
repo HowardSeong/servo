@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use super::mp4_init::{AppendWindow, FragmentIndex};
+use super::webm_index::WebmIndex;
 use crate::dom::bindings::buffer_source::get_buffer_source_copy;
 use crate::dom::bindings::codegen::Bindings::HTMLMediaElementBinding::HTMLMediaElementMethods;
 use crate::dom::bindings::codegen::Bindings::SourceBufferBinding::{
@@ -33,6 +34,8 @@ pub(crate) struct SourceBuffer {
     kind: DomRefCell<String>,
     #[no_trace]
     index: DomRefCell<FragmentIndex>,
+    #[no_trace]
+    webm: DomRefCell<WebmIndex>,
     init_bytes: DomRefCell<Vec<u8>>,
     cached_ranges: MutNullableDom<TimeRanges>,
     #[no_trace]
@@ -61,6 +64,7 @@ impl SourceBuffer {
                 source: Dom::from_ref(source),
                 kind: DomRefCell::new(kind),
                 index: Default::default(),
+                webm: Default::default(),
                 init_bytes: Default::default(),
                 cached_ranges: Default::default(),
                 metadata: Default::default(),
@@ -83,6 +87,16 @@ impl SourceBuffer {
             .to_ascii_lowercase()
             .starts_with("audio/")
     }
+    fn is_webm_video(&self) -> bool {
+        self.kind
+            .borrow()
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .eq_ignore_ascii_case("video/webm")
+    }
+
     pub(crate) fn is_mp4(&self) -> bool {
         self.kind
             .borrow()
@@ -118,8 +132,16 @@ impl SourceBuffer {
         }
     }
 
+    fn untrimmed_limits(&self) -> (f64, f64) {
+        if self.is_webm_video() {
+            self.webm.borrow().limits()
+        } else {
+            self.index.borrow().duration_limits()
+        }
+    }
+
     pub(crate) fn duration_limits(&self) -> (f64, f64) {
-        let (latest, end) = self.index.borrow().duration_limits();
+        let (latest, end) = self.untrimmed_limits();
         match self.source.cutoff() {
             Some(cutoff) => (latest.min(cutoff), end.min(cutoff)),
             None => (latest, end),
@@ -127,7 +149,11 @@ impl SourceBuffer {
     }
 
     pub(crate) fn ranges(&self) -> Option<TimeRangesContainer> {
-        let ranges = self.index.borrow().buffered(self.source.ended())?;
+        let ranges = if self.is_webm_video() {
+            self.webm.borrow().buffered()?
+        } else {
+            self.index.borrow().buffered(self.source.ended())?
+        };
         let Some(cutoff) = self.source.cutoff() else {
             return Some(ranges);
         };
@@ -168,6 +194,11 @@ impl SourceBuffer {
             self.offset.set(window.offset);
             parsed
         } else {
+            if self.is_webm_video() {
+                let unmodified = !self.sequence.get() && self.offset.get() == 0. &&
+                    self.start.get() == 0. && self.end.get() == f64::INFINITY;
+                self.webm.borrow_mut().append(&bytes, unmodified);
+            }
             (bytes, None)
         };
         if bytes.is_empty() {
@@ -201,7 +232,7 @@ impl SourceBuffer {
             self.source.update_metadata(cx);
         }
         if let Ok(element) = self.source.element() {
-            let (_, end) = self.index.borrow().duration_limits();
+            let (_, end) = self.untrimmed_limits();
             self.source.extend_duration(end);
             element.resume_buffered_seek();
         }
@@ -342,6 +373,7 @@ impl SourceBufferMethods<crate::DomTypeHolder> for SourceBuffer {
         self.source.open()?;
         self.cancel();
         self.index.borrow_mut().reset_parser();
+        self.webm.borrow_mut().reset_parser();
         self.init_bytes.borrow_mut().clear();
         self.start.set(0.);
         self.end.set(f64::INFINITY);

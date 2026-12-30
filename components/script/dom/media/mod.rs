@@ -18,6 +18,7 @@ pub(crate) mod mediasource;
 pub(crate) mod mediastream;
 pub(crate) mod mediastreamtrack;
 mod mp4_init;
+mod webm_index;
 pub(crate) mod sourcebuffer;
 pub(crate) mod sourcebufferlist;
 pub(crate) mod videotrack;
