@@ -24,7 +24,7 @@ use script_bindings::trace::RootedTraceableBox;
 use serde::{Deserialize, Serialize};
 use servo_base::id::PipelineId;
 use servo_config::pref;
-use timers::{BoxedTimerCallback, TimerEventRequest};
+use timers::{BoxedTimerCallback, TimerEventRequest, TimerId};
 
 use crate::dom::bindings::callback::ExceptionHandling::Report;
 use crate::dom::bindings::codegen::Bindings::FunctionBinding::Function;
@@ -103,6 +103,9 @@ pub(crate) struct OneshotTimers {
     ///    original timer is rescheduled when it is the next one to get called.
     #[no_trace]
     expected_event_id: Cell<TimerEventId>,
+    /// The queue head for which the current event is still pending.
+    #[no_trace]
+    scheduled_head: Cell<Option<(OneshotTimerHandle, TimerId)>>,
     /// <https://html.spec.whatwg.org/multipage/#map-of-active-timers>
     /// TODO this should also be used for the other timers
     /// as per <html.spec.whatwg.org/multipage/#map-of-settimeout-and-setinterval-ids>Z.
@@ -299,6 +302,7 @@ impl OneshotTimers {
             suspended_since: Cell::new(None),
             suspension_offset: Cell::new(Duration::ZERO),
             expected_event_id: Cell::new(TimerEventId(0)),
+            scheduled_head: Cell::new(None),
             map_of_active_timers: Default::default(),
             runsteps_queues: Default::default(),
             next_runsteps_key: Cell::new(1),
@@ -492,6 +496,7 @@ impl OneshotTimers {
             return;
         }
 
+        self.scheduled_head.set(None);
         assert!(self.suspended_since.get().is_none());
 
         let base_time = self.base_time();
@@ -499,6 +504,7 @@ impl OneshotTimers {
         // Since the event id was the expected one, at least one timer should be due.
         if base_time < self.timers.borrow().back().unwrap().data.scheduled_for {
             warn!("Unexpected timing!");
+            self.schedule_timer_call();
             return;
         }
 
@@ -686,6 +692,12 @@ impl OneshotTimers {
             return;
         };
 
+        // A callback can install the next timer (notably setInterval)
+        // before the current batch finishes. Reuse its pending event if
+        // the head is unchanged instead of queuing a second wakeup.
+        if self.scheduled_head.get().is_some_and(|(head, _)| head == timer.data.handle) {
+            return;
+        }
         let expected_event_id = self.invalidate_expected_event_id();
         let context = match timer.data.source {
             TimerSource::FromWorker => {
@@ -713,10 +725,17 @@ impl OneshotTimers {
             duration: timer.data.scheduled_for - self.base_time(),
         };
 
-        self.global_scope.schedule_timer(event_request);
+        if let Some(id) = self.global_scope.schedule_timer(event_request) {
+            self.scheduled_head.set(Some((timer.data.handle, id)));
+        }
     }
 
     fn invalidate_expected_event_id(&self) -> TimerEventId {
+        // The scheduler may already have dispatched the event. Keep
+        // checking the generation when its task reaches the script queue.
+        if let Some((_, id)) = self.scheduled_head.take() {
+            self.global_scope.cancel_timer(id);
+        }
         let TimerEventId(currently_expected) = self.expected_event_id.get();
         let next_id = TimerEventId(currently_expected + 1);
         debug!(
@@ -754,6 +773,7 @@ impl OneshotTimers {
     }
 
     pub(crate) fn clear(&self) {
+        self.invalidate_expected_event_id();
         self.timers.borrow_mut().clear();
         self.js_timers.clear();
     }
@@ -947,7 +967,13 @@ impl JsTimers {
             source,
             is_interval,
             is_user_interacting: ScriptThread::is_user_interacting(),
-            nesting_level: 0,
+            nesting_level: if self.nesting_level.get() != 0 &&
+                crate::runtime::job_queue::is_performing_checkpoint(cx)
+            {
+                0
+            } else {
+                self.nesting_level.get()
+            },
             duration: Duration::ZERO,
         };
 
@@ -994,15 +1020,14 @@ impl JsTimers {
         let handle = task.handle;
         let mut active_timers = self.active_timers.borrow_mut();
 
-        // Step 3. If the surrounding agent's event loop's currently running task
-        // is a task that was created by this algorithm, then let nesting level be
-        // the task's timer nesting level. Otherwise, let nesting level be 0.
-        let nesting_level = self.nesting_level.get();
+        // A new timer inherits the calling task's level. Repeating a timer
+        // continues from the previous tick, even after callback cleanup.
+        let nesting_level = task.nesting_level;
 
         let duration = self.user_agent_pad(clamp_duration(nesting_level, task.duration));
         // Step 10. Increment nesting level by one.
         // Step 11. Set task's timer nesting level to nesting level.
-        task.nesting_level = nesting_level + 1;
+        task.nesting_level = nesting_level.saturating_add(1);
 
         // Step 13. Set uniqueHandle to the result of running steps after a timeout given global,
         // "setTimeout/setInterval", timeout, and completionStep.

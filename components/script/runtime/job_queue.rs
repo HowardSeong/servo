@@ -216,6 +216,16 @@ pub(crate) fn enqueue(cx: &JSContext, task: Box<dyn MicrotaskRunnable>) {
     assert!(unsafe { EnqueueMicroTask(cx, &PrivateValue(raw as *const c_void)) });
 }
 
+/// A microtask runs as a separate task even when callback cleanup starts
+/// the checkpoint before the enclosing timer returns to Rust.
+#[expect(unsafe_code)]
+pub(crate) fn is_performing_checkpoint(cx: &JSContext) -> bool {
+    // SAFETY: Servo installs a RustJobQueue for this context before running
+    // script. As in job_queue_microtask_checkpoint, read it on its owner thread.
+    let queue: *mut RustJobQueue = unsafe { GetJobQueue(cx) } as _;
+    unsafe { (*queue).draining }
+}
+
 /// <https://html.spec.whatwg.org/multipage/#perform-a-microtask-checkpoint>
 /// Perform a microtask checkpoint, executing all queued microtasks until the queue is empty.
 #[expect(unsafe_code)]

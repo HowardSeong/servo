@@ -2488,6 +2488,14 @@ impl GlobalScope {
         }
     }
 
+    /// Cancel on the same scheduler that accepted this global's request.
+    pub(crate) fn cancel_timer(&self, id: TimerId) {
+        match self.downcast::<WorkerGlobalScope>() {
+            Some(worker_global) => worker_global.timer_scheduler().cancel_timer(id),
+            None => with_script_thread(|script_thread| script_thread.cancel_timer(id)),
+        }
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#nested-browsing-context>
     pub(crate) fn is_nested_browsing_context(&self) -> bool {
         self.downcast::<Window>()
