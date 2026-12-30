@@ -654,6 +654,10 @@ impl Painter {
     }
 
     pub(crate) fn send_transaction(&mut self, transaction: Transaction) {
+        // WebRender 0.70 queues a CPU-side message here. On Windows, avoid a
+        // WGL context switch just to enqueue it. Render, readback, resize and
+        // renderer teardown each activate their own context before using GL.
+        #[cfg(not(target_os = "windows"))]
         let _ = self.rendering_context.make_current();
         self.webrender_api
             .send_transaction(self.webrender_document, transaction);
