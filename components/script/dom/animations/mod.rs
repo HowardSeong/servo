@@ -11,3 +11,5 @@ pub(crate) mod documenttimeline;
 pub(crate) mod keyframeeffect;
 pub(crate) mod scrolltimeline;
 pub(crate) mod viewtimeline;
+pub(crate) mod viewtransition;
+pub(crate) mod viewtransitiontypeset;

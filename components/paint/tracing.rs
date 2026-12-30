@@ -30,6 +30,7 @@ mod from_constellation {
     impl LogTarget for paint_api::PaintMessage {
         fn log_target(&self) -> &'static str {
             match self {
+                Self::ViewTransition(..) => target!("ViewTransition"),
                 Self::ChangeRunningAnimationsState(..) => target!("ChangeRunningAnimationsState"),
                 Self::SetFrameTreeForWebView(..) => target!("SetFrameTreeForWebView"),
                 Self::SetThrottled(..) => target!("SetThrottled"),

@@ -47,6 +47,7 @@ pub(crate) struct CSSStyleDeclaration {
     /// are used for `getComputedStyle`, while writable ones are used for the `style`
     /// accessors.
     readonly: bool,
+    transition_root: std::cell::Cell<bool>,
     #[no_trace]
     pseudo: Option<PseudoElement>,
 }
@@ -282,6 +283,7 @@ impl CSSStyleDeclaration {
         CSSStyleDeclaration {
             reflector_: Reflector::new(),
             owner,
+            transition_root: std::cell::Cell::new(false),
             readonly: modification_access == CSSModificationAccess::Readonly,
             pseudo,
         }
@@ -320,6 +322,35 @@ impl CSSStyleDeclaration {
         self.readonly && !matches!(self.owner, CSSStyleOwner::CSSRule(..))
     }
 
+    pub(crate) fn mark_view_transition_root(&self) {
+        self.transition_root.set(true);
+    }
+
+    // The root overlay lives in Paint, outside the normal element box tree.
+    // Resolve viewport-dependent used sizes lazily for live computed styles.
+    fn transition_root_value(&self, element: &Element, property: &PropertyId) -> DOMString {
+        use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
+        let window = element.upcast::<Node>().owner_window();
+        let active = window.Document().GetActiveViewTransition().is_some();
+        let value = match property.to_css_string().as_str() {
+            "display" => "block",
+            "position" => "absolute",
+            "inset" | "top" | "left" | "bottom" | "right" => "0px",
+            "width" | "inline-size" if active => {
+                return format!("{}px", window.InnerWidth()).into();
+            },
+            "height" | "block-size" if active => {
+                return format!("{}px", window.InnerHeight()).into();
+            },
+            "width" | "height" | "inline-size" | "block-size" => "auto",
+            "pointer-events" => "none",
+            "opacity" => "1",
+            "transform" => "none",
+            _ => return DOMString::new(),
+        };
+        DOMString::from(value)
+    }
+
     fn get_computed_style(&self, cx: &mut JSContext, property: PropertyId) -> DOMString {
         match self.owner {
             CSSStyleOwner::CSSRule(..) => {
@@ -328,6 +359,9 @@ impl CSSStyleDeclaration {
             CSSStyleOwner::Element(ref element) => {
                 if self.is_empty(cx.no_gc()) {
                     return DOMString::new();
+                }
+                if self.transition_root.get() {
+                    return self.transition_root_value(element, &property);
                 }
                 let node = element.upcast::<Node>();
                 let addr = node.to_trusted_node_address();

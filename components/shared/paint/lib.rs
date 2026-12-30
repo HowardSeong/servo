@@ -82,9 +82,20 @@ impl PaintProxy {
     }
 }
 
+/// The previous and sampled bounds of one same-document transition group,
+/// in CSS viewport coordinates.
+#[derive(Deserialize, Serialize)]
+pub struct ViewTransitionGroup {
+    pub from: [f32; 4],
+    pub current: [f32; 4],
+}
+
 /// Messages from (or via) the constellation thread to `Paint`.
 #[derive(Deserialize, IntoStaticStr, Serialize)]
 pub enum PaintMessage {
+    /// Capture the previous root view (None), blend it over the new frame,
+    /// or release its resources at progress 1.
+    ViewTransition(WebViewId, PipelineId, Option<f32>, Vec<ViewTransitionGroup>),
     /// Alerts `Paint` that the given pipeline has changed whether it is running animations.
     ChangeRunningAnimationsState(WebViewId, PipelineId, AnimationState),
     /// Updates the frame tree for the given webview.
@@ -308,6 +319,23 @@ impl CrossProcessPaintApi {
             image_keys,
         )) {
             warn!("Error delaying frames for canvas image updates {error:?}");
+        }
+    }
+
+    pub fn view_transition(
+        &self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+        progress: Option<f32>,
+        groups: Vec<ViewTransitionGroup>,
+    ) {
+        if let Err(error) = self.0.send(PaintMessage::ViewTransition(
+            webview_id,
+            pipeline_id,
+            progress,
+            groups,
+        )) {
+            warn!("Error updating view transition: {error:?}");
         }
     }
 

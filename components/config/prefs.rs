@@ -44,6 +44,7 @@ pub fn set(preferences: Preferences) {
     // stable gutters compute normally but reserve zero pixels on both edges.
     stylo_static_prefs::set_pref!("layout.css.scrollbar-gutter.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.appearance.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.view-transitions.enabled", true);
     // Get list of changes, returning early if the preferences haven't changed.
     let changed = preferences.diff(&PREFERENCES.read().unwrap());
     if changed.is_empty() {

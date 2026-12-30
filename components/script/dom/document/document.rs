@@ -208,6 +208,8 @@ use crate::dom::node::{CloneChildrenFlag, Node, NodeDamage, NodeFlags, NodeTrait
 use crate::dom::nodeiterator::NodeIterator;
 use crate::dom::nodelist::NodeList;
 use crate::dom::pagetransitionevent::PageTransitionEvent;
+use crate::dom::viewtransition::ViewTransition;
+use crate::dom::bindings::codegen::Bindings::ViewTransitionBinding::{StartViewTransitionOptions, ViewTransitionUpdateCallback};
 use crate::dom::performance::performancecontainertiming::PerformanceContainerTiming;
 use crate::dom::performance::performanceentry::PerformanceEntry;
 use crate::dom::performance::performancepainttiming::PerformancePaintTiming;
@@ -692,6 +694,7 @@ pub(crate) struct Document {
     highlight_spans: AtomicRefCell<crate::dom::highlightregistry::HighlightSpans>,
     highlights: MutNullableDom<crate::dom::highlightregistry::HighlightRegistry>,
     fonts: MutNullableDom<FontFaceSet>,
+    active_transition: MutNullableDom<ViewTransition>,
     /// <https://html.spec.whatwg.org/multipage/#visibility-state>
     visibility_state: Cell<DocumentVisibilityState>,
     /// <https://www.iana.org/assignments/http-status-codes/http-status-codes.xhtml>
@@ -2246,13 +2249,18 @@ impl Document {
             !matches!(
                 callback,
                 Some(
-                    AnimationFrameCallback::SmoothScroll
+                    AnimationFrameCallback::ViewTransition { .. }
+                        | AnimationFrameCallback::SmoothScroll
                         | AnimationFrameCallback::AnimationReady { .. }
                         | AnimationFrameCallback::AnimationTick { .. }
                         | AnimationFrameCallback::AnimationReplacement { .. }
                         | AnimationFrameCallback::PlaybackEvent { .. }
                 )
             )
+        });
+        // Transition cleanup is queued after author animation-frame callbacks.
+        self.run_animation_callbacks(cx, *timing, |callback| {
+            matches!(callback, Some(AnimationFrameCallback::ViewTransition { .. }))
         });
         self.running_animation_callbacks.set(false);
 
@@ -4791,6 +4799,7 @@ impl Document {
             highlights: Default::default(),
             highlight_spans: Default::default(),
             fonts: Default::default(),
+            active_transition: Default::default(),
             // TODO: This is intended to workaround the issue where `visibilityState`
             // is always hidden. This should really be hooked with system visibility
             // which involves more work.
@@ -6034,7 +6043,9 @@ impl Document {
         // TODO ScreenOrientation hasn't implemented yet
 
         // Step 5 Run the view transition page visibility change steps with document.
-        // TODO ViewTransition hasn't implemented yet
+        if self.Hidden() && let Some(transition) = self.active_transition.get() {
+            transition.skip(cx);
+        }
 
         // Step 6 Run any page visibility change steps which may be defined in other specifications, with visibility
         // state and document. Any other specs' visibility steps will go here.
@@ -6334,7 +6345,60 @@ impl Document {
     }
 }
 
+impl Document {
+    pub(crate) fn clear_view_transition(&self, transition: &ViewTransition) {
+        if self.active_transition.get().as_deref() == Some(transition) {
+            self.active_transition.set(None);
+        }
+    }
+
+    fn begin_view_transition(
+        &self,
+        cx: &mut JSContext,
+        update: Option<TracedCallback<ViewTransitionUpdateCallback>>,
+        types: Vec<DOMString>,
+    ) -> DomRoot<ViewTransition> {
+        if let Some(previous) = self.active_transition.get() {
+            previous.skip(cx);
+        }
+        let transition = ViewTransition::new(cx, self, update, types);
+        self.active_transition.set(Some(&transition));
+        if self.Hidden() || !self.is_fully_active() {
+            transition.skip(cx);
+        }
+        let target = Trusted::new(&*transition);
+        self.window()
+            .as_global_scope()
+            .task_manager()
+            .dom_manipulation_task_source()
+            .queue(task!(view_transition_update: move |cx| {
+                target.root().update(cx);
+            }));
+        transition
+    }
+}
+
 impl DocumentMethods<crate::DomTypeHolder> for Document {
+    fn GetActiveViewTransition(&self) -> Option<DomRoot<ViewTransition>> {
+        self.active_transition.get()
+    }
+
+    fn StartViewTransition(
+        &self,
+        cx: &mut JSContext,
+        callback: RootedCallback<ViewTransitionUpdateCallback>,
+    ) -> DomRoot<ViewTransition> {
+        self.begin_view_transition(cx, Some(callback.to_traced()), Vec::new())
+    }
+
+    fn StartViewTransition_(
+        &self,
+        cx: &mut JSContext,
+        options: &StartViewTransitionOptions,
+    ) -> DomRoot<ViewTransition> {
+        self.begin_view_transition(cx, options.update.clone(), options.types.clone())
+    }
+
     fn GetAnimations(&self, cx: &mut JSContext) -> Vec<DomRoot<crate::dom::animation::Animation>> {
         Element::collect_animations(cx, self.upcast::<Node>(), true, None)
     }
@@ -8286,6 +8350,7 @@ fn update_with_current_instant(marker: &Cell<Option<CrossProcessInstant>>) {
 
 #[derive(JSTraceable, MallocSizeOf)]
 pub(crate) enum AnimationFrameCallback {
+    ViewTransition { transition: Dom<ViewTransition> },
     SmoothScroll,
     PlaybackEvent {
         animation: Dom<crate::dom::animation::Animation>,
@@ -8312,6 +8377,7 @@ impl AnimationFrameCallback {
                 let devtools_sender = document.window().as_global_scope().devtools_chan().unwrap();
                 devtools_sender.send(msg).unwrap();
             },
+            AnimationFrameCallback::ViewTransition { ref transition } => transition.tick(cx, now),
             AnimationFrameCallback::SmoothScroll => document.advance_smooth_scrolls(cx),
             AnimationFrameCallback::PlaybackEvent { ref animation, ref event } => {
                 event.upcast::<Event>().fire(cx, animation.upcast());

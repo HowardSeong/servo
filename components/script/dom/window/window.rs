@@ -2180,6 +2180,24 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         element: &Element,
         pseudo: Option<DOMString>,
     ) -> DomRoot<CSSStyleProperties> {
+        if element.is_document_element()
+            && pseudo
+                .as_ref()
+                .is_some_and(|p| p.eq_ignore_ascii_case("::view-transition"))
+        {
+            let style = CSSStyleProperties::new(
+                cx,
+                self,
+                CSSStyleOwner::Element(Dom::from_ref(element)),
+                None,
+                CSSModificationAccess::Readonly,
+            );
+            style
+                .upcast::<crate::dom::cssstyledeclaration::CSSStyleDeclaration>()
+                .mark_view_transition_root();
+            return style;
+        }
+
         // Step 2: Let obj be elt.
         // We don't store CSSStyleOwner directly because it stores a `Dom` which must be
         // rooted. This avoids the rooting the value temporarily.

@@ -68,6 +68,13 @@ use crate::web_content_animation::WebContentAnimator;
 use crate::webrender_external_images::WebGLExternalImages;
 use crate::webview_renderer::{PinchZoomResult, ScrollResult, UnknownWebView, WebViewRenderer};
 
+struct TransitionSnapshot {
+    owner: PipelineId,
+    key: ImageKey,
+    opacity: f32,
+    groups: Vec<paint_api::ViewTransitionGroup>,
+}
+
 /// A [`Painter`] is responsible for all of the painting to a particular [`RenderingContext`].
 /// This holds all of the WebRender specific data structures and state necessary for painting
 /// and handling events that happen to `WebView`s that use a particular [`RenderingContext`].
@@ -129,6 +136,8 @@ pub(crate) struct Painter {
     /// A cache that stores data for all animating images uploaded to WebRender. This is used
     /// for animated images, which only need to update their offset in the data.
     animation_image_cache: FxHashMap<ImageKey, Arc<Vec<u8>>>,
+    // Snapshots never leave Paint or become readable by the document.
+    view_transitions: FxHashMap<WebViewId, TransitionSnapshot>,
 
     /// A [`WebContentAnimator`] used to manage web content-derived animations. Currently this only
     /// manages blinking caret animations.
@@ -294,6 +303,7 @@ impl Painter {
             last_mouse_move_position: None,
             frame_delayer: Default::default(),
             animation_image_cache: FxHashMap::default(),
+            view_transitions: Default::default(),
             web_content_animator: WebContentAnimator::new(
                 paint.event_loop_waker.clone_box(),
                 (*timer_refresh_driver).clone(),
@@ -744,6 +754,83 @@ impl Painter {
                 pipeline_id.into(),
                 true,
             );
+            if let Some(&TransitionSnapshot {
+                owner,
+                key,
+                opacity,
+                ref groups,
+            }) = self.view_transitions.get(&webview_renderer.id)
+                && owner == pipeline_id
+            {
+                let rect = LayoutRect::from_untyped(&webview_renderer.rect.to_untyped());
+                // Group snapshots share the root texture. Exclude the old
+                // rectangles from the root layer and map each crop into its
+                // animated box, without copying pixels on every frame.
+                let mut exclusions = Vec::new();
+                let mut layers = Vec::new();
+                for group in groups {
+                    let bounds = |[x, y, w, h]: [f32; 4]| {
+                        LayoutRect::from_origin_and_size(
+                            LayoutPoint::new(
+                                rect.min.x + x * hidpi_scale,
+                                rect.min.y + y * hidpi_scale,
+                            ),
+                            LayoutSize::new(w * hidpi_scale, h * hidpi_scale),
+                        )
+                    };
+                    let old = bounds(group.from);
+                    let current = bounds(group.current);
+                    if old.is_empty() || current.is_empty() || old == current {
+                        continue;
+                    }
+                    let Some(clip) = current.intersection(&rect) else {
+                        continue;
+                    };
+                    let sx = current.width() / old.width();
+                    let sy = current.height() / old.height();
+                    let mapped = LayoutRect::from_origin_and_size(
+                        LayoutPoint::new(
+                            current.min.x - (old.min.x - rect.min.x) * sx,
+                            current.min.y - (old.min.y - rect.min.y) * sy,
+                        ),
+                        LayoutSize::new(rect.width() * sx, rect.height() * sy),
+                    );
+                    exclusions.push(builder.define_clip_rounded_rect(
+                        root_reference_frame,
+                        webrender_api::ComplexClipRegion::new(
+                            old,
+                            webrender_api::BorderRadius::zero(),
+                            webrender_api::ClipMode::ClipOut,
+                        ),
+                    ));
+                    layers.push((clip, mapped));
+                }
+                let root_chain = if exclusions.is_empty() {
+                    clip_chain_id
+                } else {
+                    builder.define_clip_chain(Some(clip_chain_id), exclusions)
+                };
+                let mut draw = |clip_rect, image, chain| {
+                    let common = webrender_api::CommonItemProperties {
+                        clip_rect,
+                        spatial_id: root_reference_frame,
+                        clip_chain_id: chain,
+                        flags: webrender_api::PrimitiveFlags::empty(),
+                    };
+                    builder.push_image(
+                        &common,
+                        image,
+                        webrender_api::ImageRendering::Auto,
+                        webrender_api::AlphaType::PremultipliedAlpha,
+                        key,
+                        ColorF::new(1., 1., 1., opacity),
+                    );
+                };
+                draw(rect, rect, root_chain);
+                for (clip, mapped) in layers {
+                    draw(clip, mapped, clip_chain_id);
+                }
+            }
         }
 
         let built_display_list = builder.end();
@@ -896,6 +983,16 @@ impl Painter {
         };
 
         webview_renderer.set_frame_tree(frame_tree);
+        if self
+            .view_transitions
+            .get(&webview_id)
+            .is_some_and(|snapshot| snapshot.owner != frame_tree.pipeline.id)
+            && let Some(TransitionSnapshot { key, .. }) = self.view_transitions.remove(&webview_id)
+        {
+            let mut transaction = Transaction::new();
+            transaction.delete_image(key);
+            self.send_transaction(transaction);
+        }
         self.send_root_pipeline_display_list();
     }
 
@@ -1346,6 +1443,89 @@ impl Painter {
             ));
     }
 
+    pub(crate) fn view_transition(
+        &mut self,
+        id: WebViewId,
+        pipeline: PipelineId,
+        progress: Option<f32>,
+        groups: Vec<paint_api::ViewTransitionGroup>,
+    ) {
+        let Some(view) = self.webview_renderers.get(&id) else {
+            return;
+        };
+        if view.root_pipeline_id != Some(pipeline) {
+            return;
+        }
+        let mut txn = Transaction::new();
+        if let Some(progress) = progress {
+            let Some(snapshot) = self.view_transitions.get_mut(&id) else {
+                return;
+            };
+            if snapshot.owner != pipeline {
+                return;
+            }
+            if progress < 1. {
+                snapshot.opacity = 1. - progress.clamp(0., 1.);
+                snapshot.groups = groups;
+            } else if let Some(TransitionSnapshot { key, .. }) = self.view_transitions.remove(&id) {
+                txn.delete_image(key);
+            }
+        } else {
+            // Read only a visible, unobscured top-level viewport. Never include
+            // pixels from another webview sharing the same rendering context.
+            if view.hidden()
+                || self.webview_renderers.values().any(|other| {
+                    other.id != id && !other.hidden() && other.rect.intersects(&view.rect)
+                })
+            {
+                return;
+            }
+            let size = self.rendering_context.size2d().to_i32();
+            let rect = view.rect.to_i32();
+            if rect.is_empty()
+                || rect.min.x < 0
+                || rect.min.y < 0
+                || rect.max.x > size.width
+                || rect.max.y > size.height
+                || i64::from(rect.width()) * i64::from(rect.height()) > 16_777_216
+            {
+                return;
+            }
+            let source = webrender_api::units::DeviceIntRect::from_origin_and_size(
+                Point2D::new(rect.min.x, size.height - rect.max.y),
+                rect.size(),
+            );
+            if self.rendering_context.make_current().is_err() {
+                return;
+            }
+            let Some(frame) = self.rendering_context.read_to_image(source) else {
+                return;
+            };
+            let key = self.webrender_api.generate_image_key();
+            let desc = webrender_api::ImageDescriptor::new(
+                rect.width(),
+                rect.height(),
+                webrender_api::ImageFormat::RGBA8,
+                webrender_api::ImageDescriptorFlags::empty(),
+            );
+            txn.add_image(key, desc, ImageData::Raw(Arc::new(frame.into_raw())), None);
+            if let Some(old) = self.view_transitions.insert(
+                id,
+                TransitionSnapshot {
+                    owner: pipeline,
+                    key,
+                    opacity: 1.,
+                    groups: Vec::new(),
+                },
+            ) {
+                txn.delete_image(old.key);
+            }
+        }
+        self.send_root_pipeline_display_list_in_transaction(&mut txn);
+        self.generate_frame(&mut txn, RenderReasons::SCENE);
+        self.send_transaction(txn);
+    }
+
     pub(crate) fn remove_webview(&mut self, webview_id: WebViewId) {
         self.screenshot_taker
             .fail_requests_for_removed_webview(webview_id);
@@ -1355,6 +1535,9 @@ impl Painter {
         };
 
         let mut transaction = Transaction::new();
+        if let Some(TransitionSnapshot {key, ..}) = self.view_transitions.remove(&webview_id) {
+            transaction.delete_image(key);
+        }
         for pipeline_id in webview_renderer.pipelines.keys() {
             transaction.remove_pipeline(pipeline_id.into());
         }

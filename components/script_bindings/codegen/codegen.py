@@ -702,13 +702,19 @@ class CGMethodCall(CGThing):
                 lambda s: (s[1][distinguishingIndex].type.isSequence() or s[1][distinguishingIndex].type.isObject()),
             )
 
+            # WebIDL overload resolution distinguishes a callable object
+            # from a dictionary before considering ordinary objects.
+            pickFirstSignature(
+                f"{distinguishingArg}.get().is_object() && unsafe {{ IsCallable({distinguishingArg}.get().to_object()) }}",
+                lambda s: s[1][distinguishingIndex].type.isCallback(),
+            )
+
             # Check for vanilla JS objects
             # XXXbz Do we need to worry about security wrappers?
             pickFirstSignature(
                 f"{distinguishingArg}.get().is_object()",
                 lambda s: (
-                    s[1][distinguishingIndex].type.isCallback()
-                    or s[1][distinguishingIndex].type.isCallbackInterface()
+                    s[1][distinguishingIndex].type.isCallbackInterface()
                     or s[1][distinguishingIndex].type.isDictionary()
                     or s[1][distinguishingIndex].type.isObject()
                 ),
