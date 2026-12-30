@@ -190,15 +190,28 @@ impl TaffyContainerContext<'_> {
         // Taffy groups first baselines. Last baselines also need row
         // membership when all of the items are independent boxes.
         let check_baselines = input.run_mode == RunMode::PerformLayout;
-        let needs_placement = inherits_tracks || (project_children || check_baselines) &&
-            grid.children.iter().any(|node| {
+        let mut needs_placement = inherits_tracks;
+        let mut last_baselines = false;
+        if check_baselines || (project_children && !inherits_tracks) {
+            for node in &grid.children {
                 let child = node.borrow();
-                (project_children && child.shares_tracks) ||
-                    (check_baselines &&
-                        super::contributions::baseline_alignment(self.style, &child.style) ==
-                            AlignFlags::LAST_BASELINE)
-            });
-        if !needs_placement {
+                if check_baselines &&
+                    super::contributions::baseline_alignment(self.style, &child.style) ==
+                        AlignFlags::LAST_BASELINE
+                {
+                    last_baselines = true;
+                    break;
+                }
+                if project_children && child.shares_tracks {
+                    needs_placement = true;
+                    // A later item can still require last-baseline sharing.
+                    if !check_baselines {
+                        break;
+                    }
+                }
+            }
+        }
+        if !needs_placement && !last_baselines {
             return;
         }
         let Some(parent) = self.placement_pass(grid, self.subgrid, input) else {
