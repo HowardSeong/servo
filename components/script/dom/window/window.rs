@@ -4863,6 +4863,14 @@ struct IdleRequest {
 }
 
 impl Window {
+    pub(crate) fn idle_timeout(&self) -> Option<Instant> {
+        self.idle_requests
+            .borrow()
+            .iter()
+            .filter_map(|request| request.expires)
+            .min()
+    }
+
     pub(crate) fn next_idle_request(&self, now: Instant) -> Option<(bool, Instant, u32)> {
         self.idle_requests
             .borrow()

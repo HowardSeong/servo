@@ -290,6 +290,8 @@ pub struct ScriptThread {
 
     /// <https://html.spec.whatwg.org/multipage/#last-render-opportunity-time>
     last_render_opportunity_time: Cell<Option<Instant>>,
+    /// Requests added after the start must wait until the next idle period.
+    idle_period: Cell<Option<(Instant, Instant)>>,
     /// State that is common to `WebView`s to be shared with all of their `Pipeline`s. Each
     /// is stored as a `Weak` and pruned lazily so that there does not need to be any
     /// management when `WebView`s are closed.
@@ -996,6 +998,7 @@ impl ScriptThread {
                     webview_states: Default::default(),
                     documents: DomRefCell::new(DocumentCollection::default()),
                     last_render_opportunity_time: Default::default(),
+                    idle_period: Default::default(),
                     window_proxies: Default::default(),
                     incomplete_loads: DomRefCell::new(vec![]),
                     incomplete_parser_contexts: IncompleteParserContexts(RefCell::new(vec![])),
@@ -1432,23 +1435,46 @@ impl ScriptThread {
                     .map(|request| (request, id))
             })
             .min_by_key(|(request, _)| *request);
-        let receive = || {
-            self.receivers
-                .recv(&self.task_queue, &self.timer_scheduler.borrow(), active)
+        let receive = |idle_wake: Option<Instant>| {
+            let timer = self.timer_scheduler.borrow().next_deadline();
+            let wake_at = timer.into_iter().chain(idle_wake).min();
+            self.receivers.recv(&self.task_queue, wake_at, active)
         };
-        let Some(((idle, _, handle), id)) = request else {
-            return Some(receive());
+        let Some(((idle, queued, handle), id)) = request else {
+            self.idle_period.set(None);
+            return Some(receive(None));
         };
         if self.closing.load(Ordering::SeqCst) {
-            return Some(receive());
+            return Some(receive(None));
         }
         let deadline = if idle {
             if let Some(message) = self.receivers.try_recv(&self.task_queue, active) {
                 return Some(message);
             }
-            let end = self.idle_deadline(now + Duration::from_millis(50));
-            if end <= Instant::now() + Duration::from_millis(1) {
-                return Some(receive());
+            let (start, limit) = self
+                .idle_period
+                .get()
+                .filter(|&(start, end)| {
+                    now < end
+                        && self
+                            .last_render_opportunity_time
+                            .get()
+                            .is_none_or(|last| last < start)
+                })
+                .unwrap_or((now, now + Duration::from_millis(50)));
+            let end = self.idle_deadline(limit);
+            self.idle_period.set(Some((start, end)));
+            if queued > start || end <= Instant::now() + Duration::from_millis(1) {
+                // Block on the normal message selector, bounded by the next
+                // period and by any earlier requestIdleCallback timeout.
+                let wake = self
+                    .documents
+                    .borrow()
+                    .iter()
+                    .filter(|(id, _)| active.contains(id))
+                    .filter_map(|(_, doc)| doc.window().idle_timeout())
+                    .fold(end, Instant::min);
+                return Some(receive(Some(wake)));
             }
             Some(end)
         } else {
