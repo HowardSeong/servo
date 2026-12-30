@@ -594,6 +594,10 @@ impl Window {
         self.exists_mut_observer.set(true);
     }
 
+    pub(crate) fn maybe_keyboard(&self) -> Option<DomRoot<crate::dom::keyboard::Keyboard>> {
+        self.navigator.get()?.maybe_keyboard()
+    }
+
     fn clear_js_runtime_common(&self) {
         if let Some(navigator) = self.navigator.get() {
             navigator.release_locks();

@@ -2129,6 +2129,13 @@ impl DocumentEventHandler {
 
         let event = keyevent.upcast::<Event>();
         event.set_composed(true);
+        // Reserved keys go to the focused fullscreen document before UA shortcuts.
+        if self.window.maybe_keyboard().is_some_and(|keyboard| {
+            keyboard.captures(keyboard_event.event.code, keyboard_event.event.state)
+        }) {
+            event.fire(cx, target);
+            return InputEventResult::Consumed;
+        }
         // <https://html.spec.whatwg.org/multipage/#close-requests>
         // > Some example close requests are:
         // > - The Esc key on desktop platforms.

@@ -160,7 +160,14 @@ impl Navigator {
         Some((container.controller_id()?, container.client_id()))
     }
 
+    pub(crate) fn maybe_keyboard(&self) -> Option<DomRoot<Keyboard>> {
+        self.keyboard.get()
+    }
+
     pub(crate) fn release_locks(&self) {
+        if let Some(keyboard) = self.keyboard.get() {
+            keyboard.deactivate();
+        }
         if let Some(locks) = self.locks.get() {
             locks.release_all();
         }

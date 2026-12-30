@@ -1251,6 +1251,9 @@ impl Document {
 
         if activity != DocumentActivity::FullyActive {
             if !self.window_detached() {
+                if let Some(keyboard) = self.window().maybe_keyboard() {
+                    keyboard.deactivate();
+                }
                 self.window().suspend(cx);
             }
 

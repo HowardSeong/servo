@@ -141,7 +141,9 @@ impl DocumentOverlayHandler {
         if let Some(iframe) = element.downcast::<HTMLIFrameElement>() {
             iframe.set_iframe_fullscreen_flag(false);
         }
-        // FIXME: Unset element’s keyboard lock flag.
+        if let Some(keyboard) = self.document.window().maybe_keyboard() {
+            keyboard.cancel_escape_timer();
+        }
         self.remove_an_element_from_the_top_layer_immediately(element, no_gc);
     }
 

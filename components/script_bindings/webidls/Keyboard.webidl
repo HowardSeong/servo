@@ -6,6 +6,8 @@
 [SecureContext, Exposed=Window]
 interface Keyboard : EventTarget {
   Promise<KeyboardLayoutMap> getLayoutMap();
+  Promise<undefined> lock(optional sequence<DOMString> keyCodes = []);
+  undefined unlock();
 };
 
 [SecureContext, Exposed=Window]

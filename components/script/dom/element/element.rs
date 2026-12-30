@@ -4995,18 +4995,6 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
                 let promise = trusted_promise.root(cx);
                 let mut error = error;
 
-                // Step 8. If error is false, then resize pendingDoc’s node navigable’s top-level
-                // traversable’s active document’s viewport’s dimensions, optionally taking into
-                // account options["navigationUI"]:
-                //
-                // FIXME: Take options["navigationUI"] into account.
-                if !error {
-                    pending_doc.send_to_embedder(EmbedderMsg::NotifyFullscreenStateChanged(
-                        pending_doc.webview_id(),
-                        true,
-                    ));
-                }
-
                 // Step 9. If any of the following conditions are false, then set error to true:
                 // > - This’s node document is pendingDoc.
                 // > - The fullscreen element ready check for this returns true.
@@ -5031,6 +5019,13 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
                     promise.reject_error(cx, Error::Type(c"Fullscreen request failed".to_owned()));
                     return;
                 }
+
+                // Defer the step 8 viewport change until the last readiness check.
+                // A detached target must not leave the embedder in fullscreen.
+                pending_doc.send_to_embedder(EmbedderMsg::NotifyFullscreenStateChanged(
+                    pending_doc.webview_id(),
+                    true,
+                ));
 
                 // Step 11. Let fullscreenElements be an ordered set initially consisting of this.
                 let mut fullscreen_elements = vec![this.clone()];
