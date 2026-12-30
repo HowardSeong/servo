@@ -220,6 +220,8 @@ impl SVGTextContentElement {
 
 #[derive(MallocSizeOf)]
 pub(crate) struct TextUnit {
+    pub(crate) painted: bool,
+    pub(crate) visible: bool,
     pub(crate) code_unit: u16,
     pub(crate) advance: f32,
     pub(crate) cell: Option<GlyphCell>,

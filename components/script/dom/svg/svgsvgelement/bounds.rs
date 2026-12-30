@@ -33,6 +33,8 @@ use html5ever::{LocalName, local_name};
 use js::context::JSContext;
 use layout_api::BoxAreaType;
 use style::attr::AttrValue;
+use style::computed_values::visibility::T as Visibility;
+use style::values::computed::PointerEvents;
 use xml5ever::serialize::TraversalScope;
 
 #[derive(Clone, Copy, MallocSizeOf)]
@@ -205,9 +207,9 @@ impl GraphicsBounds {
         None
     }
 
-    /// Sample the painted path at the query point in its own coordinate
+    /// Sample the requested regions of a path at the query point in its own coordinate
     /// system. Testing the bounding box alone would include holes and corners.
-    fn path_contains(path: &usvg::Path, x: f32, y: f32) -> bool {
+    fn path_contains(path: &usvg::Path, x: f32, y: f32, events: PointerEvents) -> bool {
         use resvg::tiny_skia::{FillRule, Paint, Pixmap, Transform};
         let mut pixel = Pixmap::new(1, 1).unwrap();
         let paint = Paint {
@@ -215,15 +217,21 @@ impl GraphicsBounds {
             ..Paint::default()
         };
         let transform = Transform::from_translate(0.5 - x, 0.5 - y);
-        if let Some(fill) = path.fill() {
-            let rule = match fill.rule() {
+        use PointerEvents::{Auto, Fill, Painted, Stroke, Visiblefill, Visiblepainted, Visiblestroke};
+        let painted = matches!(events, Auto | Visiblepainted | Painted);
+        if !matches!(events, Stroke | Visiblestroke) && (!painted || path.fill().is_some()) {
+            let rule = match path.hit_rule {
                 usvg::FillRule::EvenOdd => FillRule::EvenOdd,
                 usvg::FillRule::NonZero => FillRule::Winding,
             };
             pixel.fill_path(path.data(), &paint, rule, transform, None);
         }
-        if let Some(stroke) = path.stroke() {
-            pixel.stroke_path(path.data(), &paint, &stroke.to_tiny_skia(), transform, None);
+        if !matches!(events, Fill | Visiblefill) {
+            if let Some(stroke) = path.stroke() {
+                pixel.stroke_path(path.data(), &paint, &stroke.to_tiny_skia(), transform, None);
+            } else if !painted && let Some(outline) = &path.unpainted_outline {
+                pixel.stroke_path(path.data(), &paint, outline, transform, None);
+            }
         }
         pixel.pixels()[0].alpha() != 0
     }
@@ -239,7 +247,7 @@ impl SVGSVGElement {
         // A geometry query must not open external resources or decode images.
         resolvers.image_href.resolve_string = Box::new(|_, _, _| None);
         resolvers.image_href.resolve_data = Box::new(|_, _, _, _| None);
-        usvg::Tree::from_str(xml, &usvg::Options::default(), &resolvers).ok()
+        usvg::Tree::from_str(xml, &usvg::Options { hit_geometry: true, ..Default::default() }, &resolvers).ok()
     }
 
     fn collect_graphics_bounds(
@@ -422,6 +430,8 @@ impl SVGSVGElement {
                         let start = text_units.len();
                         text_units.extend(span.advances.iter().map(|&advance| TextUnit {
                             advance,
+                            painted: span.fill.is_some() || span.stroke.is_some(),
+                            visible: span.visible,
                             code_unit: source.next().unwrap_or_default(),
                             cell: None,
                         }));
@@ -472,9 +482,7 @@ impl SVGSVGElement {
                 }
                 if let Some(key) = keys.get(node.id()) {
                     transforms.insert(*key, coefficients(node.abs_transform()));
-                    if let usvg::Node::Path(path) = node
-                        && path.is_visible()
-                    {
+                    if let usvg::Node::Path(path) = node {
                         paths.insert(*key, path.clone());
                     }
                 }
@@ -736,7 +744,6 @@ impl SVGSVGElement {
         first_only: bool,
     ) -> Vec<DomRoot<Node>> {
         use euclid::default::Transform3D;
-        use style::values::computed::PointerEvents;
 
         let mut hits = Vec::new();
         if self.ensure_geometry(cx, true).is_none() {
@@ -760,16 +767,38 @@ impl SVGSVGElement {
         let preceding = last.preceding_nodes(root);
         for node in std::iter::once(last).chain(preceding) {
             let key = node.to_opaque().0;
+            if !geometry.paths.contains_key(&key) && !geometry.text_ranges.contains_key(&key) {
+                continue;
+            }
+            let Some(style) = node.downcast::<Element>().and_then(Element::style_without_reflow) else {
+                continue;
+            };
+            let events = style.get_inherited_ui().pointer_events;
+            let requires_visibility = matches!(
+                events,
+                PointerEvents::Auto | PointerEvents::Visiblepainted | PointerEvents::Visiblefill |
+                    PointerEvents::Visiblestroke | PointerEvents::Visible
+            );
+            if events == PointerEvents::None ||
+                (requires_visibility && style.get_inherited_box().visibility != Visibility::Visible)
+            {
+                continue;
+            }
+            // An unpainted stroke can extend outside the painted bounds.
+            let include_outline = matches!(
+                events,
+                PointerEvents::All | PointerEvents::Stroke | PointerEvents::Visible |
+                    PointerEvents::Visiblestroke
+            );
             // Discard distant paths before matrix inversion and raster sampling.
             if let Some(path) = geometry.paths.get(&key) {
-                if let Some(bounds) = path.abs_stroke_bounding_box() &&
+                if !(include_outline && path.unpainted_outline.is_some()) &&
+                    let Some(bounds) = path.abs_stroke_bounding_box() &&
                     (viewport.x < bounds.left() || viewport.x > bounds.right() ||
                         viewport.y < bounds.top() || viewport.y > bounds.bottom())
                 {
                     continue;
                 }
-            } else if !geometry.text_ranges.contains_key(&key) {
-                continue;
             }
             let Some(transform) = geometry.transforms.get(&key) else {
                 continue;
@@ -786,17 +815,13 @@ impl SVGSVGElement {
             {
                 continue;
             }
-            if node.downcast::<Element>()
-                .and_then(Element::style_without_reflow)
-                .is_some_and(|style| style.get_inherited_ui().pointer_events == PointerEvents::None)
-            {
-                continue;
-            }
             let inside = if let Some(path) = geometry.paths.get(&key) {
-                GraphicsBounds::path_contains(path, point.x, point.y)
+                GraphicsBounds::path_contains(path, point.x, point.y, events)
             } else if let Some(&(start, end)) = geometry.text_ranges.get(&key) {
                 geometry.text_units[start..end].iter().any(|unit| {
-                    unit.cell.and_then(|cell| cell.caret_end(point.x.into(), point.y.into())).is_some()
+                    (!requires_visibility || unit.visible) &&
+                        (unit.painted || !matches!(events, PointerEvents::Auto | PointerEvents::Painted | PointerEvents::Visiblepainted)) &&
+                        unit.cell.and_then(|cell| cell.caret_end(point.x.into(), point.y.into())).is_some()
                 })
             } else {
                 false
@@ -841,7 +866,7 @@ impl SVGSVGElement {
             let cache = self.graphics_bounds.borrow();
             let geometry = cache.as_ref()?;
             if let Some(path) = geometry.paths.get(&key) {
-                if GraphicsBounds::path_contains(path, point.x as f32, point.y as f32) {
+                if path.is_visible() && GraphicsBounds::path_contains(path, point.x as f32, point.y as f32, PointerEvents::Auto) {
                     return Some((parent, 0));
                 }
                 continue;
