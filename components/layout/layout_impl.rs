@@ -132,6 +132,18 @@ fn fits_serial_layout_budget(node: impl TNode, remaining: &mut usize) -> bool {
     })
 }
 
+/// Without dirty descendants or box changes, damage propagation only
+/// updates the element and possibly the overflow of its ancestors.
+fn can_apply_damage_locally(element: ServoDangerousStyleElement<'_>) -> bool {
+    if element.has_dirty_descendants() {
+        return false;
+    }
+    element.borrow_data().is_some_and(|data| {
+        let damage = LayoutDamage::from(data.damage);
+        !damage.contains(LayoutDamage::Relayout) && !damage.intersects(LayoutDamage::BoxDamage)
+    })
+}
+
 /// A CSS file to style the user agent stylesheet.
 static USER_AGENT_CSS: &[u8] = include_bytes!("./stylesheets/user-agent.css");
 
@@ -1710,8 +1722,16 @@ impl LayoutThread {
                     return ReflowPhasesRun::empty();
                 }
 
+                // A local style change need not dispatch a worker just because
+                // the rest of the page is large. Stylo still owns the traversal
+                // token and can expand its root for sibling invalidation.
+                let style_pool = rayon_pool.filter(|_| {
+                    let mut remaining = 16;
+                    original_dirty_root == dangerous_root_element ||
+                        !fits_serial_layout_budget(original_dirty_root.as_node(), &mut remaining)
+                });
                 dirty_root =
-                    driver::traverse_dom(&recalc_style_traversal, token, rayon_pool).as_node();
+                    driver::traverse_dom(&recalc_style_traversal, token, style_pool).as_node();
             }
 
             let root_node = root_element.as_node();
@@ -1724,6 +1744,13 @@ impl LayoutThread {
             let mut box_tree = self.box_tree.borrow_mut();
             let mut layout_roots = Vec::new();
             let damage = {
+                // Check the actual root after sibling invalidation. Keep box
+                // construction and full layout on the configured pool.
+                let damage_pool = rayon_pool.filter(|_| {
+                    device_has_changed ||
+                        box_tree.is_none() ||
+                        !dirty_root.as_element().is_some_and(can_apply_damage_locally)
+                });
                 let box_tree = &mut *box_tree;
                 let mut compute_damage_and_build_box_tree = || {
                     compute_damage_and_rebuild_box_tree(
@@ -1736,7 +1763,7 @@ impl LayoutThread {
                     )
                 };
 
-                if let Some(pool) = rayon_pool {
+                if let Some(pool) = damage_pool {
                     pool.install(compute_damage_and_build_box_tree)
                 } else {
                     compute_damage_and_build_box_tree()
