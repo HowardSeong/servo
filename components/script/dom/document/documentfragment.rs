@@ -16,9 +16,11 @@ use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{DomRoot, LayoutDom, MutNullableDom, ToLayoutOptional};
 use crate::dom::bindings::str::{BorrowedDOMString, DOMString};
 use crate::dom::document::Document;
+use crate::dom::shadowroot::ShadowRoot;
 use crate::dom::document::tree_ordered_index_map::TreeOrderedIndexMap;
 use crate::dom::element::Element;
 use crate::dom::html::htmlcollection::HTMLCollection;
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::nodelist::NodeList;
@@ -121,7 +123,21 @@ impl DocumentFragmentMethods<crate::DomTypeHolder> for DocumentFragment {
 
     /// <https://dom.spec.whatwg.org/#dom-nonelementparentnode-getelementbyid>
     fn GetElementById(&self, cx: &JSContext, id: DOMString) -> Option<DomRoot<Element>> {
-        self.id_map.get(cx, self.upcast(), &Atom::from(id))
+        if id.is_empty() {
+            return None;
+        }
+        let id = Atom::from(id);
+        // Only shadow roots maintain the live ID index. Ordinary fragments
+        // include detached template contents and follow current tree order.
+        if self.is::<ShadowRoot>() {
+            return self.id_map.get(cx, self.upcast(), &id);
+        }
+        self.node
+            .traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::No)
+            .find_map(|node| {
+                let element = node.downcast::<Element>()?;
+                (element.get_id().as_ref() == Some(&id)).then(|| DomRoot::from_ref(element))
+            })
     }
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-firstelementchild>

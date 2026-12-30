@@ -103,6 +103,7 @@ use crate::dom::html::htmlformelement::{FormControl, FormControlElementHelpers, 
 use crate::dom::html::htmllinkelement::HTMLLinkElement;
 use crate::dom::html::htmlslotelement::{HTMLSlotElement, Slottable};
 use crate::dom::html::htmlstyleelement::{HTMLStyleElement, StyleBlockOwner};
+use crate::dom::html::htmltemplateelement::HTMLTemplateElement;
 use crate::dom::svg::svgstyleelement::SVGStyleElement;
 use crate::dom::htmlelement::PopoverState;
 use crate::dom::iterators::{
@@ -561,38 +562,28 @@ impl Node {
     /// Removes the given child from this node's list of children.
     ///
     /// Fails unless `child` is a child of this node.
-    fn remove_child(&self, cx: &mut JSContext, child: &Node) {
-        assert!(child.parent_node.get().as_deref() == Some(self));
-
+    fn remove_child(
+        &self,
+        cx: &mut JSContext,
+        child: &Node,
+        previous: Option<&Node>,
+        next: Option<&Node>,
+    ) {
         if let Some(element) = self.downcast::<Element>() {
             element.note_dirty_descendants(cx.no_gc());
         }
         self.add_pending_accessibility_damage(cx.no_gc(), AccessibilityDamage::Children);
 
-        let prev_sibling = child.GetPreviousSibling();
-        match prev_sibling {
-            None => {
-                self.first_child.set(child.next_sibling.get().as_deref());
-            },
-            Some(ref prev_sibling) => {
-                prev_sibling
-                    .next_sibling
-                    .set(child.next_sibling.get().as_deref());
-            },
+        // The caller already rooted both siblings for the removal record.
+        match previous {
+            None => self.first_child.set(next),
+            Some(previous) => previous.next_sibling.set(next),
         }
-        let next_sibling = child.GetNextSibling();
-        match next_sibling {
-            None => {
-                self.last_child.set(child.prev_sibling.get().as_deref());
-            },
-            Some(ref next_sibling) => {
-                next_sibling
-                    .prev_sibling
-                    .set(child.prev_sibling.get().as_deref());
-            },
+        match next {
+            None => self.last_child.set(previous),
+            Some(next) => next.prev_sibling.set(previous),
         }
-
-        let context = UnbindContext::new(self, next_sibling.as_deref());
+        let context = UnbindContext::new(self, next);
 
         child.prev_sibling.set(None);
         child.next_sibling.set(None);
@@ -1109,6 +1100,16 @@ impl Node {
 
     /// <https://dom.spec.whatwg.org/#concept-tree-host-including-inclusive-ancestor>
     fn is_host_including_inclusive_ancestor(&self, no_gc: &NoGC, child: &Node) -> bool {
+        // A leaf can only contain another node through a hosted fragment.
+        // This avoids two ancestor walks for fresh parser nodes at any depth.
+        if self.children_count() == 0
+            && !self.is::<HTMLTemplateElement>()
+            && !self
+                .downcast::<Element>()
+                .is_some_and(|element| element.shadow_root_unrooted(no_gc).is_some())
+        {
+            return self == child;
+        }
         // An object A is a host-including inclusive ancestor of an object B, if either A is an inclusive ancestor of B,
         // or if B’s root has a non-null host and A is a host-including inclusive ancestor of B’s root’s host.
         self.is_inclusive_ancestor_of(no_gc, child) ||
@@ -1423,8 +1424,21 @@ impl Node {
         let doc = self.owner_doc();
         let node = doc.node_from_nodes_and_strings(cx, nodes)?;
 
-        // Step 2. Ensure pre-insert validity of node into this before null.
-        Node::ensure_pre_insertion_validity(cx.no_gc(), &node, self, None, &[])?;
+        // Step 2. Existing children are all being replaced. Only Document
+        // enforces uniqueness of the element and doctype among siblings.
+        if self.is::<Document>() {
+            rooted_vec!(let replaced <- self.children_unrooted(cx.no_gc())
+                .map(|child| Dom::from_ref(&**child)));
+            Node::ensure_pre_insertion_validity(
+                cx.no_gc(),
+                &node,
+                self,
+                None,
+                replaced.as_ref_slice(),
+            )?;
+        } else {
+            Node::ensure_pre_insertion_validity(cx.no_gc(), &node, self, None, &[])?;
+        }
 
         // Step 3. Replace all with node within this.
         Node::replace_all(cx, Some(&node), self);
@@ -3090,6 +3104,8 @@ impl Node {
         let parent_in_shadow_tree = parent.is_in_a_shadow_tree();
         let parent_as_slot = parent.downcast::<HTMLSlotElement>();
 
+        // Reuse the rooted snapshot across fragment children.
+        rooted_vec!(let mut descendants);
         // Step 7. For each node in nodes, in tree order:
         for kid in new_nodes {
             // Step 7.1. Adopt node into parent’s node document.
@@ -3116,13 +3132,23 @@ impl Node {
                 slot_element.signal_a_slot_change(cx);
             }
 
-            // Step 7.6 Run assign slottables for a tree with node’s root.
-            kid.GetRootNode(&GetRootNodeOptions::empty())
-                .assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
+            // Step 7.6. A connected light-tree node has a Document root.
+            // Only shadow roots and detached slot roots need reconciliation.
+            if parent_in_shadow_tree || !parent.is_connected() {
+                kid.root_node_unrooted(cx.no_gc())
+                    .assign_slottables_for_a_tree(cx, ForceSlottableNodeReconciliation::Skip);
+            }
 
-            // Step 7.7. For each shadow-including inclusive descendant inclusiveDescendant of node,
-            // in shadow-including tree order:
-            rooted_vec!(let descendants <- kid.traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::Yes).map(|node| Dom::from_ref(&**node)));
+            // Step 7.7. Only elements have upgrade and post-connection steps.
+            // Non-element children admitted here are leaves.
+            if !kid.is::<Element>() {
+                continue;
+            }
+            descendants.clear();
+            descendants.extend(
+                kid.traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::Yes)
+                    .map(|node| Dom::from_ref(&**node)),
+            );
             for descendant in descendants.iter() {
                 // Step 7.7.1. Run the insertion steps with inclusiveDescendant.
                 // This is done in `parent.add_child()`.
@@ -3189,9 +3215,11 @@ impl Node {
 
                 // Step 11.1 For each shadow-including inclusive descendant inclusiveDescendant of node,
                 //           in shadow-including tree order, append inclusiveDescendant to staticNodeList.
-                static_node_list
-                    .get_or_insert_default()
-                    .push(descendant.clone());
+                if descendant.is::<Element>() {
+                    static_node_list
+                        .get_or_insert_default()
+                        .push(descendant.clone());
+                }
             }
         }
 
@@ -3232,9 +3260,11 @@ impl Node {
                     // Step 12. For each node of staticNodeList, if node is connected, then run the
                     //          post-connection steps with node.
                     //
-                    // Note: We only add the nodes to the static_node_list which are connected.
+                    // Earlier scripts can disconnect later entries in this list.
                     for node in static_node_list.iter() {
-                        vtable_for(node).post_connection_steps(cx);
+                        if node.is_connected() {
+                            vtable_for(node).post_connection_steps(cx);
+                        }
                     }
                 }),
             );
@@ -3282,7 +3312,10 @@ impl Node {
         rooted_vec!(let mut added_nodes);
         let added_nodes = if let Some(node) = node.as_ref() {
             if let NodeTypeId::DocumentFragment(_) = node.type_id() {
-                added_nodes.extend(node.children().map(|child| Dom::from_ref(&*child)));
+                added_nodes.extend(
+                    node.children_unrooted(cx.no_gc())
+                        .map(|child| Dom::from_ref(&**child)),
+                );
                 added_nodes.as_ref_slice()
             } else {
                 from_ref(node)
@@ -3378,8 +3411,8 @@ impl Node {
         // Step 2. Assert: parent is non-null.
         // NOTE: We get parent as an argument instead
         assert!(
-            node.GetParentNode()
-                .is_some_and(|node_parent| &*node_parent == parent)
+            node.get_parent_node_unrooted(cx.no_gc())
+                .is_some_and(|node_parent| &**node_parent == parent)
         );
 
         // Step 3. Run the live range pre-remove steps.
@@ -3404,7 +3437,12 @@ impl Node {
 
         // Step 7. Remove node from its parent's children.
         // Step 11-14. Run removing steps and enqueue disconnected custom element reactions for the subtree.
-        parent.remove_child(cx, node);
+        parent.remove_child(
+            cx,
+            node,
+            old_previous_sibling.as_deref(),
+            old_next_sibling.as_deref(),
+        );
 
         // Step 8. If node is assigned, then run assign slottables for node’s assigned slot.
         if let Some(slot) = node.assigned_slot() {

@@ -3170,6 +3170,11 @@ impl Element {
 
     /// <https://html.spec.whatwg.org/multipage/#nonce-attributes>
     pub(crate) fn update_nonce_post_connection(&self, cx: &mut JSContext) {
+        // Avoid rooting the global and borrowing its policy list for the
+        // common case where there is no nonce to hide.
+        if !self.has_attribute(&local_name!("nonce")) {
+            return;
+        }
         // Whenever an element including HTMLOrSVGOrMathMLElement becomes browsing-context connected,
         // the user agent must execute the following steps on the element:
         if !self

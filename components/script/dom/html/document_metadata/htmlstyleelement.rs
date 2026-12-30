@@ -21,7 +21,6 @@ use stylo_atoms::Atom;
 use crate::css::stylesheet_loader::StylesheetOwner;
 use crate::dom::bindings::codegen::Bindings::DOMTokenListBinding::DOMTokenList_Binding::DOMTokenListMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLStyleElementBinding::HTMLStyleElementMethods;
-use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
@@ -167,6 +166,7 @@ pub(crate) trait StyleBlockOwner {
         // Step 5: If the Should element's inline behavior be blocked by Content Security Policy? algorithm
         // returns "Blocked" when executed upon the style element, "style",
         // and the style element's child text content, then return. [CSP]
+        let data = node.child_text_content();
         let doc = self.style_element().owner_document();
         let global = &self.style_element().owner_global();
         if global.call_on_csp_list(|csp_list| {
@@ -175,7 +175,7 @@ pub(crate) trait StyleBlockOwner {
                 global,
                 self.style_element().upcast(),
                 InlineCheckType::Style,
-                &node.child_text_content().str(),
+                &data.str(),
                 doc.get_current_parser_line(),
             )
         }) {
@@ -183,9 +183,6 @@ pub(crate) trait StyleBlockOwner {
         }
 
         // Step 6. Create a CSS style sheet with the following properties:
-        let data = node
-            .GetTextContent()
-            .expect("Element.textContent must be a string");
         let shared_lock = node.owner_doc().style_shared_author_lock().clone();
         let mq = Arc::new(
             shared_lock.wrap(

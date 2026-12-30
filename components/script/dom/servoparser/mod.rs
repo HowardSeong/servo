@@ -2246,17 +2246,16 @@ fn create_element_for_token(
 
     // Step 7. Let definition be the result of looking up a custom element definition
     // given registry, namespace, localName, and is.
-    let definition = CustomElementRegistry::lookup_custom_element_definition(
-        document.custom_element_registry().as_deref(),
-        &name.ns,
-        &name.local,
-        is.as_ref(),
-    );
-
-    // Step 8. Let willExecuteScript be true if definition is non-null and the parser was
-    // not created as part of the HTML fragment parsing algorithm; otherwise false.
-    let will_execute_script =
-        definition.is_some() && parsing_algorithm != ParsingAlgorithm::Fragment;
+    // Step 8. Fragment parsing never runs the constructor synchronously.
+    // Element::create performs its own lookup for asynchronous upgrades.
+    let will_execute_script = parsing_algorithm != ParsingAlgorithm::Fragment
+        && CustomElementRegistry::lookup_custom_element_definition(
+            document.custom_element_registry().as_deref(),
+            &name.ns,
+            &name.local,
+            is.as_ref(),
+        )
+        .is_some();
 
     // Step 9. If willExecuteScript is true:
     if will_execute_script {

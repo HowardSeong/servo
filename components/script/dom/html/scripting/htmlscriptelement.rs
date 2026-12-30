@@ -1217,7 +1217,22 @@ impl VirtualMethods for HTMLScriptElement {
             s.children_changed(cx, mutation);
         }
 
-        if self.upcast::<Node>().is_connected() && !self.parser_inserted.get() {
+        // Removing children alone must not prepare a previously inert script.
+        // For a replacement, the old neighbors are adjacent only when no
+        // replacement nodes were inserted between them.
+        let removal_only = match mutation {
+            ChildrenMutation::Replace {
+                prev: Some(prev),
+                next,
+            } => prev.GetNextSibling().as_deref() == *next,
+            ChildrenMutation::Replace {
+                prev: None,
+                next: Some(next),
+            } => next.GetPreviousSibling().is_none(),
+            ChildrenMutation::ReplaceAll => self.upcast::<Node>().children_count() == 0,
+            _ => false,
+        };
+        if !removal_only && self.upcast::<Node>().is_connected() && !self.parser_inserted.get() {
             let script = DomRoot::from_ref(self);
             // This method can be invoked while there are script/layout blockers present
             // as DOM mutations have not yet settled. We use a delayed task to avoid
