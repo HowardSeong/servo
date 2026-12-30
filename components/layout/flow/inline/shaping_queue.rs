@@ -91,12 +91,17 @@ impl BatchSlicer<'_> {
         // piece of text is processed.
         let range = segment.byte_range.clone();
         let text_style = parent_style.get_inherited_text();
-        let mut break_at_start =
-            self.line_breaker.take_additional_break_at_start() == Some(range.start);
-        let linebreaks = self
+        // The wrapping policy of the preceding character determines whether
+        // its following boundary is a soft wrap opportunity. Carry it across
+        // adjacent text runs, but never across intervening atomic items.
+        let preceding = self
             .line_breaker
-            .for_style(self.text, parent_style)
-            .advance_to_linebreaks_in_range(segment.byte_range.clone());
+            .preceding_break
+            .take()
+            .filter(|(end, _)| *end == range.start);
+        let mut break_at_start = preceding.is_some_and(|(_, allowed)| allowed);
+        let breaker = self.line_breaker.for_style(self.text, parent_style);
+        let linebreaks = breaker.advance_to_linebreaks_in_range(range.clone());
         let linebreak_iter = linebreaks.iter().chain(std::iter::once(&range.end));
 
         let mut current_character_offset =
@@ -118,10 +123,12 @@ impl BatchSlicer<'_> {
 
         let mut last_slice_end = segment.byte_range.start;
         for break_index in linebreak_iter {
-            if *break_index == segment.byte_range.start &&
-                !line_break_ignored_for_keep_all(self.text, text_style, *break_index)
-            {
-                break_at_start = true;
+            if *break_index == range.start {
+                if preceding.is_none() &&
+                    !line_break_ignored_for_keep_all(self.text, text_style, *break_index)
+                {
+                    break_at_start = true;
+                }
                 continue;
             }
 
@@ -151,14 +158,15 @@ impl BatchSlicer<'_> {
             }
         }
 
-        if text_style.white_space_collapse == WhiteSpaceCollapse::BreakSpaces &&
-            self.text[Utf8CodeUnits::to_usize_range(&segment.byte_range)]
-                .chars()
-                .last()
-                .is_some_and(breaks_for_break_spaces)
-        {
-            self.line_breaker
-                .set_additional_break_at_start(segment.byte_range.end);
+        if range.end.0 as usize != self.text.len() {
+            let allowed = breaker.next_break() == Some(range.end) &&
+                !line_break_ignored_for_keep_all(self.text, text_style, range.end);
+            let break_spaces = text_style.white_space_collapse == WhiteSpaceCollapse::BreakSpaces &&
+                self.text[Utf8CodeUnits::to_usize_range(&range)]
+                    .chars()
+                    .next_back()
+                    .is_some_and(breaks_for_break_spaces);
+            self.line_breaker.preceding_break = Some((range.end, allowed || break_spaces));
         }
 
         (slices, break_at_start)

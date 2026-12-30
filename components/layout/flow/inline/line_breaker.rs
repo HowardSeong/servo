@@ -54,6 +54,29 @@ pub(crate) struct LineBreaker {
     current_linebreak_offset: usize,
 }
 
+/// CSS break-all lets letters and digits wrap individually. ASCII punctuation
+/// still has directional constraints: opening punctuation stays with the next
+/// unit, closing punctuation with the previous one, and currency prefixes
+/// remain together. Apply this only at complete single-byte unit boundaries.
+fn ascii_break_all(left: u8, right: u8) -> bool {
+    let opening = matches!(right, b'(' | b'[' | b'{' | b'<');
+    match left {
+        b'(' | b'[' | b'{' | b'\'' => return false,
+        b'"' => return opening,
+        b'$' => return right == b'%',
+        b'\\' => return opening || right == b'%',
+        _ => {},
+    }
+    match right {
+        b'!' | b')' | b',' | b'.' | b'/' | b':' | b';' | b'?' | b']' | b'}' => false,
+        b'"' | b'\'' => left == b'-',
+        b'%' => matches!(left, b'!' | b'?' | b'%' | b'-'),
+        b'$' if left == b'-' => false,
+        b'$' | b'\\' => !matches!(left, b',' | b'.' | b':' | b';'),
+        _ => true,
+    }
+}
+
 impl LineBreaker {
     pub(crate) fn new(string: &str, options: LineBreakOptions<'_>) -> Self {
         let line_segmenter = segmenter_for(options);
@@ -92,7 +115,15 @@ impl LineBreaker {
                 merged.push(index);
                 break;
             };
+            let original = existing.next_if_eq(&index).is_some();
             let previous = text[start..offset].chars().next().unwrap();
+            if offset == start + 1 && previous.is_ascii_graphic() && current.is_ascii_graphic() {
+                if ascii_break_all(previous as u8, current as u8) {
+                    merged.push(index);
+                }
+                start = offset;
+                continue;
+            }
             let left = BreakClass::for_char(previous);
             let right = BreakClass::for_char(current);
             let break_before = matches!(current, '-' | '|') &&
@@ -110,13 +141,16 @@ impl LineBreaker {
                 offset == start + 1) || right == BreakClass::Ideographic);
             let keep_hyphen = hyphen && can_start_line && !separate_hyphen &&
                 matches!(right, BreakClass::Alphabetic | BreakClass::HebrewLetter);
-            let original = existing.next_if_eq(&index).is_some();
             if !keep_hyphen && (original || break_before || break_after || separate_hyphen) {
                 merged.push(index);
             }
             start = offset;
         }
         self.linebreaks = merged;
+    }
+
+    pub(super) fn next_break(&self) -> Option<Utf8CodeUnits> {
+        self.linebreaks.get(self.current_linebreak_offset).copied()
     }
 
     pub(crate) fn advance_to_linebreaks_in_range(
@@ -159,8 +193,7 @@ impl LineBreaker {
 #[derive(Default)]
 pub(super) struct InlineBreaks {
     cursors: SmallVec<[(BreakRules, LineBreaker); 1]>,
-    // break-spaces can introduce an opportunity for a differently styled run.
-    additional_break_at_start: Option<Utf8CodeUnits>,
+    pub(super) preceding_break: Option<(Utf8CodeUnits, bool)>,
 }
 
 #[derive(PartialEq)]
@@ -208,15 +241,6 @@ impl InlineBreaks {
         }
         self.cursors.push((rules, breaker));
         &mut self.cursors.last_mut().unwrap().1
-    }
-
-    pub(crate) fn set_additional_break_at_start(&mut self, index: Utf8CodeUnits) {
-        debug_assert!(self.additional_break_at_start.is_none());
-        self.additional_break_at_start = Some(index);
-    }
-
-    pub(crate) fn take_additional_break_at_start(&mut self) -> Option<Utf8CodeUnits> {
-        self.additional_break_at_start.take()
     }
 }
 
