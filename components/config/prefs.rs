@@ -40,6 +40,9 @@ pub fn add_observer(observer: Box<dyn PreferencesObserver>) {
 /// Update the values of the global preferences for the current process. This also notifies the
 /// observers previously added using [`add_observer`].
 pub fn set(preferences: Preferences) {
+    // Servo scrollbars take no layout space. As with overlay scrollbars,
+    // stable gutters compute normally but reserve zero pixels on both edges.
+    stylo_static_prefs::set_pref!("layout.css.scrollbar-gutter.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.appearance.enabled", true);
     // Get list of changes, returning early if the preferences haven't changed.
     let changed = preferences.diff(&PREFERENCES.read().unwrap());
