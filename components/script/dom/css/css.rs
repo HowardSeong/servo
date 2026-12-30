@@ -3,8 +3,9 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use cssparser::{Parser, serialize_identifier};
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use script_bindings::codegen::GenericBindings::CSSBinding::PropertyDefinition;
+use style::invalidation::element::restyle_hints::RestyleHint;
 use style::stylesheets::supports_rule::{Declaration, parse_condition_or_declaration};
 use style::stylesheets::{CssRuleType, UrlExtraData};
 use style::stylist::RegisterCustomPropertyResult;
@@ -12,6 +13,7 @@ use style_traits::ParsingMode;
 
 use crate::css::css::parser_context_for_anonymous_content;
 use crate::dom::bindings::codegen::Bindings::CSSBinding::CSSMethods;
+use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::WindowMethods;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::root::DomRoot;
@@ -173,7 +175,11 @@ impl CSSMethods<crate::DomTypeHolder> for CSS {
     }
 
     /// <https://drafts.css-houdini.org/css-properties-values-api/#the-registerproperty-function>
-    fn RegisterProperty(window: &Window, property_definition: &PropertyDefinition) -> Fallible<()> {
+    fn RegisterProperty(
+        no_gc: &NoGC,
+        window: &Window,
+        property_definition: &PropertyDefinition,
+    ) -> Fallible<()> {
         use RegisterCustomPropertyResult::*;
         let result = window.layout_mut().stylist_mut().register_custom_property(
             &UrlExtraData(window.get_url().get_arc()),
@@ -187,7 +193,19 @@ impl CSSMethods<crate::DomTypeHolder> for CSS {
                 .as_deref(),
         );
         Err(match result {
-            SuccessfullyRegistered => return Ok(()),
+            SuccessfullyRegistered => {
+                // Existing declarations and var() fallbacks may change meaning
+                // anywhere in the document, including non-inherited properties.
+                let document = window.Document();
+                if let Some(root) = document.GetDocumentElement() {
+                    document
+                        .ensure_pending_restyle(&root)
+                        .hint
+                        .insert(RestyleHint::restyle_subtree());
+                    document.note_dirty_element(no_gc, &root);
+                }
+                return Ok(());
+            },
             InvalidName
             | InvalidSyntax
             | InvalidInitialValue
