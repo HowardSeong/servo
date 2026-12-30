@@ -102,6 +102,7 @@ bitflags! {
 fn in_flow_border_rect(
     tree: &FragmentTree,
     mut node: ServoLayoutNode<'_>,
+    relative_parent: Option<&Arc<BoxFragment>>,
 ) -> Option<PhysicalRect<Au>> {
     fn single_box(node: ServoLayoutNode<'_>) -> Option<Arc<BoxFragment>> {
         node.with_fragments(|fragments| match fragments {
@@ -112,6 +113,8 @@ fn in_flow_border_rect(
 
     const SCAN_QUERIES: u8 = 4;
     const SMALL_LIST: usize = 16;
+    let relative_key = relative_parent.map(|parent| Arc::as_ptr(parent) as usize);
+    let mut relative_rect = None;
     let queries = tree.in_flow_border_box_queries.get();
     let mut index_parent: Option<Arc<BoxFragment>> = None;
     let mut origins = Vec::new();
@@ -121,42 +124,65 @@ fn in_flow_border_rect(
         let flags = current.base.flags;
         {
             let style = current.style();
-            if style.get_box().position != Position::Static ||
-                style.has_transform_or_perspective_style() ||
-                style.establishes_scroll_container(flags) ||
-                style.in_top_layer() ||
-                flags.intersects(FragmentFlags::IS_COLLAPSED | FragmentFlags::IS_SVG_FOREIGN_OBJECT)
+            let is_origin = relative_parent.is_some_and(|parent| Arc::ptr_eq(parent, &current));
+            let expected = if is_origin {
+                Position::Relative
+            } else {
+                Position::Static
+            };
+            if style.get_box().position != expected
+                || style.has_transform_or_perspective_style()
+                || style.establishes_scroll_container(flags)
+                || style.in_top_layer()
+                || flags
+                    .intersects(FragmentFlags::IS_COLLAPSED | FragmentFlags::IS_SVG_FOREIGN_OBJECT)
             {
                 return None;
             }
+            if is_origin {
+                // Continue validating the path to the root, but only record
+                // translations up to the offset parent's padding edge.
+                let shift = -current.padding_rect().origin.to_vector();
+                relative_rect = Some(rect.translate(shift));
+                if index_parent.is_some() {
+                    origins.push(shift.to_point());
+                }
+            }
         }
         if queries > SCAN_QUERIES {
-            let rect = tree.indexed_border_rect(&current, rect)?;
+            let rect = tree.indexed_border_rect(&current, rect, relative_key)?;
             return Some(rect);
         }
         if current.is_root_element() {
             if !Arc::ptr_eq(&tree.root_box_fragment()?, &current) {
                 return None;
             }
+            if relative_parent.is_some() && relative_rect.is_none() {
+                return None;
+            }
             if let Some(parent) = index_parent {
-                origins.push(tree.initial_containing_block.origin);
-                tree.index_siblings(&parent, origins);
+                if relative_rect.is_none() {
+                    origins.push(tree.initial_containing_block.origin);
+                }
+                tree.index_siblings(&parent, origins, relative_key);
             }
             tree.in_flow_border_box_queries.set(queries + 1);
+            if relative_rect.is_some() {
+                return relative_rect;
+            }
             rect = rect.translate(tree.initial_containing_block.origin.to_vector());
             return Some(rect);
         }
 
         node = node.offset_parent_candidate()?;
         let parent = single_box(node)?;
-        let is_current = |child: &Fragment| {
-            matches!(child, Fragment::Box(fragment) if Arc::ptr_eq(fragment, &current))
-        };
+        let is_current = |child: &Fragment| matches!(child, Fragment::Box(fragment) if Arc::ptr_eq(fragment, &current));
         // PositioningFragment::build_stacking_context_tree passes through
         // the containing scroll node and adds the physical line origin.
         // Check identity even for inline boxes whose DOM and layout parents
         // can differ, e.g. after anonymous block construction.
-        if queries == SCAN_QUERIES && parent.children.len() > SMALL_LIST {
+        if queries == SCAN_QUERIES && relative_rect.is_none() && parent.children.len() > SMALL_LIST
+        {
             // Only index direct children. Validate the entire path before
             // publishing anything, including the ancestor styles above it.
             if index_parent.is_some() || !parent.children.iter().any(is_current) {
@@ -170,12 +196,12 @@ fn in_flow_border_rect(
                     found = true;
                     break;
                 }
-                if let Fragment::Positioning(line) = child &&
-                    line.is_line_box() &&
-                    line.base.is_anonymous() &&
-                    line.children.iter().any(is_current)
+                if let Fragment::Positioning(line) = child
+                    && line.is_line_box()
+                    && line.base.is_anonymous()
+                    && line.children.iter().any(is_current)
                 {
-                    if index_parent.is_some() {
+                    if index_parent.is_some() && relative_rect.is_none() {
                         origins.push(line.base.rect().origin);
                     }
                     rect = rect.translate(line.base.rect().origin.to_vector());
@@ -187,7 +213,7 @@ fn in_flow_border_rect(
                 return None;
             }
         }
-        if index_parent.is_some() {
+        if index_parent.is_some() && relative_rect.is_none() {
             origins.push(parent.content_rect().origin);
         }
         rect = rect.translate(parent.content_rect().origin.to_vector());
@@ -199,7 +225,10 @@ pub(crate) fn in_flow_border_box(
     tree: &FragmentTree,
     node: ServoLayoutNode<'_>,
 ) -> Option<PhysicalRect<Au>> {
-    transform_au_rectangle(in_flow_border_rect(tree, node)?, FastLayoutTransform::identity())
+    transform_au_rectangle(
+        in_flow_border_rect(tree, node, None)?,
+        FastLayoutTransform::identity(),
+    )
 }
 
 pub(crate) fn process_box_area_request(
@@ -1027,15 +1056,22 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
 
 /// Static children of a static body use the root border edge as the origin.
 /// Keep exact app units for offsetLeft/Top, which ignore transforms and round
-/// only after subtracting the parent origin. Other offset parents, sticky
+/// only after subtracting the parent origin. A relative parent uses its padding edge.
+/// Other offset parents, sticky
 /// ancestors and fragmented paths still need the general spatial query.
 pub(crate) fn in_flow_offset_parent(
     tree: &FragmentTree,
     node: ServoLayoutNode<'_>,
 ) -> Option<OffsetParentResponse> {
     let fragments = offset_parent_fragments(node)?;
-    if !fragments.parent.is_body_element_of_html_element_root() ||
-        fragments.parent.style().get_box().position != Position::Static
+    if fragments.parent.style().get_box().position == Position::Relative {
+        return Some(OffsetParentResponse {
+            node_address: fragments.parent.base.tag.map(|tag| tag.node.into()),
+            rect: in_flow_border_rect(tree, node, Some(&fragments.parent))?,
+        });
+    }
+    if !fragments.parent.is_body_element_of_html_element_root()
+        || fragments.parent.style().get_box().position != Position::Static
     {
         return None;
     }
@@ -1043,7 +1079,7 @@ pub(crate) fn in_flow_offset_parent(
     if !Arc::ptr_eq(&root, &tree.root_box_fragment()?) {
         return None;
     }
-    let border = in_flow_border_rect(tree, node)?;
+    let border = in_flow_border_rect(tree, node, None)?;
     let origin = root.border_rect().origin + tree.initial_containing_block.origin.to_vector();
     Some(OffsetParentResponse {
         node_address: fragments.parent.base.tag.map(|tag| tag.node.into()),

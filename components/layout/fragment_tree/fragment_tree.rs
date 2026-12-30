@@ -21,6 +21,8 @@ use crate::geom::{PhysicalPoint, PhysicalRect};
 /// Keys refer to fragments held by this tree, never dereferenced addresses.
 #[derive(MallocSizeOf)]
 struct SiblingIndex {
+    // Relative offsets use the parent's padding edge, never the viewport.
+    relative_parent: Option<usize>,
     children: FxHashSet<usize>,
     origins: Vec<PhysicalPoint<Au>>,
 }
@@ -68,7 +70,12 @@ impl FragmentTree {
         }
     }
 
-    pub(crate) fn index_siblings(&self, parent: &BoxFragment, origins: Vec<PhysicalPoint<Au>>) {
+    pub(crate) fn index_siblings(
+        &self,
+        parent: &BoxFragment,
+        origins: Vec<PhysicalPoint<Au>>,
+        relative_parent: Option<usize>,
+    ) {
         let mut children = FxHashSet::default();
         children.reserve(parent.children.len());
         for fragment in &parent.children {
@@ -76,17 +83,24 @@ impl FragmentTree {
                 children.insert(Arc::as_ptr(fragment) as usize);
             }
         }
-        *self.sibling_index.borrow_mut() = Some(SiblingIndex { children, origins });
+        *self.sibling_index.borrow_mut() = Some(SiblingIndex {
+            children,
+            origins,
+            relative_parent,
+        });
     }
 
     pub(crate) fn indexed_border_rect(
         &self,
         child: &Arc<BoxFragment>,
         mut rect: PhysicalRect<Au>,
+        relative_parent: Option<usize>,
     ) -> Option<PhysicalRect<Au>> {
         let index = self.sibling_index.borrow();
         let index = index.as_ref()?;
-        if !index.children.contains(&(Arc::as_ptr(child) as usize)) {
+        if index.relative_parent != relative_parent
+            || !index.children.contains(&(Arc::as_ptr(child) as usize))
+        {
             return None;
         }
         for origin in &index.origins {
