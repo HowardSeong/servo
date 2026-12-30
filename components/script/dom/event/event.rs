@@ -1389,6 +1389,10 @@ fn invoke(
 
     // Step 5. Initialize event’s currentTarget attribute to struct’s invocation target.
     event.current_target.set(Some(&segment.invocation_target));
+    #[cfg(feature = "v8-native")]
+    if matches!(phase, ListenerPhase::Bubbling) && event.type_() == atom!("click") {
+        crate::v8_native::page_click(cx, event);
+    }
 
     // Step 6. Let listeners be a clone of event’s currentTarget attribute value’s event listener list.
     rooted!(&in(cx) let listeners = segment.invocation_target.get_listeners_for(&event.type_()));

@@ -3560,6 +3560,8 @@ impl ScriptThread {
                 parser.abort(cx, AbortReason::PipelineExited);
             }
 
+            #[cfg(feature = "v8-native")]
+            crate::v8_native::close_page(pipeline_id);
             document.event_handler().clear_custom_cursors();
             let window = document.window();
 
@@ -4954,8 +4956,12 @@ impl ScriptThread {
         let cx = &mut realm.current_realm();
 
         #[cfg(feature = "v8-native")]
-        if script == "/* rook-v8-fixture-v2 */" {
-            let value = crate::v8_native::run(cx, &window.Document());
+        if matches!(script.as_str(), "/* rook-v8-fixture-v2 */" | "/* rook-v8-page-v3 */") {
+            let value = if script == "/* rook-v8-page-v3 */" {
+                crate::v8_native::page_stats(&window.Document())
+            } else {
+                crate::v8_native::run(cx, &window.Document())
+            };
             let _ = self.senders.pipeline_to_constellation_sender.send((
                 webview_id,
                 pipeline_id,

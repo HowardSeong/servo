@@ -911,6 +911,17 @@ impl HTMLScriptElement {
                 ScriptType::Classic => {
                     // Step 32.2.1 Let script be the result of creating a classic script
                     // using source text, settings object, base URL, and options.
+                    #[cfg(feature = "v8-native")]
+                    if was_parser_inserted && !doc.has_a_stylesheet_that_is_blocking_scripts() &&
+                        !self.upcast::<Node>().is_in_a_shadow_tree() &&
+                        crate::v8_native::is_page_script(&doc, &text)
+                    {
+                        let previous = doc.GetCurrentScript();
+                        doc.set_current_script(Some(self));
+                        crate::v8_native::start_page(cx, &doc, &text);
+                        doc.set_current_script(previous.as_deref());
+                        return;
+                    }
                     let script = self.global().create_a_classic_script(
                         cx,
                         text,
