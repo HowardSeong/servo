@@ -44,8 +44,8 @@ use devtools_traits::{
 use embedder_traits::user_contents::{UserContentManagerId, UserContents, UserScript};
 use embedder_traits::{
     EmbedderControlId, EmbedderControlResponse, EmbedderMsg, FocusSequenceNumber,
-    InputEventOutcome, JavaScriptEvaluationError, JavaScriptEvaluationId, MediaSessionActionType,
-    ViewportDetails, WebDriverScriptCommand,
+    InputEvent, InputEventOutcome, JavaScriptEvaluationError, JavaScriptEvaluationId,
+    MediaSessionActionType, ViewportDetails, WebDriverScriptCommand,
 };
 use encoding_rs::Encoding;
 use fonts::{FontContext, SystemFontServiceProxy, WebFontLoadEvent};
@@ -1081,7 +1081,7 @@ impl ScriptThread {
         debug!("Stopped script thread.");
     }
 
-    /// Process input events as part of a "update the rendering task".
+    /// Drain queued input at a discrete event or during a rendering update.
     fn process_pending_input_events(&self, cx: &mut JSContext, pipeline_id: PipelineId) {
         let Some(document) = self.documents.borrow().find_document(pipeline_id) else {
             warn!("Processing pending input events for closed pipeline {pipeline_id}.");
@@ -2145,7 +2145,7 @@ impl ScriptThread {
                 self.handle_media_session_action(cx, pipeline_id, action)
             },
             ScriptThreadMessage::SendInputEvent(webview_id, id, event) => {
-                self.handle_input_event(webview_id, id, event)
+                self.handle_input_event(cx, webview_id, id, event)
             },
             #[cfg(feature = "webgpu")]
             ScriptThreadMessage::SetWebGPUPort(port) => {
@@ -4194,9 +4194,10 @@ impl ScriptThread {
         }
     }
 
-    /// Queue input events for later dispatching as part of a `update_the_rendering` task.
+    /// Queue continuous input and flush pending events on discrete input.
     fn handle_input_event(
         &self,
+        cx: &mut JSContext,
         webview_id: WebViewId,
         pipeline_id: PipelineId,
         event: ConstellationInputEvent,
@@ -4215,7 +4216,19 @@ impl ScriptThread {
                 ));
             return;
         };
+        // Dispatch discrete input in its task. Drain earlier movement first to
+        // preserve ordering, but keep coalescing continuous input between frames.
+        let discrete = matches!(
+            event.event.event,
+            InputEvent::MouseButton(_) |
+                InputEvent::Keyboard(_) |
+                InputEvent::Ime(_) |
+                InputEvent::EditingAction(_)
+        );
         document.event_handler().note_pending_input_event(event);
+        if discrete {
+            self.process_pending_input_events(cx, pipeline_id);
+        }
     }
 
     /// See the docs for [`ScriptThreadMessage::SetAccessibilityActive`].
