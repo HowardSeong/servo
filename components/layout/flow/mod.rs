@@ -1191,15 +1191,13 @@ fn layout_block_level_children_maybe_in_parallel(
     placement_state: &mut PlacementState,
     ignore_block_margins_for_stretch: LogicalSides1D<bool>,
 ) -> FragmentChildren {
-    let mut layout_results: Vec<(FragmentAndLogicalRect, PositioningContext)> =
-        Vec::with_capacity(child_boxes.len());
-
+    let containing_block = placement_state.containing_block;
     let layout = |child_box: &ArcRefCell<BlockLevelBox>| {
         let mut child_positioning_context = PositioningContext::default();
         let fragment = child_box.borrow().layout(
             layout_context,
             &mut child_positioning_context,
-            placement_state.containing_block,
+            containing_block,
             /* sequential_layout_state = */ None,
             /* collapsible_with_parent_start_margin = */ None,
             ignore_block_margins_for_stretch,
@@ -1208,33 +1206,34 @@ fn layout_block_level_children_maybe_in_parallel(
         (fragment, child_positioning_context)
     };
 
+    let place = |(mut fragment, mut child_context): (FragmentAndLogicalRect, PositioningContext)| {
+        placement_state.place_fragment_and_update_baseline(&mut fragment, None);
+        if !child_context.is_empty() {
+            child_context.adjust_static_position_of_hoisted_fragments(
+                &fragment.logical_rect,
+                containing_block.style.writing_mode,
+                PositioningContextLength::zero(),
+            );
+            positioning_context.append(child_context);
+        }
+        fragment
+    };
+
     let job_counts = child_boxes
         .iter()
         .map(|block_level_box| block_level_box.borrow().subtree_size());
-    if layout_context.should_parallelize_layout(job_counts) {
+    let fragments = if layout_context.should_parallelize_layout(job_counts) {
+        let mut layout_results = Vec::with_capacity(child_boxes.len());
         child_boxes
             .par_iter()
             .map(layout)
             .collect_into_vec(&mut layout_results);
+        layout_results.into_iter().map(place).collect()
     } else {
-        layout_results.extend(child_boxes.iter().map(layout));
+        // With no floats, sibling layout only needs the containing block.
+        // Place each child in order without retaining all positioning contexts.
+        child_boxes.iter().map(layout).map(place).collect()
     };
-
-    let fragments = layout_results
-        .into_iter()
-        .map(|(mut fragment, mut child_positioning_context)| {
-            placement_state.place_fragment_and_update_baseline(&mut fragment, None);
-
-            child_positioning_context.adjust_static_position_of_hoisted_fragments(
-                &fragment.logical_rect,
-                placement_state.containing_block.style.writing_mode,
-                PositioningContextLength::zero(),
-            );
-
-            positioning_context.append(child_positioning_context);
-            fragment
-        })
-        .collect();
     FragmentChildren(fragments)
 }
 
