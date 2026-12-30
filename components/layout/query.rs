@@ -99,7 +99,7 @@ bitflags! {
 /// to match every parent edge, including the root. Only a single anonymous
 /// line box may intervene. Fragmentation and out-of-flow placement still
 /// use the general query.
-pub(crate) fn in_flow_border_box(
+fn in_flow_border_rect(
     tree: &FragmentTree,
     mut node: ServoLayoutNode<'_>,
 ) -> Option<PhysicalRect<Au>> {
@@ -132,7 +132,7 @@ pub(crate) fn in_flow_border_box(
         }
         if queries > SCAN_QUERIES {
             let rect = tree.indexed_border_rect(&current, rect)?;
-            return transform_au_rectangle(rect, FastLayoutTransform::identity());
+            return Some(rect);
         }
         if current.is_root_element() {
             if !Arc::ptr_eq(&tree.root_box_fragment()?, &current) {
@@ -144,7 +144,7 @@ pub(crate) fn in_flow_border_box(
             }
             tree.in_flow_border_box_queries.set(queries + 1);
             rect = rect.translate(tree.initial_containing_block.origin.to_vector());
-            return transform_au_rectangle(rect, FastLayoutTransform::identity());
+            return Some(rect);
         }
 
         node = node.offset_parent_candidate()?;
@@ -193,6 +193,13 @@ pub(crate) fn in_flow_border_box(
         rect = rect.translate(parent.content_rect().origin.to_vector());
         current = parent;
     }
+}
+
+pub(crate) fn in_flow_border_box(
+    tree: &FragmentTree,
+    node: ServoLayoutNode<'_>,
+) -> Option<PhysicalRect<Au>> {
+    transform_au_rectangle(in_flow_border_rect(tree, node)?, FastLayoutTransform::identity())
 }
 
 pub(crate) fn process_box_area_request(
@@ -1016,6 +1023,32 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
     }
 
     None
+}
+
+/// Static children of a static body use the root border edge as the origin.
+/// Keep exact app units for offsetLeft/Top, which ignore transforms and round
+/// only after subtracting the parent origin. Other offset parents, sticky
+/// ancestors and fragmented paths still need the general spatial query.
+pub(crate) fn in_flow_offset_parent(
+    tree: &FragmentTree,
+    node: ServoLayoutNode<'_>,
+) -> Option<OffsetParentResponse> {
+    let fragments = offset_parent_fragments(node)?;
+    if !fragments.parent.is_body_element_of_html_element_root() ||
+        fragments.parent.style().get_box().position != Position::Static
+    {
+        return None;
+    }
+    let root = fragments.grandparent_box_fragment()?;
+    if !Arc::ptr_eq(&root, &tree.root_box_fragment()?) {
+        return None;
+    }
+    let border = in_flow_border_rect(tree, node)?;
+    let origin = root.border_rect().origin + tree.initial_containing_block.origin.to_vector();
+    Some(OffsetParentResponse {
+        node_address: fragments.parent.base.tag.map(|tag| tag.node.into()),
+        rect: border.translate(-origin.to_vector()),
+    })
 }
 
 #[inline]

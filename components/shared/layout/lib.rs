@@ -461,7 +461,11 @@ pub trait Layout {
     fn query_current_css_zoom(&self, node: TrustedNodeAddress) -> f32;
     fn query_element_inner_outer_text(&self, node: TrustedNodeAddress) -> String;
     fn query_offset_size(&self, node: TrustedNodeAddress) -> Size2D<Au, CSSPixel>;
-    fn query_offset_parent(&self, node: TrustedNodeAddress) -> OffsetParentResponse;
+    fn query_offset_parent(
+        &self,
+        node: TrustedNodeAddress,
+        viewport_details: ViewportDetails,
+    ) -> OffsetParentResponse;
 
     /// Displacement contributed by sticky boxes through the target's ancestors.
     fn query_sticky_offset(&self, node: TrustedNodeAddress) -> LayoutVector2D;

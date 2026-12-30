@@ -600,7 +600,22 @@ impl Layout for LayoutThread {
     }
 
     #[servo_tracing::instrument(skip_all)]
-    fn query_offset_parent(&self, node: TrustedNodeAddress) -> OffsetParentResponse {
+    fn query_offset_parent(
+        &self,
+        node: TrustedNodeAddress,
+        viewport_details: ViewportDetails,
+    ) -> OffsetParentResponse {
+        if self.need_new_stacking_context_tree.get() &&
+            self.saved_scroll_offsets.borrow().is_empty() &&
+            let Some(response) = with_layout_state(|| {
+                let tree = self.fragment_tree.borrow();
+                let target = unsafe { ServoLayoutNode::new(&node) };
+                crate::query::in_flow_offset_parent(tree.as_ref()?, target)
+            })
+        {
+            return response;
+        }
+        self.ensure_stacking_context_tree(viewport_details);
         with_layout_state(|| {
             let node = unsafe { ServoLayoutNode::new(&node) };
             let stacking_context_tree = self.stacking_context_tree.borrow();
@@ -1237,7 +1252,9 @@ impl LayoutThread {
         // Commit clamps and report scroll events before script can grow it again.
         if matches!(
             goal,
-            ReflowGoal::LayoutQuery(QueryMsg::OffsetSizeQuery | QueryMsg::InFlowBorderBox)
+            ReflowGoal::LayoutQuery(
+                QueryMsg::OffsetSizeQuery | QueryMsg::OffsetParentQuery | QueryMsg::InFlowBorderBox
+            )
         ) && !self.saved_scroll_offsets.borrow().is_empty()
         {
             return ReflowPhases::StackingContextTreeConstruction;
@@ -2583,10 +2600,10 @@ impl ReflowPhases {
                 QueryMsg::BoxAreas |
                 QueryMsg::ElementsFromPoint |
                 QueryMsg::FlushForUpdateTheRenderingQuery |
-                QueryMsg::OffsetParentQuery |
                 QueryMsg::ScrollingAreaOrOffsetQuery |
                 QueryMsg::TextIndexOrSegmentQuery => Self::StackingContextTreeConstruction,
                 QueryMsg::InFlowBorderBox |
+                QueryMsg::OffsetParentQuery |
                 QueryMsg::OffsetSizeQuery |
                 QueryMsg::ClientRectQuery |
                 QueryMsg::CurrentCSSZoomQuery |
