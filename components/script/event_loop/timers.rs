@@ -87,6 +87,8 @@ pub(crate) struct OneshotTimers {
     /// `unschedule_callback` can find them during `clearTimeout`. It's step 9.2
     /// of <https://html.spec.whatwg.org/multipage/#timer-initialisation-steps>
     due_timers: DomRefCell<VecDeque<OneshotTimer>>,
+    /// First postponement of a due batch for foreground continuations.
+    foreground_deferral_start: Cell<Option<Instant>>,
     suspended_since: Cell<Option<Instant>>,
     /// Initially 0, increased whenever the associated document is reactivated
     /// by the amount of ms the document was inactive. The current time can be
@@ -302,6 +304,7 @@ impl OneshotTimers {
             next_runsteps_key: Cell::new(1),
             runsteps_start_seq: Cell::new(0),
             due_timers: DomRefCell::new(VecDeque::new()),
+            foreground_deferral_start: Cell::new(None),
         }
     }
 
@@ -516,22 +519,27 @@ impl OneshotTimers {
         // A callback can cancel a timer from the same batch, so we take one at
         // a time.
         while !self.due_timers.borrow().is_empty() {
-            // Split a coalesced batch at a foreground yield. Keep the original
-            // deadlines and limit deferral so repeated yields cannot starve timers.
+            // A long task may have delayed the entire batch before any yield
+            // was requested. Only charge time actually deferred to continuations
+            // against the starvation budget. Keep the original timer deadlines.
             if self
                 .global_scope
                 .task_scheduler()
                 .get()
                 .is_some_and(|s| s.has_foreground_continuation())
-                && self.due_timers.borrow().front().is_some_and(|timer| {
-                    self.base_time()
-                        .saturating_duration_since(timer.data.scheduled_for)
-                        < Duration::from_millis(16)
-                })
             {
-                let mut timers = self.timers.borrow_mut();
-                timers.extend(self.due_timers.borrow_mut().drain(..).rev());
-                break;
+                let now = self.base_time();
+                let start = self.foreground_deferral_start.get().unwrap_or(now);
+                self.foreground_deferral_start.set(Some(start));
+                if now.saturating_duration_since(start) < Duration::from_millis(16) {
+                    let mut timers = self.timers.borrow_mut();
+                    timers.extend(self.due_timers.borrow_mut().drain(..).rev());
+                    drop(timers);
+                    self.schedule_timer_call();
+                    return;
+                }
+            } else {
+                self.foreground_deferral_start.set(None);
             }
             let Some(timer) = self.take_and_root_next_timer(cx) else {
                 break;
@@ -618,6 +626,7 @@ impl OneshotTimers {
             }
         }
 
+        self.foreground_deferral_start.set(None);
         self.schedule_timer_call();
     }
 
