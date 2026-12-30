@@ -6,8 +6,11 @@ use dom_struct::dom_struct;
 use script_bindings::reflector::reflect_dom_object;
 use servo_media::streams::MediaStreamType;
 use servo_media::streams::registry::MediaStreamId;
+use std::cell::Cell;
 
-use crate::dom::bindings::codegen::Bindings::MediaStreamTrackBinding::MediaStreamTrackMethods;
+use crate::dom::bindings::codegen::Bindings::MediaStreamTrackBinding::{
+    MediaStreamTrackMethods, MediaStreamTrackState,
+};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
@@ -18,7 +21,9 @@ use crate::dom::globalscope::GlobalScope;
 pub(crate) struct MediaStreamTrack {
     eventtarget: EventTarget,
     #[no_trace]
-    id: MediaStreamId,
+    source: MediaStreamId,
+    track_id: String,
+    ended: Cell<bool>,
     #[no_trace]
     ty: MediaStreamType,
 }
@@ -27,7 +32,9 @@ impl MediaStreamTrack {
     pub(crate) fn new_inherited(id: MediaStreamId, ty: MediaStreamType) -> MediaStreamTrack {
         MediaStreamTrack {
             eventtarget: EventTarget::new_inherited(),
-            id,
+            source: id,
+            track_id: uuid::Uuid::new_v4().to_string(),
+            ended: Cell::new(false),
             ty,
         }
     }
@@ -46,7 +53,11 @@ impl MediaStreamTrack {
     }
 
     pub(crate) fn id(&self) -> MediaStreamId {
-        self.id
+        self.source
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        !self.ended.get()
     }
 
     pub(crate) fn ty(&self) -> MediaStreamType {
@@ -65,11 +76,26 @@ impl MediaStreamTrackMethods<crate::DomTypeHolder> for MediaStreamTrack {
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-id>
     fn Id(&self) -> DOMString {
-        self.id.id().to_string().into()
+        self.track_id.clone().into()
     }
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-clone>
     fn Clone(&self, cx: &mut js::context::JSContext) -> DomRoot<MediaStreamTrack> {
-        MediaStreamTrack::new(cx, &self.global(), self.id, self.ty)
+        // A clone shares the backend source, but has its own identity and lifecycle.
+        let track = MediaStreamTrack::new(cx, &self.global(), self.source, self.ty);
+        track.ended.set(self.ended.get());
+        track
+    }
+
+    fn ReadyState(&self) -> MediaStreamTrackState {
+        if self.is_live() {
+            MediaStreamTrackState::Live
+        } else {
+            MediaStreamTrackState::Ended
+        }
+    }
+
+    fn Stop(&self) {
+        self.ended.set(true);
     }
 }

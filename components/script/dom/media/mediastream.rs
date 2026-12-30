@@ -10,6 +10,7 @@ use servo_media::streams::MediaStreamType;
 use servo_media::streams::registry::MediaStreamId;
 
 use crate::dom::bindings::codegen::Bindings::MediaStreamBinding::MediaStreamMethods;
+use crate::dom::bindings::codegen::Bindings::MediaStreamTrackBinding::MediaStreamTrackMethods;
 use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
@@ -22,6 +23,7 @@ use crate::dom::window::Window;
 #[dom_struct]
 pub(crate) struct MediaStream {
     eventtarget: EventTarget,
+    stream_id: String,
     tracks: DomRefCell<Vec<Dom<MediaStreamTrack>>>,
 }
 
@@ -29,6 +31,7 @@ impl MediaStream {
     pub(crate) fn new_inherited() -> MediaStream {
         MediaStream {
             eventtarget: EventTarget::new_inherited(),
+            stream_id: uuid::Uuid::new_v4().to_string(),
             tracks: DomRefCell::new(vec![]),
         }
     }
@@ -82,11 +85,15 @@ impl MediaStreamMethods<crate::DomTypeHolder> for MediaStream {
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastream-constructor>
     fn Constructor_(
         cx: &mut js::context::JSContext,
-        _: &Window,
+        global: &Window,
         proto: Option<HandleObject>,
         stream: &MediaStream,
     ) -> Fallible<DomRoot<MediaStream>> {
-        Ok(stream.clone_with_proto(cx, proto))
+        let copy = Self::new_with_proto(cx, &global.global(), proto);
+        for track in stream.tracks.borrow().iter() {
+            copy.add_track(track);
+        }
+        Ok(copy)
     }
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastream-constructor>
@@ -139,7 +146,7 @@ impl MediaStreamMethods<crate::DomTypeHolder> for MediaStream {
         self.tracks
             .borrow()
             .iter()
-            .find(|x| x.id().id().to_string() == id)
+            .find(|x| x.Id() == id)
             .map(|x| DomRoot::from_ref(&**x))
     }
 
@@ -160,20 +167,18 @@ impl MediaStreamMethods<crate::DomTypeHolder> for MediaStream {
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastream-clone>
     fn Clone(&self, cx: &mut js::context::JSContext) -> DomRoot<MediaStream> {
-        self.clone_with_proto(cx, None)
-    }
-}
-
-impl MediaStream {
-    fn clone_with_proto(
-        &self,
-        cx: &mut js::context::JSContext,
-        proto: Option<HandleObject>,
-    ) -> DomRoot<MediaStream> {
-        let new = MediaStream::new_with_proto(cx, &self.global(), proto);
-        for track in &*self.tracks.borrow() {
-            new.add_track(track)
+        let copy = Self::new(cx, &self.global());
+        for track in self.GetTracks() {
+            copy.add_track(&track.Clone(cx));
         }
-        new
+        copy
+    }
+
+    fn Id(&self) -> DOMString {
+        self.stream_id.clone().into()
+    }
+
+    fn Active(&self) -> bool {
+        self.tracks.borrow().iter().any(|track| track.is_live())
     }
 }
