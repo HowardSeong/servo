@@ -3741,11 +3741,20 @@ impl Window {
         let dom_position_for_selection = result.dom_position_for_selection.map(|(node, offset)| {
             RootedSelectionBoundary::new_with_utf32_offset(from_opaque_node(node), offset)
         });
-        if let Some(svg) = node.downcast::<SVGSVGElement>() &&
-            let Some(target) = svg.graphics_hits(cx, point_in_frame.x, point_in_frame.y, true).pop()
-        {
+        let foreground = if let Some(svg) = node.downcast::<SVGSVGElement>() {
+            svg.graphics_hits(cx, point_in_frame.x, point_in_frame.y, true).pop()
+        } else if let Some((object, svg)) = SVGSVGElement::foreign_object_context(&node) {
+            svg.graphics_hits(cx, point_in_frame.x, point_in_frame.y, true).pop()
+                .filter(|target| object.is_before(cx.no_gc(), target))
+        } else {
+            None
+        };
+        let dom_position_for_selection = if let Some(target) = foreground {
             node = target;
-        }
+            None
+        } else {
+            dom_position_for_selection
+        };
         Some(HitTestResult {
             node,
             dom_position_for_selection,

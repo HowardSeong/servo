@@ -734,6 +734,15 @@ impl SVGSVGElement {
         })
     }
 
+    /// HTML inside a foreignObject has layout boxes of its own. SVG graphics
+    /// painted later in the outer viewport can still cover those boxes.
+    pub(crate) fn foreign_object_context(node: &Node) -> Option<(DomRoot<Node>, DomRoot<SVGSVGElement>)> {
+        let object = node.inclusive_ancestors(ShadowIncluding::No)
+            .find(|ancestor| ancestor.is::<SVGForeignObjectElement>())?;
+        let viewport = object.ancestors().find_map(|ancestor| ancestor.downcast::<SVGSVGElement>().map(DomRoot::from_ref))?;
+        Some((object, viewport))
+    }
+
     /// A replaced inline SVG has one layout box, but individual painted
     /// descendants are pointer targets. Resolve them in reverse paint order.
     pub(crate) fn graphics_hits(

@@ -182,12 +182,21 @@ pub struct HTMLCanvasData {
 }
 
 pub struct SVGElementData<'dom> {
-    /// The SVG's XML source represented as a base64 encoded `data:` url.
-    pub source: Option<Result<ServoUrl, ()>>,
+    /// Ordered SVG images keyed by the number of preceding foreign objects.
+    pub source: Option<Result<Vec<(usize, ServoUrl)>, ()>>,
+    pub viewport: Option<(Au, Au)>,
     pub view_box_ratio: Option<f32>,
     pub width: Option<&'dom AttrValue>,
     pub height: Option<&'dom AttrValue>,
     pub svg_id: Uuid,
+}
+
+impl SVGElementData<'_> {
+    /// The raster cache tracks the most recent image per identity. Distinct
+    /// runs in one SVG must not evict each other as they become available.
+    pub fn layer_id(root: Uuid, position: usize) -> Uuid {
+        Uuid::from_u128(root.as_u128() ^ position as u128)
+    }
 }
 
 /// The address of a node known to be valid. These are sent from script to layout.

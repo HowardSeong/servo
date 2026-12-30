@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use app_units::{Au, MAX_AU};
+use app_units::Au;
 use data_url::DataUrl;
 use embedder_traits::ViewportDetails;
 use euclid::{Scale, Size2D};
@@ -161,8 +161,8 @@ pub(crate) enum ReplacedContentKind {
     Canvas(CanvasInfo),
     Video(VideoInfo),
     SVGElement {
-        vector_image: Option<VectorImage>,
-        has_viewbox: bool,
+        layers: Vec<(usize, VectorImage)>,
+        viewport: Option<(Au, Au)>,
         foreign_objects: Vec<ForeignObject>,
     },
     Audio,
@@ -305,30 +305,21 @@ impl ReplacedContents {
             Some(svg_source_result) => svg_source_result.ok(),
         };
 
-        let cached_image = svg_source.and_then(|svg_source| {
-            context
-                .image_resolver
-                .get_cached_image_for_url(
-                    node.opaque(),
-                    svg_source,
-                    LayoutImageDestination::BoxTreeConstruction,
-                    InternalRequest::Yes,
-                )
-                .ok()
-        });
-
-        let vector_image = cached_image.map(|image| match image {
-            Image::Vector(mut vector_image) => {
-                vector_image.svg_id = Some(svg_data.svg_id);
-                vector_image
-            },
-            _ => unreachable!("SVG element can't contain a raster image."),
-        });
+        let layers = svg_source.unwrap_or_default().into_iter().filter_map(|(position, url)| {
+            let image = context.image_resolver.get_cached_image_for_url(
+                node.opaque(), url, LayoutImageDestination::BoxTreeConstruction, InternalRequest::Yes,
+            ).ok()?;
+            let Image::Vector(mut image) = image else {
+                unreachable!("SVG element cannot contain a raster image.");
+            };
+            image.svg_id = Some(SVGElementData::layer_id(svg_data.svg_id, position));
+            Some((position, image))
+        }).collect();
 
         (
             ReplacedContentKind::SVGElement {
-                vector_image,
-                has_viewbox: svg_data.view_box_ratio.is_some(),
+                layers,
+                viewport: svg_data.viewport,
                 foreign_objects: ForeignObject::collect(node, context),
             },
             natural_size,
@@ -661,35 +652,31 @@ impl ReplacedContents {
                 )]
             },
             ReplacedContentKind::SVGElement {
-                vector_image,
-                has_viewbox,
+                layers,
+                viewport,
                 foreign_objects,
             } => {
                 let mut fragments = Vec::new();
-                if let Some(vector_image) = vector_image {
-                    if !has_viewbox {
-                        rect = PhysicalSize::new(
-                            vector_image
-                                .metadata
-                                .width
-                                .try_into()
-                                .map_or(MAX_AU, Au::from_px),
-                            vector_image
-                                .metadata
-                                .height
-                                .try_into()
-                                .map_or(MAX_AU, Au::from_px),
-                        )
-                        .into();
-                    };
-
-                    let scale = layout_context.style_context.device_pixel_ratio();
-                    let raster_size = Size2D::new(
-                        rect.width().scale_by(scale.0).to_px(),
-                        rect.height().scale_by(scale.0).to_px(),
-                    );
-
-                    let tag = self.base_fragment_info.tag.unwrap();
+                let tag = self.base_fragment_info.tag.unwrap();
+                if *viewport != Some((size.width, size.height)) && !size.is_empty() {
+                    layout_context.image_resolver.queue_svg_element_for_serialization(tag.node);
+                }
+                let mut html = foreign_objects.iter().enumerate().peekable();
+                let append_html = |object: &ForeignObject, fragments: &mut Vec<_>| {
+                    if let Some((fragment, bounds)) = object.layout(layout_context, size) {
+                        fragments.push(FragmentAndLogicalRect::new(fragment, logical_rect(bounds)));
+                    }
+                };
+                rect = PhysicalRect::new(PhysicalPoint::origin(), size);
+                let scale = layout_context.style_context.device_pixel_ratio();
+                let raster_size = Size2D::new(
+                    rect.width().scale_by(scale.0).to_px(),
+                    rect.height().scale_by(scale.0).to_px(),
+                );
+                for (position, vector_image) in layers {
+                    while let Some((_, object)) = html.next_if(|(index, _)| index < position) {
+                        append_html(object, &mut fragments);
+                    }
                     fragments.extend(
                         layout_context
                             .image_resolver
@@ -703,7 +690,7 @@ impl ReplacedContents {
                             .map(|image_key| {
                                 FragmentAndLogicalRect::new(
                                     Fragment::Image(Arc::new(ImageFragment {
-                                        base,
+                                        base: BaseFragment::new(self.base_fragment_info, PhysicalSize::default()),
                                         style: style.clone().into(),
                                         selected_style: self.selected_style.clone(),
                                         highlight_colors: self.highlight_colors.clone(),
@@ -722,10 +709,8 @@ impl ReplacedContents {
                             .into_iter(),
                     );
                 }
-                for object in foreign_objects {
-                    if let Some((fragment, bounds)) = object.layout(layout_context, size) {
-                        fragments.push(FragmentAndLogicalRect::new(fragment, logical_rect(bounds)));
-                    }
+                for (_, object) in html {
+                    append_html(object, &mut fragments);
                 }
                 fragments
             },

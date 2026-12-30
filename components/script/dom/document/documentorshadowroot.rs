@@ -234,10 +234,35 @@ impl DocumentOrShadowRoot {
             unsafe { node::from_untrusted_node_address(address) }
         }).collect();
         let mut elements = Vec::new();
+        // Several paint fragments can refer to the same embedded CSS box.
+        // Merge each viewport's reverse-order graphics list just once with
+        // the HTML hit stack, preserving CSS stacking within each object.
+        let mut remaining = rustc_hash::FxHashMap::default();
+        let mut emitted = rustc_hash::FxHashSet::default();
         for node in nodes {
             if let Some(svg) = node.downcast::<SVGSVGElement>() {
-                for target in svg.graphics_hits(cx, x, y, false) {
-                    elements.extend(self.retarget_hit_test_result(this, &target));
+                if !emitted.insert(node.to_opaque()) {
+                    continue;
+                }
+                let hits = remaining.entry(node.to_opaque()).or_insert_with(|| {
+                    svg.graphics_hits(cx, x, y, false).into_iter().peekable()
+                });
+                for target in hits {
+                    if emitted.insert(target.to_opaque()) {
+                        elements.extend(self.retarget_hit_test_result(this, &target));
+                    }
+                }
+            } else if let Some((object, svg)) = SVGSVGElement::foreign_object_context(&node) {
+                if !emitted.insert(node.to_opaque()) {
+                    continue;
+                }
+                let hits = remaining.entry(svg.upcast::<Node>().to_opaque()).or_insert_with(|| {
+                    svg.graphics_hits(cx, x, y, false).into_iter().peekable()
+                });
+                while let Some(target) = hits.next_if(|target| object.is_before(cx.no_gc(), target)) {
+                    if emitted.insert(target.to_opaque()) {
+                        elements.extend(self.retarget_hit_test_result(this, &target));
+                    }
                 }
             }
             elements.extend(self.retarget_hit_test_result(this, &node));

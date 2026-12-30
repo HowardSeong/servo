@@ -21,14 +21,18 @@ use crate::style_ext::ComputedValuesExt;
 
 pub(crate) struct PaintTraversal<'a, Handler: PaintTraversalHandler> {
     handler: &'a mut Handler,
+    // Embedded CSS subtrees form independent stacking contexts, but paint at
+    // the position of their foreignObject among the SVG image fragments.
+    embedded: rustc_hash::FxHashMap<style::dom::OpaqueNode, &'a StackingContext>,
     outlines: Vec<(TraversalState, Arc<BoxFragment>)>,
     floats: Vec<(TraversalState, Arc<BoxFragment>)>,
 }
 
 impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
-    pub(crate) fn traverse(root_stacking_context: &StackingContext, handler: &'a mut Handler) {
+    pub(crate) fn traverse(root_stacking_context: &'a StackingContext, handler: &'a mut Handler) {
         Self {
             handler,
+            embedded: Default::default(),
             outlines: Vec::new(),
             floats: Vec::new(),
         }
@@ -39,7 +43,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
     fn traverse_stacking_context(
         &mut self,
         state: &TraversalState,
-        stacking_context: &StackingContext,
+        stacking_context: &'a StackingContext,
     ) {
         let old_outlines_length = self.outlines.len();
         let state = state.push_stacking_context(stacking_context);
@@ -73,7 +77,17 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         // > Step 5: For each of root’s positioned descendants with negative (non-zero) z-index
         // > values, sort those descendants by z-index order (most negative first) then tree
         // > order, and paint a stacking context given each descendant and canvas.
-        let mut children = stacking_context.children.iter().peekable();
+        let embedded_node = |child: &StackingContext| {
+            let base = &child.fragment()?.base;
+            base.flags.contains(FragmentFlags::IS_SVG_FOREIGN_OBJECT).then_some(base.tag?.node)
+        };
+        for child in &stacking_context.children {
+            if let Some(node) = embedded_node(child) {
+                self.embedded.insert(node, child);
+            }
+        }
+        let mut children = stacking_context.children.iter()
+            .filter(|child| embedded_node(child).is_none()).peekable();
         while children.peek().is_some_and(|child| child.z_index < 0) {
             self.traverse_stacking_context(
                 &state,
@@ -503,6 +517,13 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                 },
                 Fragment::IFrame(iframe_fragment) => {
                     self.handler.visit_iframe(state, iframe_fragment);
+                },
+                Fragment::Box(fragment) if fragment.base.flags.contains(FragmentFlags::IS_SVG_FOREIGN_OBJECT) => {
+                    if let Some(tag) = fragment.base.tag &&
+                        let Some(context) = self.embedded.remove(&tag.node)
+                    {
+                        self.traverse_stacking_context(&state.without_text_decorations(), context);
+                    }
                 },
                 Fragment::Box(box_fragment) => {
                     self.traverse_stacking_container(

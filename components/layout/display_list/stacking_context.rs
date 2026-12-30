@@ -696,7 +696,7 @@ impl BoxFragment {
     pub(crate) fn stacking_context_type(&self) -> Option<StackingContextType> {
         let flags = self.base.flags;
         let style = self.style();
-        if style.establishes_stacking_context(flags) {
+        if flags.contains(FragmentFlags::IS_SVG_FOREIGN_OBJECT) || style.establishes_stacking_context(flags) {
             return Some(StackingContextType::StackingContext);
         }
 

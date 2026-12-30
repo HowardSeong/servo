@@ -5,6 +5,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use app_units::Au;
 use atomic_refcell::AtomicRefCell;
 use base64::Engine as _;
 use cssparser::Parser;
@@ -12,7 +13,7 @@ use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name, ns};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
-use layout_api::SVGElementData;
+use layout_api::{BoxAreaType, SVGElementData};
 use servo_url::ServoUrl;
 use style::attr::{AttrValue, parse_double};
 use style::parser::ParserContext;
@@ -56,6 +57,7 @@ use crate::dom::svg::svgpoint::SVGPoint;
 use crate::dom::svg::svgrect::SVGRect;
 
 mod bounds;
+mod paint;
 use self::bounds::GraphicsBounds;
 
 #[dom_struct]
@@ -69,14 +71,14 @@ pub(crate) struct SVGSVGElement {
     #[no_trace]
     uuid: Uuid,
     viewbox_ratio: Cell<Option<f32>>,
+    #[no_trace]
+    paint_viewport: Cell<Option<(Au, Au)>>,
     uses_text_fonts: Cell<bool>,
     #[no_trace]
     graphics_bounds: AtomicRefCell<Option<GraphicsBounds>>,
-    // The XML source of subtree rooted at this SVG element, serialized into
-    // a base64 encoded `data:` url. This is cached to avoid recomputation
-    // on each layout and must be invalidated when the subtree changes.
+    // Serialized SVG paint runs, indexed by the number of preceding HTML subtrees.
     #[no_trace]
-    cached_serialized_data_url: AtomicRefCell<Option<Result<ServoUrl, ()>>>,
+    cached_paint_sources: AtomicRefCell<Option<Result<Vec<(usize, ServoUrl)>, ()>>>,
 }
 
 impl SVGSVGElement {
@@ -94,9 +96,10 @@ impl SVGSVGElement {
             svggraphicselement: SVGGraphicsElement::new_inherited(local_name, prefix, document),
             uuid: Uuid::new_v4(),
             viewbox_ratio: Default::default(),
+            paint_viewport: Default::default(),
             uses_text_fonts: Cell::new(false),
             graphics_bounds: Default::default(),
-            cached_serialized_data_url: Default::default(),
+            cached_paint_sources: Default::default(),
         }
     }
 
@@ -142,30 +145,34 @@ impl SVGSVGElement {
     /// Returns whether layout must consume a new serialization result.
     pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut JSContext) -> bool {
         let Some(cloned_node) = self.image_copy(cx, true) else {
-            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
+            *self.cached_paint_sources.borrow_mut() = Some(Err(()));
             return true;
         };
-        let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {
-            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
-            return true;
-        };
-
-        let xml_source: String = xml_source.into();
-        let base64_encoded_source = base64::engine::general_purpose::STANDARD.encode(xml_source);
-        let data_url = format!("data:image/svg+xml;base64,{base64_encoded_source}");
-        match ServoUrl::parse(&data_url) {
-            Ok(url) => {
-                if matches!(&*self.cached_serialized_data_url.borrow(), Some(Ok(old)) if old == &url)
-                {
-                    return false;
-                }
-                if self.cached_serialized_data_url.borrow().is_some() {
-                    self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
-                }
-                *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url));
-            },
-            Err(error) => error!("Unable to parse serialized SVG data url: {error}"),
-        };
+        // Use the final CSS content box, after flex/grid sizing. Query the
+        // just-completed layout without starting a nested reflow.
+        let viewport = self
+            .owner_window()
+            .box_area_query_without_reflow(self.upcast(), BoxAreaType::Content, true)
+            .map(|rect| (rect.size.width, rect.size.height));
+        self.paint_viewport.set(viewport);
+        if let Some((width, height)) = viewport {
+            let root = cloned_node.downcast::<Element>().unwrap();
+            for (name, length) in [(local_name!("width"), width), (local_name!("height"), height)] {
+                root.set_attribute(
+                    cx,
+                    &name,
+                    AttrValue::String(length.to_f32_px().to_string().into()),
+                );
+            }
+        }
+        let sources = paint::paint_sources(cx, &cloned_node);
+        if self.cached_paint_sources.borrow().as_ref() == Some(&sources) {
+            return false;
+        }
+        if self.cached_paint_sources.borrow().is_some() {
+            self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
+        }
+        *self.cached_paint_sources.borrow_mut() = Some(sources);
         true
     }
 
@@ -217,6 +224,18 @@ impl SVGSVGElement {
             let Some(target) = target.downcast::<Element>() else {
                 continue;
             };
+            // Keep paint boundaries in step with the flat-tree walk in
+            // layout, including groups hidden by an external stylesheet.
+            if for_paint && matches!(&**source.local_name(), "g" | "a" | "foreignObject") &&
+                let Some(style) = source.style_without_reflow()
+            {
+                let display = LocalName::from("display");
+                if style.get_display().is_none() {
+                    target.set_attribute(cx, &display, AttrValue::String("none".into()));
+                } else if target.GetAttribute("display".into()).is_some_and(|v| v.str() == "none") {
+                    target.remove_attribute_by_name(cx, &display);
+                }
+            }
             if let Some(image) =
                 source.downcast::<crate::dom::svg::svgimageelement::SVGImageElement>()
             {
@@ -365,7 +384,7 @@ impl SVGSVGElement {
 
     pub(crate) fn invalidate_cached_descendants(&self, no_gc: &NoGC) {
         *self.graphics_bounds.borrow_mut() = None;
-        if self.cached_serialized_data_url.borrow().is_some() {
+        if self.cached_paint_sources.borrow().is_some() {
             self.invalidate_cached_serialized_subtree_and_rasterization_result(no_gc);
         }
     }
@@ -373,19 +392,18 @@ impl SVGSVGElement {
     fn invalidate_cached_serialized_subtree_and_rasterization_result(&self, no_gc: &NoGC) {
         *self.graphics_bounds.borrow_mut() = None;
         let owner_window = self.owner_window();
-        owner_window
-            .image_cache()
-            .evict_rasterized_image(&self.uuid);
-        if let Some(Ok(url)) = &*self.cached_serialized_data_url.borrow() {
-            owner_window.layout_mut().remove_cached_image(url);
-            owner_window.image_cache().evict_completed_image(
-                url,
-                owner_window.origin().immutable(),
-                &None,
-            );
+        if let Some(Ok(sources)) = &*self.cached_paint_sources.borrow() {
+            for (position, url) in sources {
+                let id = layout_api::SVGElementData::layer_id(self.uuid, *position);
+                owner_window.image_cache().evict_rasterized_image(&id);
+                owner_window.layout_mut().remove_cached_image(url);
+                owner_window.image_cache().evict_completed_image(
+                    url, owner_window.origin().immutable(), &None,
+                );
+            }
         }
 
-        *self.cached_serialized_data_url.borrow_mut() = None;
+        *self.cached_paint_sources.borrow_mut() = None;
         self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
     }
 
@@ -433,11 +451,12 @@ impl<'dom> LayoutDom<'dom, SVGSVGElement> {
         SVGElementData {
             source: self
                 .unsafe_get()
-                .cached_serialized_data_url
+                .cached_paint_sources
                 .borrow()
                 .clone(),
             width,
             height,
+            viewport: self.unsafe_get().paint_viewport.get(),
             view_box_ratio,
             svg_id,
         }
