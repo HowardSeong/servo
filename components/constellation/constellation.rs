@@ -1335,6 +1335,20 @@ where
 
     fn handle_request_from_service_worker_manager(&mut self, message: ServiceWorkerManagerMsg) {
         match message {
+            ServiceWorkerManagerMsg::ClaimClients(claim, reply) => {
+                let origin = claim.controller.scope_url.origin();
+                for pipeline in self
+                    .pipelines
+                    .values()
+                    .filter(|pipeline| pipeline.url.origin() == origin)
+                {
+                    let _ = pipeline.event_loop.send(ScriptThreadMessage::ClaimClient {
+                        pipeline_id: pipeline.id,
+                        claim: claim.clone(),
+                    });
+                }
+                let _ = reply.send(true);
+            },
             ServiceWorkerManagerMsg::UpdateWorkerState {
                 worker_id,
                 state,

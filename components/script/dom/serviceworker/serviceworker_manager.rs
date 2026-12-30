@@ -60,6 +60,10 @@ pub(crate) struct ServiceWorker {
 }
 
 impl ServiceWorker {
+    fn is_active(&self) -> bool {
+        matches!(self.state, ServiceWorkerState::Activating | ServiceWorkerState::Activated)
+    }
+
     fn new(
         script_url: ServoUrl,
         sender: Sender<ServiceWorkerScriptMsg>,
@@ -411,7 +415,9 @@ impl ServiceWorkerManager {
                 .filter_map(|registration| registration.active_worker.as_ref())
                 .find(|worker| worker.id == mediator.controller)
             && worker.script_url.origin() == mediator.request.url.url().origin()
-            && worker.state == ServiceWorkerState::Activated
+            // clients.claim() can dispatch controllerchange while an
+            // activation extension still depends on a client request.
+            && worker.is_active()
         {
             if let Err(SendError(ServiceWorkerScriptMsg::Response(request))) =
                 worker.send_message(ServiceWorkerScriptMsg::Response(mediator))
@@ -457,6 +463,38 @@ impl ServiceWorkerManager {
                     && let Some(worker) = registration.worker_by_id(msg.target)
                 {
                     worker.forward_dom_message(msg);
+                }
+            },
+            ServiceWorkerMsg::ClaimClients(scope, id, reply) => {
+                let Some(worker) = self
+                    .registrations
+                    .get(&scope)
+                    .and_then(|registration| registration.active_worker.as_ref())
+                    .filter(|worker| worker.id == id && worker.is_active())
+                else {
+                    let _ = reply.send(false);
+                    return true;
+                };
+                let claim = servo_constellation_traits::ServiceWorkerClaim {
+                    controller: net_traits::ServiceWorkerController {
+                        id,
+                        scope_url: scope.clone(),
+                        script_url: worker.script_url.clone(),
+                    },
+                    state: worker.state.clone(),
+                    nested_scopes: self
+                        .registrations
+                        .keys()
+                        .filter(|key| **key != scope && key.as_str().starts_with(scope.as_str()))
+                        .cloned()
+                        .collect(),
+                };
+                if self
+                    .constellation_sender
+                    .send(ServiceWorkerManagerMsg::ClaimClients(claim, reply.clone()))
+                    .is_err()
+                {
+                    let _ = reply.send(false);
                 }
             },
             ServiceWorkerMsg::ScriptEvaluated(scope, id, result) => {

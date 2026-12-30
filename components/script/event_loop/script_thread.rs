@@ -1831,6 +1831,34 @@ impl ScriptThread {
             } => {
                 self.handle_service_worker_update_found(pipeline_id, registration_id);
             },
+            ScriptThreadMessage::ClaimClient { pipeline_id, claim } => {
+                let global = self.documents.borrow().find_global(pipeline_id);
+                if let Some(global) = global {
+                    let target = Trusted::new(&*global);
+                    global.task_manager().dom_manipulation_task_source().queue(task!(claim_client: move |cx| {
+                        let global = target.root();
+                        let controller = claim.controller;
+                        let url = global.creation_url();
+                        if !global.is_secure_context() ||
+                            *global.origin().immutable() != controller.scope_url.origin() ||
+                            !url.as_str().starts_with(controller.scope_url.as_str()) ||
+                            claim.nested_scopes.iter().any(|scope| url.as_str().starts_with(scope.as_str())) {
+                            return;
+                        }
+                        let window = global.as_window();
+                        if !window.Document().is_fully_active() {
+                            return;
+                        }
+                        let container = window.Navigator(cx).ServiceWorker(cx);
+                        if container.controller_id() == Some(controller.id) {
+                            return;
+                        }
+                        let worker = global.get_serviceworker(cx, &controller.script_url, &controller.scope_url, controller.id);
+                        worker.set_state(claim.state);
+                        container.claim(cx, &worker);
+                    }));
+                }
+            },
             ScriptThreadMessage::UpdateServiceWorkerState {
                 pipeline_id,
                 state,

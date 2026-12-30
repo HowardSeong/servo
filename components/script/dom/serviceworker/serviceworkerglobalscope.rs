@@ -238,6 +238,7 @@ pub(crate) struct ServiceWorkerGlobalScope {
 
     /// <https://cookiestore.spec.whatwg.org/#globals>
     cookie_store: MutNullableDom<CookieStore>,
+    clients: MutNullableDom<super::clients::Clients>,
 }
 
 impl WorkerEventLoopMethods for ServiceWorkerGlobalScope {
@@ -332,6 +333,7 @@ impl ServiceWorkerGlobalScope {
             registration_id,
             image_cache,
             cookie_store: Default::default(),
+            clients: Default::default(),
         }
     }
 
@@ -753,6 +755,19 @@ impl ServiceWorkerGlobalScope {
         ScriptEventLoopSender::ServiceWorker(self.own_sender.clone())
     }
 
+    pub(crate) fn claim_clients(
+        &self,
+        reply: servo_base::generic_channel::GenericCallback<bool>,
+    ) -> bool {
+        self.swmanager_sender
+            .send(ServiceWorkerMsg::ClaimClients(
+                self.scope_url(),
+                self.worker_id,
+                reply,
+            ))
+            .is_ok()
+    }
+
     pub(crate) fn scope_url(&self) -> ServoUrl {
         self.scope_url.clone()
     }
@@ -778,6 +793,11 @@ unsafe extern "C" fn interrupt_callback(cx: *mut RawJSContext) -> bool {
 }
 
 impl ServiceWorkerGlobalScopeMethods<crate::DomTypeHolder> for ServiceWorkerGlobalScope {
+    fn Clients(&self, cx: &mut JSContext) -> DomRoot<super::clients::Clients> {
+        self.clients
+            .or_init(|| super::clients::Clients::new(cx, self))
+    }
+
     event_handler!(fetch, GetOnfetch, SetOnfetch);
 
     // https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-onmessage

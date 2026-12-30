@@ -159,6 +159,13 @@ pub enum UpdatePipelineIdReason {
 /// now) `Layout`.
 #[derive(Deserialize, IntoStaticStr, Serialize)]
 pub enum ScriptThreadMessage {
+    /// Apply a service worker claim if this document still matches.
+    ClaimClient {
+        /// The potential client document.
+        pipeline_id: PipelineId,
+        /// The active registration and competing scopes.
+        claim: servo_constellation_traits::ServiceWorkerClaim,
+    },
     /// Fire an updatefound event on a service worker registration.
     ServiceWorkerUpdateFound {
         /// The identity of the service worker registration.

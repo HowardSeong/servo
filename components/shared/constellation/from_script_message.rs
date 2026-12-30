@@ -89,9 +89,18 @@ pub enum LoadOrigin {
     Script(OriginSnapshot),
 }
 
+/// A snapshot of registrations when an active worker claims its clients.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ServiceWorkerClaim {
+    pub controller: net_traits::ServiceWorkerController,
+    pub state: ServiceWorkerState,
+    pub nested_scopes: Vec<ServoUrl>,
+}
+
 /// Messages sent from the service worker manager to the constellation.
 #[derive(Debug, Deserialize, Serialize)]
 pub enum ServiceWorkerManagerMsg {
+    ClaimClients(ServiceWorkerClaim, GenericCallback<bool>),
     /// <https://w3c.github.io/ServiceWorker/#update-worker-state>
     UpdateWorkerState {
         /// The identity of the service worker.
@@ -341,6 +350,7 @@ pub struct SWManagerSenders {
 /// Messages sent to Service Worker Manager thread
 #[derive(Debug, Deserialize, Serialize)]
 pub enum ServiceWorkerMsg {
+    ClaimClients(ServoUrl, ServiceWorkerId, GenericCallback<bool>),
     /// Timeout message sent by active service workers
     Timeout(ServoUrl),
     /// Message sent by constellation to forward to a running service worker

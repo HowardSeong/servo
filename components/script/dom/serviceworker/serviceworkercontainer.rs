@@ -64,6 +64,12 @@ impl ServiceWorkerContainer {
         self.controller.get().map(|worker| worker.id())
     }
 
+    pub(crate) fn claim(&self, cx: &mut JSContext, worker: &ServiceWorker) {
+        self.controller.set(Some(worker));
+        self.eventtarget
+            .fire_event(cx, stylo_atoms::Atom::from("controllerchange"));
+    }
+
     pub(crate) fn set_initial_controller(&self, worker: &ServiceWorker) {
         self.controller.set(Some(worker));
     }
@@ -672,6 +678,13 @@ impl ServiceWorkerContainerMethods<crate::DomTypeHolder> for ServiceWorkerContai
         // Step 9: Return promise.
         promise
     }
+
+    // <https://w3c.github.io/ServiceWorker/#dom-serviceworkercontainer-oncontrollerchange>
+    event_handler!(
+        controllerchange,
+        GetOncontrollerchange,
+        SetOncontrollerchange
+    );
 
     // <https://w3c.github.io/ServiceWorker/#dom-serviceworkercontainer-onmessage>
     event_handler!(message, GetOnmessage, SetOnmessage);
