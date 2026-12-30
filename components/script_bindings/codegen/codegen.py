@@ -5358,6 +5358,23 @@ true
 
         nativeName = CGSpecializedGetter.makeNativeName(self.descriptor, self.attr)
 
+        # Keep the typed getter available to native callers. Only the binding
+        # needs a JS string, whose lifetime and invalidation belong to the DOM.
+        if nativeName in self.descriptor.cachedStringGetters:
+            assert self.attr.type.isDOMString() and not self.attr.type.nullable()
+            return CGGeneric(
+                fill(
+                    """
+let mut cx = JSContext::from_ptr(ptr::NonNull::new(cx).unwrap());
+let this = &*(this as *const ${nativeType});
+this.${name}ToJS(&mut cx, MutableHandleValue::from_raw(args.rval()));
+true
+                    """,
+                    nativeType=self.descriptor.concreteType,
+                    name=nativeName,
+                )
+            )
+
         return CGWrapper(
             CGGetterCall([], self.attr.type, nativeName, self.descriptor, self.attr),
             pre="let mut cx = JSContext::from_ptr(ptr::NonNull::new(cx).unwrap());\n"
@@ -7936,6 +7953,15 @@ class CGInterfaceTrait(CGThing):
                         return_type(descriptor, m.type, infallible),
                         m.isStatic(),
                     )
+
+                    if name in descriptor.cachedStringGetters:
+                        assert infallible and not m.isStatic() and context == Context.NoContext
+                        yield (
+                            name + "ToJS",
+                            [("cx", "&mut JSContext"), ("out", "MutableHandleValue")],
+                            "()",
+                            False,
+                        )
 
                     if not m.readonly:
                         name = CGSpecializedSetter.makeNativeName(descriptor, m)

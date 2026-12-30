@@ -364,6 +364,9 @@ class Descriptor(DescriptorProvider):
                     f"In {ifaceName} set {configurationMethods[i]} has overlap with {configurationMethods[j]}. Duplicates: {first_set.intersection(second_set)}"
                 )
 
+        # Getters that also provide a traced JS string for the binding.
+        self.cachedStringGetters: list[str] = desc.get("cachedStringGetters", [])
+
         # The methods that get their DOMString arguments as BorrowedDOMStrings.
         self.borrowed_stringsMethods: list[str] = [name for name in desc.get("borrowed_strings", [])]
 

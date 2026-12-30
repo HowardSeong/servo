@@ -7,7 +7,7 @@
 #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
 
 use std::borrow::Cow;
-use std::cell::{Cell, LazyCell, RefCell};
+use std::cell::{Cell, LazyCell, OnceCell, RefCell};
 use std::default::Default;
 use std::rc::Rc;
 use std::str::FromStr;
@@ -218,6 +218,15 @@ use crate::realms::enter_auto_realm;
 // and when the element enters or leaves a browsing context container.
 // https://html.spec.whatwg.org/multipage/#selector-focus
 
+/// Keep the two live collections together so caching a reflected ID does not
+/// grow every Element. Initialization itself never calls into JavaScript.
+#[derive(Default, JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct ElementCollections {
+    attributes: MutNullableDom<NamedNodeMap>,
+    children: MutNullableDom<HTMLCollection>,
+}
+
 /// <https://dom.spec.whatwg.org/#element>
 #[dom_struct]
 pub struct Element {
@@ -231,12 +240,15 @@ pub struct Element {
     attrs: AttributeStorage,
     #[no_trace]
     id_attribute: AtomicRefCell<Option<Atom>>,
+    /// Cached Web IDL string, cleared on every ID mutation including Attr edits.
+    #[ignore_malloc_size_of = "SpiderMonkey string traced by the element"]
+    cached_id: Heap<JSVal>,
     #[conditional_malloc_size_of]
     #[no_trace]
     style_attribute: DomRefCell<Option<ServoArc<Locked<PropertyDeclarationBlock>>>>,
-    attr_list: MutNullableDom<NamedNodeMap>,
+    #[custom_trace]
+    collections: OnceCell<Box<ElementCollections>>,
     class_list: MutNullableDom<DOMTokenList>,
-    children: MutNullableDom<HTMLCollection>,
     #[no_trace]
     state: Cell<ElementState>,
     /// These flags are set by the style system to indicate the that certain
@@ -352,10 +364,10 @@ impl Element {
             prefix: DomRefCell::new(prefix),
             attrs: Default::default(),
             id_attribute: Default::default(),
+            cached_id: Default::default(),
             style_attribute: DomRefCell::new(None),
-            attr_list: Default::default(),
+            collections: Default::default(),
             class_list: Default::default(),
-            children: Default::default(),
             state: Cell::new(state),
             selector_flags: Default::default(),
             rare_data: Default::default(),
@@ -3854,6 +3866,28 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         self.get_string_attribute(&local_name!("id"))
     }
 
+    fn IdToJS(&self, cx: &mut JSContext, mut out: js::rust::MutableHandleValue) {
+        use js::conversions::ToJSValConvertible;
+
+        let cached = self.cached_id.get();
+        if cached.is_string() {
+            out.set(cached);
+            js::rust::maybe_wrap_value(cx, out);
+            return;
+        }
+        let id = self.Id();
+        id.to_jsval(cx, out.reborrow());
+        // Most scans only read each ID once. Mark the first read without
+        // retaining a second copy, and cache only repeated short strings.
+        if id.len_utf8_or_latin1() <= 1024 {
+            if cached.is_boolean() {
+                self.cached_id.set(out.get());
+            } else {
+                self.cached_id.set(js::jsval::BooleanValue(true));
+            }
+        }
+    }
+
     /// <https://dom.spec.whatwg.org/#dom-element-id>
     fn SetId(&self, cx: &mut JSContext, id: DOMString) {
         self.set_atomic_attribute(cx, &local_name!("id"), id);
@@ -3883,7 +3917,9 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     /// <https://dom.spec.whatwg.org/#dom-element-attributes>
     fn Attributes(&self, cx: &mut JSContext) -> DomRoot<NamedNodeMap> {
-        self.attr_list
+        self.collections
+            .get_or_init(Default::default)
+            .attributes
             .or_init(|| NamedNodeMap::new(cx, &self.owner_window(), self))
     }
 
@@ -4818,10 +4854,13 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-children>
     fn Children(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
-        self.children.or_init(|| {
-            let window = self.owner_window();
-            HTMLCollection::children(cx, &window, self.upcast())
-        })
+        self.collections
+            .get_or_init(Default::default)
+            .children
+            .or_init(|| {
+                let window = self.owner_window();
+                HTMLCollection::children(cx, &window, self.upcast())
+            })
     }
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-firstelementchild>
@@ -5987,6 +6026,9 @@ impl VirtualMethods for Element {
                         None
                     }
                 });
+                if !self.cached_id.get().is_undefined() {
+                    self.cached_id.set(js::jsval::UndefinedValue());
+                }
                 *self.id_attribute.safe_borrow_mut(cx.no_gc()) = id;
 
                 let containing_shadow_root = self.containing_shadow_root();
