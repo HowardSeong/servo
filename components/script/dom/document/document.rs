@@ -8175,7 +8175,8 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         // > When the queryCommandSupported(command) method on the Document interface is invoked,
         // the user agent must return true if command is supported and available
         // within the current script on the current site, and false otherwise.
-        command_id.str().eq_ignore_ascii_case("selectall") || self.is_command_supported(command_id)
+        super::editing::history_direction(&command_id).is_some() ||
+            command_id.str().eq_ignore_ascii_case("selectall") || self.is_command_supported(command_id)
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#querycommandindeterm()>

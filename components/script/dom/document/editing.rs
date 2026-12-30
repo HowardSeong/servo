@@ -88,7 +88,31 @@ impl MouseButtonSelectionAction {
     }
 }
 
+pub(super) fn history_direction(command: &DOMString) -> Option<bool> {
+    if command.str().eq_ignore_ascii_case("undo") {
+        Some(false)
+    } else if command.str().eq_ignore_ascii_case("redo") {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 impl Document {
+    pub(crate) fn replay_history_shortcut(&self, cx: &mut JSContext, event: &KeyboardTypesEvent) -> bool {
+        let Some(redo) = ShortcutMatcher::new(event.state, event.key.clone(), event.modifiers)
+            .shortcut(CMD_OR_CONTROL, 'Z', || Some(false))
+            .shortcut(CMD_OR_CONTROL | Modifiers::SHIFT, 'Z', || Some(true))
+            .shortcut(Modifiers::CONTROL, 'Y', || Some(true))
+            .otherwise(|| None).flatten()
+        else {
+            return false;
+        };
+        self.focused_text_control().is_some_and(|context| {
+            context.text_control_element().replay_history(cx, redo, true)
+        })
+    }
+
     fn focused_text_control(&self) -> Option<TextControlElementEditingContext> {
         let focus = self.focus_handler().focused_area();
         let element = focus.element()?;
@@ -103,6 +127,9 @@ impl Document {
             return Some(true);
         }
         let context = self.focused_text_control()?;
+        if let Some(redo) = history_direction(command) {
+            return Some(context.text_control_element().text_input().can_replay(redo));
+        }
         Some(!context.text_control_element().is_read_only_or_disabled() && matches!(
             command.str().to_ascii_lowercase().as_str(),
             "inserttext" | "delete" | "forwarddelete" | "insertlinebreak" | "insertparagraph"
@@ -136,6 +163,9 @@ impl Document {
         }
         let context = self.focused_text_control()?;
         let control = context.text_control_element();
+        if let Some(redo) = history_direction(command) {
+            return Some(control.replay_history(cx, redo, false));
+        }
         if name == "inserttext" {
             let text = value.str().replace("\r\n", "\n").replace('\r', "\n");
             if control.text_input().mode() == Lines::Single {

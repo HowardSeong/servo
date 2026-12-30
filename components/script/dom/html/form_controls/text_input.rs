@@ -5,6 +5,7 @@
 //! Common handling of keyboard input and state management for text input controls
 
 use std::default::Default;
+use super::text_history::{EditHistory, SavedSelection, TextEdit};
 use std::ops::Range;
 
 use app_units::Au;
@@ -131,6 +132,8 @@ struct CompositionRange {
 pub struct TextInput<T: ClipboardProvider> {
     #[no_trace]
     rope: Rope,
+    #[no_trace]
+    history: EditHistory,
 
     /// The type of [`TextInput`] this is. When in multi-line mode, the [`TextInput`] will
     /// automatically split all inserted text into lines and incorporate them into
@@ -181,6 +184,8 @@ pub struct TextInput<T: ClipboardProvider> {
 /// <https://www.w3.org/TR/input-events-2/#interface-InputEvent-Attributes>
 #[derive(Clone, Copy, PartialEq)]
 pub enum InputEventType {
+    HistoryUndo,
+    HistoryRedo,
     InsertText,
     InsertLineBreak,
     InsertParagraph,
@@ -194,6 +199,8 @@ pub enum InputEventType {
 impl InputEventType {
     pub(crate) fn as_str(&self) -> &str {
         match *self {
+            Self::HistoryUndo => "historyUndo",
+            Self::HistoryRedo => "historyRedo",
             Self::InsertText => "insertText",
             Self::InsertLineBreak => "insertLineBreak",
             Self::InsertParagraph => "insertParagraph",
@@ -230,6 +237,7 @@ impl<T: ClipboardProvider> TextInput<T> {
     pub fn new(lines: Lines, initial: DOMString, clipboard_provider: T) -> TextInput<T> {
         Self {
             rope: Rope::new(initial),
+            history: EditHistory::default(),
             mode: lines,
             edit_point: Default::default(),
             selection_origin: None,
@@ -273,6 +281,7 @@ impl<T: ClipboardProvider> TextInput<T> {
     }
 
     pub(crate) fn begin_focus_edit(&mut self) {
+        self.history.finish_group();
         self.focus_value = Some(self.rope.contents());
     }
 
@@ -316,7 +325,11 @@ impl<T: ClipboardProvider> TextInput<T> {
             };
             self.modify_selection(amount, unit);
         }
-        self.delete_selection()
+        if !self.has_uncollapsed_selection() {
+            return false;
+        }
+        self.replace_user_selection(&DOMString::new(), self.history_selection(), false);
+        true
     }
 
     /// Insert a string at the current editing point or replace the selection if
@@ -441,6 +454,37 @@ impl<T: ClipboardProvider> TextInput<T> {
     /// single line mode this *will* strip newlines, as opposed to [`Self::set_content`],
     /// which does not.
     pub fn replace_selection(&mut self, insert: &DOMString) {
+        self.replace_user_selection(insert, self.history_selection(), false);
+    }
+
+    fn history_selection(&self) -> SavedSelection {
+        SavedSelection {
+            start: self.selection_start_utf16(),
+            end: self.selection_end_utf16(),
+            direction: self.selection_direction,
+        }
+    }
+
+    pub(crate) fn can_replay(&self, redo: bool) -> bool {
+        !self.has_active_composition() && self.history.available(redo)
+    }
+
+    pub(crate) fn replay(&mut self, redo: bool, writable: bool) -> bool {
+        if !self.can_replay(redo) {
+            return false;
+        }
+        if let Some(selection) = self.history.apply(&mut self.rope, redo, writable) {
+            self.set_selection_range_utf16(selection.start, selection.end, selection.direction);
+            self.was_last_change_by_set_content = false;
+        }
+        true
+    }
+
+    pub(crate) fn discard_history(&mut self) {
+        self.history = EditHistory::default();
+    }
+
+    fn replace_user_selection(&mut self, insert: &DOMString, before: SavedSelection, composing: bool) {
         self.cancel_composition();
 
         let string_to_insert = if let Some(max_length) = self.max_length {
@@ -461,11 +505,21 @@ impl<T: ClipboardProvider> TextInput<T> {
 
         let start = self.selection_start();
         let end = self.selection_end();
-        let end_index_of_insertion = self.rope.replace_range(start..end, string_to_insert);
+        let removed: String = self.selection_slice().into();
+        let end_index_of_insertion = self.rope.replace_range(start..end, string_to_insert.clone());
 
         self.was_last_change_by_set_content = false;
         self.clear_selection();
         self.edit_point = end_index_of_insertion;
+        if before.direction != SelectionDirection::None {
+            self.selection_direction = SelectionDirection::Forward;
+        }
+        if start != end || !string_to_insert.is_empty() {
+            self.history.record(TextEdit {
+                start, old_end: end, new_end: end_index_of_insertion,
+                removed, inserted: string_to_insert, before, after: self.history_selection(),
+            }, composing);
+        }
     }
 
     pub fn modify_edit_point(&mut self, amount: isize, movement: RopeMovement) {
@@ -575,6 +629,7 @@ impl<T: ClipboardProvider> TextInput<T> {
     /// `None` if there was no active composition.
     pub fn end_composition(&mut self) -> Option<String> {
         self.composition_range.take().map(|range| {
+            self.history.finish_group();
             self.rope
                 .slice(
                     Some(self.rope.normalize_index(range.start)),
@@ -618,6 +673,7 @@ impl<T: ClipboardProvider> TextInput<T> {
     pub fn perform_editing_action(&mut self, action: EditingAction) -> KeyReaction {
         match action {
             EditingAction::MoveCursor(direction, motion, selection) => {
+                self.history.finish_group();
                 let movement = match motion {
                     EditingMotion::Character => RopeMovement::Character,
                     EditingMotion::Grapheme => RopeMovement::Grapheme,
@@ -643,6 +699,7 @@ impl<T: ClipboardProvider> TextInput<T> {
                 KeyReaction::DispatchInput(Some(text), InputEventType::InsertText)
             },
             EditingAction::StartComposition => {
+                self.history.finish_group();
                 self.composition_range = Some(CompositionRange {
                     start: self.selection_start(),
                     end: self.selection_end(),
@@ -734,10 +791,11 @@ impl<T: ClipboardProvider> TextInput<T> {
             return false;
         };
 
+        let before = self.history_selection();
         self.selection_origin = Some(range.start);
         self.edit_point = range.end;
         self.selection_direction = SelectionDirection::Forward;
-        self.insert(insertion);
+        self.replace_user_selection(&DOMString::from(insertion.into()), before, true);
 
         self.composition_range = Some(CompositionRange {
             start: range.start,
@@ -873,7 +931,11 @@ impl<T: ClipboardProvider> TextInput<T> {
     pub fn set_content(&mut self, content: DOMString) {
         self.cancel_composition();
 
-        self.rope = Rope::new(content.str().replace("\r\n", "\n").replace("\r", "\n"));
+        let normalized = content.str().replace("\r\n", "\n").replace("\r", "\n");
+        if !self.history.is_empty() && self.rope.contents() != normalized {
+            self.history.invalidate_content();
+        }
+        self.rope = Rope::new(normalized);
         self.was_last_change_by_set_content = true;
         if self.focus_value.is_some() {
             self.begin_focus_edit();
@@ -912,6 +974,11 @@ impl<T: ClipboardProvider> TextInput<T> {
             start = end;
         }
 
+        // Moving the IME cursor inside provisional text is still part of
+        // the same composition, not a new typing operation.
+        if !self.has_active_composition() {
+            self.history.finish_group();
+        }
         self.selection_direction = direction;
 
         match direction {

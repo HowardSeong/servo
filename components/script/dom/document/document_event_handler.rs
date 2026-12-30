@@ -2698,6 +2698,9 @@ impl DocumentEventHandler {
             return input_event_result | InputEventResult::Consumed;
         }
 
+        if document.replay_history_shortcut(cx, event) {
+            return input_event_result | InputEventResult::Consumed;
+        }
         if let Some(editing_action) = editing_action_from_keyboard_event(event) {
             let editing_host = document.editing_context(cx.no_gc(), node);
             if editing_host.perform_editing_action(cx, editing_action) {

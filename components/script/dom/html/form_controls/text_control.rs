@@ -87,6 +87,22 @@ pub(crate) trait TextControlElement {
 
     fn commit_user_edit(&self, cx: &mut JSContext);
 
+    fn replay_history(&self, cx: &mut JSContext, redo: bool, from_keyboard: bool) -> bool {
+        let kind = if redo { InputEventType::HistoryRedo } else { InputEventType::HistoryUndo };
+        if !self.text_input().can_replay(redo) {
+            return false;
+        }
+        if from_keyboard && self.fire_beforeinput_event(cx, None, kind) {
+            return true;
+        }
+        let writable = !self.is_read_only_or_disabled();
+        if !self.text_input_mut().replay(redo, writable) {
+            return false;
+        }
+        self.dispatch_command_input(cx, None, kind);
+        true
+    }
+
     // Chromium commits an outstanding text edit on removal. Do not run the
     // ordinary blur steps or enter script while the DOM mutation is in flight.
     fn commit_removed_edit(&self) {
@@ -557,6 +573,7 @@ pub(crate) trait TextControlElement {
             let mut text_input = self.text_input_mut();
             text_input.set_selection_range_utf16(start, end, SelectionDirection::None);
             text_input.replace_selection(&replacement);
+            text_input.discard_history();
         }
 
         // Step 11: Let *new length* be the length of the value of the first argument.
