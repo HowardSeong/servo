@@ -1840,7 +1840,13 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         {
             return None;
         }
-        // Step 7.
+        // Step 7. Keep the internal navigable behind its public frame host.
+        if let Some(frame) = container
+            .downcast::<HTMLIFrameElement>()
+            .and_then(HTMLIFrameElement::frame_owner)
+        {
+            return Some(DomRoot::upcast(frame));
+        }
         Some(DomRoot::from_ref(container))
     }
 

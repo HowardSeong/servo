@@ -46,6 +46,7 @@ use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element, reflect_referrer_policy_attribute};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::html::htmlelement::HTMLElement;
+use crate::dom::html::htmlframeelement::HTMLFrameElement;
 use crate::dom::html::htmlobjectelement::HTMLObjectElement;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{BindContext, Node, NodeDamage, NodeTraits, UnbindContext};
@@ -905,6 +906,11 @@ impl HTMLIFrameElement {
         }
     }
 
+    pub(crate) fn frame_owner(&self) -> Option<DomRoot<HTMLFrameElement>> {
+        use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRoot_Binding::ShadowRootMethods;
+        DomRoot::downcast::<HTMLFrameElement>(self.containing_shadow_root()?.Host())
+    }
+
     fn object_owner(&self) -> Option<DomRoot<HTMLObjectElement>> {
         use crate::dom::bindings::codegen::Bindings::ShadowRootBinding::ShadowRoot_Binding::ShadowRootMethods;
         DomRoot::downcast::<HTMLObjectElement>(self.containing_shadow_root()?.Host())
@@ -931,7 +937,9 @@ impl HTMLIFrameElement {
         // Step 4. If element's pending resource-timing start time is not null, then:
         // TODO
 
-        if let Some(object) = self.object_owner() {
+        if let Some(frame) = self.frame_owner() {
+            frame.upcast::<EventTarget>().fire_event(cx, atom!("load"));
+        } else if let Some(object) = self.object_owner() {
             object.upcast::<EventTarget>().fire_event(cx, atom!("load"));
         } else {
             self.upcast::<EventTarget>().fire_event(cx, atom!("load"));
@@ -1353,6 +1361,7 @@ impl VirtualMethods for HTMLIFrameElement {
         self.parse_sandbox_attribute();
 
         // Step 2. Create a new child navigable for insertedNode.
+        self.owner_document().iframes().navigable_created(cx.no_gc(), self);
         self.create_nested_browsing_context(cx);
 
         // Step 3. Process the iframe attributes for insertedNode, with initialInsertion set to true.

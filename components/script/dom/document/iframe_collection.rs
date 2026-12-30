@@ -56,7 +56,7 @@ impl IFrameCollection {
         // During `moveBefore`, nodes are attached to the tree again without detaching
         // them in order to preserve state. Here we remove any pre-existing entry for
         // this iframe element from the collection and preserve its old size.
-        let size = self.remove(no_gc, iframe_element);
+        let size = self.remove_from_tree_order(no_gc, iframe_element);
 
         // Look forward for the next `<iframe>` in the document in order to find the new
         // insertion point in the DOM-ordered list of frames. This optimizes for the parser
@@ -83,7 +83,11 @@ impl IFrameCollection {
                 size,
             },
         );
+    }
 
+    // Window indices follow child navigable creation, which happens after
+    // binding the whole fragment. State-preserving moves keep their indices.
+    pub(crate) fn navigable_created(&self, no_gc: &NoGC, iframe_element: &HTMLIFrameElement) {
         self.iframes_in_insertion_order
             .safe_borrow_mut(no_gc)
             .push(Dom::from_ref(iframe_element));
@@ -97,6 +101,14 @@ impl IFrameCollection {
         self.iframes_in_insertion_order
             .safe_borrow_mut(no_gc)
             .retain(|iframe| *iframe != iframe_element);
+        self.remove_from_tree_order(no_gc, iframe_element)
+    }
+
+    fn remove_from_tree_order(
+        &self,
+        no_gc: &NoGC,
+        iframe_element: &HTMLIFrameElement,
+    ) -> Option<ViewportDetails> {
         let mut iframes = self.iframes.safe_borrow_mut(no_gc);
         iframes
             .iter()
