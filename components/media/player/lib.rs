@@ -110,6 +110,12 @@ pub trait Player: Send + MediaInstance + MallocSizeOf {
     fn muted(&self) -> bool;
     fn set_volume(&self, volume: f64) -> Result<(), PlayerError>;
     fn volume(&self) -> f64;
+    /// The script provides segments and manages buffering itself.
+    fn set_segmented_input(&self) {}
+    /// The byte range already available from an open, growing data source.
+    fn set_replay_window(&self, _range: (u64, u64)) -> Result<(), PlayerError> {
+        Ok(())
+    }
     fn set_input_size(&self, size: u64) -> Result<(), PlayerError>;
     fn set_seekable(&self, seekable: bool) -> Result<(), PlayerError>;
     fn set_download_buffering_enabled(&self, enabled: bool) -> Result<(), PlayerError>;

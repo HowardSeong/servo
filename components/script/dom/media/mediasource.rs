@@ -18,6 +18,7 @@ use crate::dom::eventtarget::EventTarget;
 use crate::dom::html::htmlmediaelement::HTMLMediaElement;
 use crate::dom::sourcebuffer::SourceBuffer;
 use crate::dom::sourcebufferlist::SourceBufferList;
+use crate::dom::timeranges::TimeRangesContainer;
 use crate::dom::window::Window;
 use crate::event_loop::timers::{OneshotTimerCallback, OneshotTimerHandle};
 use dom_struct::dom_struct;
@@ -69,6 +70,41 @@ impl MediaSource {
     }
     pub(crate) fn element(&self) -> Fallible<DomRoot<HTMLMediaElement>> {
         self.element.get().ok_or(Error::InvalidState(None))
+    }
+    // Initialization segments establish the track list even if one track
+    // has not supplied media samples for the decoder yet.
+    pub(crate) fn update_metadata(&self, cx: &mut JSContext) {
+        let buffers = self.buffers.items();
+        let mut iter = buffers.iter();
+        let Some(mut metadata) = iter.next().and_then(|buffer| buffer.metadata()) else {
+            return;
+        };
+        for buffer in iter {
+            let Some(other) = buffer.metadata() else {
+                return;
+            };
+            metadata.duration = metadata.duration.max(other.duration);
+            metadata.width = metadata.width.max(other.width);
+            metadata.height = metadata.height.max(other.height);
+            metadata.audio_tracks.extend(other.audio_tracks);
+            metadata.video_tracks.extend(other.video_tracks);
+        }
+        if let Some(element) = self.element.get() {
+            element.playback_metadata_updated(cx, &metadata);
+        }
+    }
+
+    pub(crate) fn ended(&self) -> bool {
+        self.ended.get()
+    }
+    pub(crate) fn buffered(&self) -> Option<TimeRangesContainer> {
+        let ranges = self
+            .active
+            .items()
+            .iter()
+            .map(|buffer| buffer.ranges())
+            .collect::<Option<Vec<_>>>()?;
+        super::mp4_init::intersect(ranges, self.ended())
     }
     pub(crate) fn single_buffer(&self) -> bool {
         self.buffers.items().len() == 1
@@ -370,6 +406,9 @@ impl MediaSourceMethods<crate::DomTypeHolder> for MediaSource {
                 .map_err(|_| Error::InvalidState(None))?;
         }
         self.ended.set(true);
+        for buffer in self.active.items() {
+            buffer.invalidate_ranges();
+        }
         self.notify("sourceended");
         Ok(())
     }

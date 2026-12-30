@@ -46,12 +46,18 @@ mod imp {
         appsrc: gstreamer_app::AppSrc,
         srcpad: gstreamer::GhostPad,
         position: Mutex<Position>,
+        replay: Mutex<Option<(u64, u64)>>,
+        pending_segment: Mutex<Option<(gstreamer::Seqnum, gstreamer::ClockTime)>>,
         seeking: AtomicBool,
         seekable: AtomicBool,
         size: Mutex<Option<i64>>,
     }
 
     impl ServoSrc {
+        pub fn set_replay_window(&self, range: (u64, u64)) {
+            *self.replay.lock().unwrap() = Some(range);
+        }
+
         pub fn set_size(&self, size: i64) {
             if self.seeking.load(Ordering::Relaxed) {
                 // We ignore set_size requests if we are seeking.
@@ -216,6 +222,18 @@ mod imp {
             // 3. Keeps assuming bandwidth limited.
             // 4. set_seekable is called when range requests are supported or not.
             let ret = match query.view_mut() {
+                gstreamer::QueryViewMut::Seeking(ref mut q)
+                    if q.format() == gstreamer::Format::Bytes
+                        && self.replay.lock().unwrap().is_some() =>
+                {
+                    let (start, end) = self.replay.lock().unwrap().unwrap();
+                    q.set(
+                        true,
+                        gstreamer::format::Bytes::from_u64(start),
+                        gstreamer::format::Bytes::from_u64(end),
+                    );
+                    true
+                },
                 gstreamer::QueryViewMut::Scheduling(ref mut q) => {
                     let seekability_flag = if self.seekable.load(Ordering::Relaxed) {
                         gstreamer::SchedulingFlags::SEEKABLE
@@ -279,6 +297,8 @@ mod imp {
                 appsrc: app_src,
                 srcpad: ghost_pad,
                 position: Mutex::new(Default::default()),
+                replay: Mutex::new(None),
+                pending_segment: Mutex::new(None),
                 seeking: AtomicBool::new(false),
                 seekable: AtomicBool::new(true),
                 size: Mutex::new(None),
@@ -304,6 +324,56 @@ mod imp {
 
             let target_pad = self.appsrc.static_pad("src");
             self.srcpad.set_target(target_pad.as_ref()).unwrap();
+
+            // Fragmented MP4 in push mode delegates time seeks upstream.
+            // Re-feed the retained initialization and sample boxes, while
+            // clipping presentation to the requested time in the new segment.
+            let weak = self.obj().downgrade();
+            self.srcpad
+                .add_probe(gstreamer::PadProbeType::EVENT_BOTH, move |_, info| {
+                    use gstreamer as gst;
+                    let Some(source) = weak.upgrade() else {
+                        return gst::PadProbeReturn::Ok;
+                    };
+                    let imp = source.imp();
+                    let Some(event) = info.event_mut() else {
+                        return gst::PadProbeReturn::Ok;
+                    };
+                    match event.view() {
+                        gst::EventView::Seek(seek) => {
+                            let (rate, flags, kind, position, _, _) = seek.get();
+                            if let gst::GenericFormattedValue::Time(Some(time)) = position
+                                && kind == gst::SeekType::Set
+                                && rate == 1.0
+                                && matches!(*imp.replay.lock().unwrap(), Some((0, _)))
+                            {
+                                let seq = event.seqnum();
+                                *imp.pending_segment.lock().unwrap() = Some((seq, time));
+                                *event = gst::event::Seek::builder(
+                                    rate,
+                                    flags,
+                                    kind,
+                                    gst::format::Bytes::from_u64(0),
+                                    gst::SeekType::None,
+                                    gst::format::Bytes::NONE,
+                                )
+                                .seqnum(seq)
+                                .build();
+                            }
+                        },
+                        gst::EventView::Segment(_) => {
+                            if let Some((seq, time)) = imp.pending_segment.lock().unwrap().take() {
+                                let mut segment = gst::FormattedSegment::<gst::ClockTime>::new();
+                                segment.set_start(time);
+                                segment.set_position(time);
+                                segment.set_time(time);
+                                *event = gst::event::Segment::builder(&segment).seqnum(seq).build();
+                            }
+                        },
+                        _ => {},
+                    }
+                    gst::PadProbeReturn::Ok
+                });
 
             self.obj()
                 .add_pad(&self.srcpad)
@@ -396,6 +466,10 @@ unsafe impl Send for ServoSrc {}
 unsafe impl Sync for ServoSrc {}
 
 impl ServoSrc {
+    pub fn set_replay_window(&self, range: (u64, u64)) {
+        self.imp().set_replay_window(range);
+    }
+
     pub fn set_size(&self, size: i64) {
         self.imp().set_size(size);
     }

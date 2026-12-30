@@ -160,6 +160,13 @@ struct PlayerInner {
 }
 
 impl PlayerInner {
+    pub fn set_replay_window(&mut self, range: (u64, u64)) -> Result<(), PlayerError> {
+        if let Some(PlayerSource::Seekable(ref source)) = self.source {
+            source.set_replay_window(range);
+        }
+        Ok(())
+    }
+
     pub fn set_input_size(&mut self, size: u64) -> Result<(), PlayerError> {
         // Set input_size to proxy its value, since it
         // could be set by the user before calling .setup().
@@ -480,6 +487,7 @@ pub struct GStreamerPlayer {
     /// Whether to enable download buffering. This is only enabled heuristically for some media,
     /// because it causes issues in certain situations. See <https://github.com/servo/servo/issues/23241>.
     download_buffering_enabled: AtomicBool,
+    segmented_input: AtomicBool,
     /// Initial mute state is configured during resource selection, before
     /// the first response tells us whether there is anything to decode.
     initial_mute: Cell<bool>,
@@ -504,6 +512,54 @@ fn ensure_download_directory() -> bool {
 }
 
 impl GStreamerPlayer {
+    // Streamable WebM has no Cues index. Its push demuxer otherwise rejects
+    // time seeks before the replayable source gets an opportunity to serve them.
+    fn route_segment_seeks(bin: &gstreamer::Bin) {
+        use gstreamer as gst;
+        bin.connect_deep_element_added(|_, _, element| {
+            // Start before the next fragment arrives. Scripts may wait for
+            // the playing event before supplying that fragment.
+            if element.factory().is_some_and(|f| f.name() == "multiqueue") {
+                element.set_property("low-watermark", 0.01f64);
+                element.set_property("high-watermark", 0.1f64);
+                return;
+            }
+            if !element
+                .factory()
+                .is_some_and(|f| f.name() == "matroskademux")
+            {
+                return;
+            }
+            let Some(sink) = element.static_pad("sink") else {
+                return;
+            };
+            let last = Arc::new(Mutex::new(None));
+            element.connect_pad_added(move |_, pad| {
+                let sink = sink.downgrade();
+                let last = last.clone();
+                pad.add_probe(gst::PadProbeType::EVENT_UPSTREAM, move |_, info| {
+                    let Some(event) = info.event() else {
+                        return gst::PadProbeReturn::Ok;
+                    };
+                    if let gst::EventView::Seek(seek) = event.view()
+                        && let gst::GenericFormattedValue::Time(Some(_)) = seek.get().3
+                        && let Some(sink) = sink.upgrade()
+                    {
+                        let seq = event.seqnum();
+                        if *last.lock().unwrap() == Some(seq) {
+                            return gst::PadProbeReturn::Handled;
+                        }
+                        if sink.push_event(event.clone()) {
+                            *last.lock().unwrap() = Some(seq);
+                            return gst::PadProbeReturn::Handled;
+                        }
+                    }
+                    gst::PadProbeReturn::Ok
+                });
+            });
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: usize,
@@ -533,6 +589,7 @@ impl GStreamerPlayer {
             stream_type,
             render: Arc::new(Mutex::new(GStreamerRender::new(gl_context))),
             download_buffering_enabled: AtomicBool::new(false),
+            segmented_input: AtomicBool::new(false),
             initial_mute: Cell::new(DEFAULT_MUTED),
         }
     }
@@ -558,6 +615,14 @@ impl GStreamerPlayer {
         let player = gstreamer_play::Play::default();
         let signal_adapter = gstreamer_play::PlaySignalAdapter::new_sync_emit(&player);
         let pipeline = player.pipeline();
+
+        // An MSE application can wait for playback before delivering the
+        // second fragment. Do not wait for playbin's network high watermark.
+        if self.segmented_input.load(Ordering::Relaxed) {
+            if let Some(bin) = pipeline.downcast_ref::<gstreamer::Bin>() {
+                Self::route_segment_seeks(bin);
+            }
+        }
 
         // FIXME(#43421): The progressive downloading breaks playback on Android.
         if !cfg!(target_os = "android") &&
@@ -1085,6 +1150,7 @@ impl Player for GStreamerPlayer {
         Ok(())
     }
     inner_player_proxy!(end_of_stream, ());
+    inner_player_proxy!(set_replay_window, range, (u64, u64));
     inner_player_proxy!(set_input_size, size, u64);
     inner_player_proxy!(set_seekable, seekable, bool);
     fn set_mute(&self, muted: bool) -> Result<(), PlayerError> {
@@ -1112,6 +1178,10 @@ impl Player for GStreamerPlayer {
     inner_player_proxy!(set_stream, stream, &MediaStreamId, only_stream, bool);
     inner_player_proxy!(set_audio_track, stream_index, i32, enabled, bool);
     inner_player_proxy!(set_video_track, stream_index, i32, enabled, bool);
+
+    fn set_segmented_input(&self) {
+        self.segmented_input.store(true, Ordering::Relaxed);
+    }
 
     fn set_download_buffering_enabled(&self, enable: bool) -> Result<(), PlayerError> {
         // We can't use the default implementation because we need to set the

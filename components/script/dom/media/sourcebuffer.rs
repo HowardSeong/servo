@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use super::mp4_init::FragmentIndex;
 use crate::dom::bindings::buffer_source::get_buffer_source_copy;
 use crate::dom::bindings::codegen::Bindings::HTMLMediaElementBinding::HTMLMediaElementMethods;
 use crate::dom::bindings::codegen::Bindings::SourceBufferBinding::{
@@ -12,11 +13,12 @@ use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
+use crate::dom::bindings::root::MutNullableDom;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::mediasource::MediaSource;
-use crate::dom::timeranges::TimeRanges;
+use crate::dom::timeranges::{TimeRanges, TimeRangesContainer};
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use script_bindings::cell::DomRefCell;
@@ -29,7 +31,11 @@ pub(crate) struct SourceBuffer {
     target: EventTarget,
     source: Dom<MediaSource>,
     kind: DomRefCell<String>,
-    init: DomRefCell<Option<Vec<u8>>>,
+    #[no_trace]
+    index: DomRefCell<FragmentIndex>,
+    cached_ranges: MutNullableDom<TimeRanges>,
+    #[no_trace]
+    metadata: DomRefCell<Option<servo_media::player::metadata::Metadata>>,
     detached: Cell<bool>,
     updating: Cell<bool>,
     generation: Cell<u64>,
@@ -47,7 +53,9 @@ impl SourceBuffer {
                 target: EventTarget::new_inherited(),
                 source: Dom::from_ref(source),
                 kind: DomRefCell::new(kind),
-                init: DomRefCell::new(Some(Vec::new())),
+                index: Default::default(),
+                cached_ranges: Default::default(),
+                metadata: Default::default(),
                 detached: Cell::new(false),
                 updating: Cell::new(false),
                 generation: Cell::new(0),
@@ -101,27 +109,43 @@ impl SourceBuffer {
         }
     }
 
-    fn append(&self, cx: &mut JSContext, bytes: Vec<u8>) -> bool {
-        let mut metadata = None;
-        if self.is_mp4() && self.source.single_buffer() {
-            let mut init = self.init.borrow_mut();
-            if let Some(data) = init.as_mut() {
-                const LIMIT: usize = 4 * 1024 * 1024;
-                data.extend_from_slice(&bytes[..bytes.len().min(LIMIT - data.len())]);
-                metadata = super::mp4_init::metadata(data);
-                if metadata.is_some() || data.len() == LIMIT {
-                    *init = None;
-                }
+    pub(crate) fn ranges(&self) -> Option<TimeRangesContainer> {
+        let ranges = self.index.borrow().buffered(self.source.ended())?;
+        let Some(cutoff) = self.source.cutoff() else {
+            return Some(ranges);
+        };
+        let mut trimmed = TimeRangesContainer::default();
+        for i in 0..ranges.len() {
+            let start = ranges.start(i).ok()?;
+            let end = ranges.end(i).ok()?.min(cutoff);
+            if end > start {
+                let _ = trimmed.add(start, end);
             }
         }
+        Some(trimmed)
+    }
+
+    pub(crate) fn metadata(&self) -> Option<servo_media::player::metadata::Metadata> {
+        self.metadata.borrow().clone()
+    }
+
+    pub(crate) fn invalidate_ranges(&self) {
+        self.cached_ranges.set(None);
+    }
+
+    fn append(&self, cx: &mut JSContext, bytes: Vec<u8>) -> bool {
+        let metadata = if self.is_mp4() {
+            self.index.borrow_mut().append(&bytes)
+        } else {
+            None
+        };
         if self.source.append(self, bytes).is_err() {
             return false;
         }
         self.source.activate(self);
-        if let Some(metadata) = metadata
-            && let Ok(element) = self.source.element()
-        {
-            element.playback_metadata_updated(cx, &metadata);
+        if let Some(metadata) = metadata {
+            *self.metadata.borrow_mut() = Some(metadata);
+            self.source.update_metadata(cx);
         }
         true
     }
@@ -142,6 +166,7 @@ impl SourceBuffer {
                 if generation != buffer.generation.get() {
                     return;
                 }
+                buffer.invalidate_ranges();
                 if let Some(end) = trim {
                     buffer.source.trim(end);
                 }
@@ -180,7 +205,16 @@ impl SourceBufferMethods<crate::DomTypeHolder> for SourceBuffer {
         if self.detached.get() {
             return Err(Error::InvalidState(None));
         }
-        Ok(self.source.element()?.Buffered(cx))
+        if let Some(ranges) = self.cached_ranges.get() {
+            return Ok(ranges);
+        }
+        let ranges = if let Some(indexed) = self.ranges() {
+            TimeRanges::new(cx, self.global().as_window(), indexed)
+        } else {
+            self.source.element()?.Buffered(cx)
+        };
+        self.cached_ranges.set(Some(&ranges));
+        Ok(ranges)
     }
     fn TimestampOffset(&self) -> Finite<f64> {
         Finite::new(self.offset.get()).unwrap()

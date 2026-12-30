@@ -272,6 +272,8 @@ pub(crate) struct HTMLMediaElement {
     media_source: MutNullableDom<crate::dom::mediasource::MediaSource>,
     #[no_trace]
     media_segments: RefCell<BufferedDataSource>,
+    #[no_trace]
+    media_replay: RefCell<MediaReplay>,
     /// Latest fetch request context.
     current_fetch_context: RefCell<Option<HTMLMediaElementFetchContext>>,
     /// Media controls id.
@@ -451,6 +453,7 @@ impl HTMLMediaElement {
             current_fetch_context: RefCell::new(None),
             media_source: Default::default(),
             media_segments: RefCell::new(BufferedDataSource::new()),
+            media_replay: Default::default(),
             media_controls_id: DomRefCell::new(None),
             did_perform_automatic_track_selection: Default::default(),
             position_when_time_marches_on_ran: Default::default(),
@@ -1663,8 +1666,9 @@ impl HTMLMediaElement {
                     self.media_source.set(Some(&source));
                     if let Some(player) = self.player.borrow().as_ref() {
                         let player = player.lock().unwrap();
+                        player.set_segmented_input();
                         let _ = player.set_download_buffering_enabled(false);
-                        let _ = player.set_seekable(false);
+                        let _ = player.set_seekable(true);
                     }
                     let target = Trusted::new(self);
                     let generation = self.generation_id.get();
@@ -2412,6 +2416,7 @@ impl HTMLMediaElement {
         if let Some(source) = self.media_source.get() {
             self.media_source.set(None);
             self.media_segments.borrow_mut().reset();
+            self.media_replay.replace(MediaReplay::default());
             source.detach();
         }
         if self.player.borrow().is_none() {
@@ -2902,17 +2907,55 @@ impl HTMLMediaElement {
         }
     }
 
+    // GStreamer asks for a byte offset after flushing its decoder. Rebuild the
+    // pending queue from the exact bytes previously supplied, including any
+    // remuxed output. NeedData resumes delivery after the seek lock is released.
+    fn replay_media_segments(&self, offset: u64) -> bool {
+        let replay = self.media_replay.borrow();
+        let Some(relative) = offset.checked_sub(replay.start) else {
+            return false;
+        };
+        if offset > replay.end {
+            return false;
+        }
+        let mut queue = self.media_segments.borrow_mut();
+        queue.reset();
+        let mut skip = relative as usize;
+        for block in &replay.blocks {
+            if skip >= block.len() {
+                skip -= block.len();
+                continue;
+            }
+            queue.add_buffer_to_queue(DataBuffer::Payload(block[skip..].to_vec()));
+            skip = 0;
+        }
+        if replay.finished {
+            queue.add_buffer_to_queue(DataBuffer::EndOfStream);
+        }
+        true
+    }
+
     pub(crate) fn queue_media_segment(&self, bytes: Option<Vec<u8>>) -> Result<(), ()> {
         let player = self.player.borrow();
         let player = player.as_ref().ok_or(())?;
         let mut queue = self.media_segments.borrow_mut();
         match bytes {
             Some(bytes) => {
+                let mut replay = self.media_replay.borrow_mut();
                 for chunk in bytes.chunks(65536) {
+                    replay.push(chunk);
                     queue.add_buffer_to_queue(DataBuffer::Payload(chunk.to_vec()));
                 }
+                let _ = player.lock().unwrap().set_replay_window((replay.start, replay.end));
             },
-            None => queue.add_buffer_to_queue(DataBuffer::EndOfStream),
+            None => {
+                let mut replay = self.media_replay.borrow_mut();
+                replay.finished = true;
+                if replay.end > 0 {
+                    let _ = player.lock().unwrap().set_input_size(replay.end);
+                }
+                queue.add_buffer_to_queue(DataBuffer::EndOfStream);
+            },
         }
         queue.drain_into_player(player, true).or_else(|error| {
             if error == PlayerError::EnoughData {
@@ -3120,10 +3163,21 @@ impl HTMLMediaElement {
 
     fn seekable(&self) -> TimeRangesContainer {
         let mut seekable = TimeRangesContainer::default();
-        if let Some(source) = self.media_source.get()
-            && let Some((start, end)) = source.live_range()
-        {
-            let _ = seekable.add(start, end);
+        if let Some(source) = self.media_source.get() {
+            let duration = self.Duration();
+            if duration.is_finite() {
+                let _ = seekable.add(0., duration);
+            } else if duration.is_infinite() {
+                let mut live = source.live_range();
+                if let Some(buffered) = source.buffered() && !buffered.is_empty() {
+                    let first = buffered.start(0).unwrap();
+                    let last = buffered.end(buffered.len() - 1).unwrap();
+                    live = Some(live.map_or((0., last), |(start, end)| (start.min(first), end.max(last))));
+                }
+                if let Some((start, end)) = live {
+                    let _ = seekable.add(start, end);
+                }
+            }
             return seekable;
         }
         if let Some(ref player) = *self.player.borrow() {
@@ -3745,6 +3799,9 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-media-buffered>
     fn Buffered(&self, cx: &mut JSContext) -> DomRoot<TimeRanges> {
+        if let Some(buffered) = self.media_source.get().and_then(|source| source.buffered()) {
+            return TimeRanges::new(cx, self.global().as_window(), buffered);
+        }
         let mut buffered = TimeRangesContainer::default();
         if let Some(ref player) = *self.player.borrow() {
             let ranges = player.lock().unwrap().buffered();
@@ -4572,7 +4629,17 @@ impl HTMLMediaElementEventHandler {
         }
 
         match event {
-            PlayerEvent::DurationChanged(duration) => element.playback_duration_changed(duration),
+            PlayerEvent::DurationChanged(duration) => {
+                // Replaying a fragmented stream makes demuxers rediscover the
+                // duration incrementally. A shorter estimate must not initiate
+                // another seek or undo an explicit MediaSource duration change.
+                let current = element.Duration();
+                if element.media_source.get().is_none() || current.is_nan() ||
+                    duration.is_some_and(|value| current.is_infinite() || value.as_secs_f64() > current)
+                {
+                    element.playback_duration_changed(duration);
+                }
+            },
             PlayerEvent::EndOfStream => element.playback_end(cx),
             PlayerEvent::EnoughData => element.playback_enough_data(),
             PlayerEvent::Error(ref error) => element.playback_error(cx, error),
@@ -4585,7 +4652,7 @@ impl HTMLMediaElementEventHandler {
             },
             PlayerEvent::SeekData(offset, seek_lock) => {
                 if element.media_source.get().is_some() {
-                    seek_lock.unlock(false);
+                    seek_lock.unlock(element.replay_media_segments(offset));
                 } else {
                     element.fetch_request(cx, Some(offset), Some(seek_lock))
                 }
@@ -4603,5 +4670,28 @@ impl Drop for HTMLMediaElementEventHandler {
         // script thread, which is guaranteed by ownership of the `event handler` in the IPC router
         // callback (queued task to the media element task source) and the media element itself.
         assert_in_script();
+    }
+}
+
+/// Sliding window of the byte stream handed to the demuxer. Keep absolute
+/// offsets even after evicting old blocks, so a late seek cannot alias data.
+#[derive(Default, MallocSizeOf)]
+struct MediaReplay {
+    blocks: VecDeque<Vec<u8>>,
+    start: u64,
+    end: u64,
+    finished: bool,
+}
+
+impl MediaReplay {
+    fn push(&mut self, bytes: &[u8]) {
+        self.end += bytes.len() as u64;
+        self.blocks.push_back(bytes.to_vec());
+        while self.end - self.start > 64 * 1024 * 1024 {
+            let Some(block) = self.blocks.pop_front() else {
+                break;
+            };
+            self.start += block.len() as u64;
+        }
     }
 }
