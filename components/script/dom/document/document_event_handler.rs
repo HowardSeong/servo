@@ -318,7 +318,7 @@ impl DocumentEventHandler {
             touchstart_canceled: Cell::new(false),
             active_keyboard_modifiers: Default::default(),
             active_pointer_ids: Default::default(),
-            next_touch_pointer_id: Cell::new(1),
+            next_touch_pointer_id: Cell::new(PointerId::Mouse as i32 + 1),
             access_key_handlers: Default::default(),
             pending_pointer_capture: Default::default(),
             pointer_capture_target: Default::default(),
@@ -1585,7 +1585,7 @@ impl DocumentEventHandler {
         let mut dispatch_button_event = |event_name: Atom, click_count: usize| {
             let mouse_event = MouseEvent::for_platform_button_event(
                 cx,
-                event_name,
+                event_name.clone(),
                 event,
                 input_event.pressed_mouse_buttons,
                 &self.window,
@@ -1593,7 +1593,19 @@ impl DocumentEventHandler {
                 input_event.active_keyboard_modifiers,
                 click_count,
             );
-            let event = mouse_event.upcast::<Event>();
+            // dblclick is a MouseEvent. A compatibility event synthesized for
+            // touch must not acquire the mouse pointer's identity.
+            let pointer_event;
+            let event = if !event.is_compatibility_event_for_touch &&
+                matches!(&*event_name, "click" | "auxclick")
+            {
+                pointer_event = mouse_event.to_pointer_event(cx, event_name);
+                let event = pointer_event.upcast::<Event>();
+                event.set_trusted(true);
+                event
+            } else {
+                mouse_event.upcast::<Event>()
+            };
             event.dispatch(cx, element.upcast(), false);
             event.flags()
         };
@@ -1634,6 +1646,7 @@ impl DocumentEventHandler {
             // > MAY depend on the screen location or the delay between the press and
             // > release of the pointing device button.
             MouseButton::Auxiliary |
+            MouseButton::Secondary |
             MouseButton::Back |
             MouseButton::Forward |
             MouseButton::Other(..) => {
@@ -1678,7 +1691,7 @@ impl DocumentEventHandler {
             PointerId::Mouse as i32,         // pointer_id
             1,                               // width
             1,                               // height
-            0.5,                             // pressure
+            0.0,                             // pressure
             0.0,                             // tangential_pressure
             0,                               // tilt_x
             0,                               // tilt_y
@@ -1686,7 +1699,7 @@ impl DocumentEventHandler {
             PI / 2.0,                        // altitude_angle
             0.0,                             // azimuth_angle
             DOMString::from_static("mouse"), // pointer_type
-            true,                            // is_primary
+            false,                           // is_primary
             &[],                             // coalesced_events
             &[],                             // predicted_events
         );

@@ -319,13 +319,14 @@ impl MouseEvent {
 
     /// Create a PointerEvent from this MouseEvent.
     /// <https://w3c.github.io/pointerevents/#the-primary-pointer>
-    /// For mouse, the pointer ID is always -1, and is_primary is always true.
+    /// Mouse events use one stable pointer ID.
     pub(crate) fn to_pointer_event(
         &self,
         cx: &mut JSContext,
         event_type: Atom,
     ) -> DomRoot<crate::dom::pointerevent::PointerEvent> {
         // TODO: This function should almost certainly accept an enumn for the event type.
+        let is_click = matches!(&*event_type, "click" | "auxclick");
         let is_pointer_down = &*event_type == "pointerdown";
         let is_pointer_move = &*event_type == "pointermove";
         let is_pointer_up = &*event_type == "pointerup";
@@ -337,7 +338,7 @@ impl MouseEvent {
             0.0
         };
 
-        let button = if is_pointer_down || is_pointer_up {
+        let button = if is_pointer_down || is_pointer_up || is_click {
             self.button.get()
         } else {
             MouseButton::None
@@ -358,7 +359,7 @@ impl MouseEvent {
             EventBubbles::from(self.upcast::<Event>().Bubbles()),
             EventCancelable::from(self.upcast::<Event>().Cancelable()),
             self.uievent.GetView().as_deref(),
-            self.uievent.Detail(),
+            if is_click { self.uievent.Detail() } else { 0 },
             self.screen_point.get(),
             self.client_point.get(),
             self.page_point.get(),
@@ -367,7 +368,7 @@ impl MouseEvent {
             self.buttons.get(),
             self.GetRelatedTarget().as_deref(),
             self.point_in_target.get(),
-            PointerId::Mouse as i32, // Mouse pointer ID is always -1
+            PointerId::Mouse as i32,
             1,                       // width
             1,                       // height
             pressure,
@@ -378,7 +379,7 @@ impl MouseEvent {
             PI / 2.0, // altitude_angle (perpendicular to surface)
             0.0,      // azimuth_angle
             DOMString::from_static("mouse"),
-            true, // is_primary (mouse is always primary)
+            !is_click, // Click events use the default isPrimary value.
             &[],  // coalesced_events
             &[],  // predicted_events
         );
@@ -390,7 +391,7 @@ impl MouseEvent {
 
     /// Create a PointerEvent for hover events (pointerover, pointerenter, pointerout, pointerleave).
     /// <https://w3c.github.io/pointerevents/#the-primary-pointer>
-    /// For mouse, the pointer ID is always -1, and is_primary is always true.
+    /// Mouse events use one stable pointer ID.
     pub(crate) fn to_pointer_hover_event(
         &self,
         cx: &mut JSContext,
@@ -426,7 +427,7 @@ impl MouseEvent {
             self.buttons.get(),
             self.GetRelatedTarget().as_deref(),
             self.point_in_target.get(),
-            PointerId::Mouse as i32, // Mouse pointer ID is always -1
+            PointerId::Mouse as i32,
             1,                       // width
             1,                       // height
             0.0,                     // pressure: 0.0 for hover events

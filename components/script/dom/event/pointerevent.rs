@@ -34,7 +34,7 @@ use crate::dom::window::Window;
 #[derive(Clone, Copy, MallocSizeOf, PartialEq)]
 pub(crate) enum PointerId {
     NonPointerDevice = -1,
-    Mouse,
+    Mouse = 1,
 }
 
 #[dom_struct]
