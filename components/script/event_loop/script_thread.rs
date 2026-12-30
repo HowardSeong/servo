@@ -3963,6 +3963,13 @@ impl ScriptThread {
             .and_then(|h| h.typed_get::<ReferrerPolicyHeader>())
             .into();
         document.set_referrer_policy(referrer_policy);
+        if let Some(headers) = metadata.headers.as_deref() {
+            for policy in headers.get_all("permissions-policy") {
+                if let Ok(value) = policy.to_str() {
+                    document.apply_keyboard_map_policy(value);
+                }
+            }
+        }
 
         self.documents
             .borrow_mut()

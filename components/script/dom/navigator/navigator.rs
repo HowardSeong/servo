@@ -42,6 +42,7 @@ use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::bindings::utils::to_frozen_array;
 #[cfg(feature = "bluetooth")]
 use crate::dom::bluetooth::Bluetooth;
+use super::keyboard::Keyboard;
 use crate::dom::clipboard::Clipboard;
 use crate::dom::credentialmanagement::credentialscontainer::CredentialsContainer;
 use crate::dom::csp::{GlobalCspReporting, Violation};
@@ -134,6 +135,7 @@ pub(crate) struct Navigator {
     gamepads: DomRefCell<Vec<MutNullableDom<Gamepad>>>,
     permissions: MutNullableDom<Permissions>,
     mediasession: MutNullableDom<MediaSession>,
+    keyboard: MutNullableDom<Keyboard>,
     clipboard: MutNullableDom<Clipboard>,
     storage: MutNullableDom<StorageManager>,
     #[cfg(feature = "webgpu")]
@@ -182,6 +184,7 @@ impl Navigator {
             gamepads: Default::default(),
             permissions: Default::default(),
             mediasession: Default::default(),
+            keyboard: Default::default(),
             clipboard: Default::default(),
             storage: Default::default(),
             #[cfg(feature = "webgpu")]
@@ -542,6 +545,11 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
     /// <https://html.spec.whatwg.org/multipage/#dom-navigator-hardwareconcurrency>
     fn HardwareConcurrency(&self) -> u64 {
         hardware_concurrency()
+    }
+
+    /// <https://www.w3.org/TR/keyboard-map/#dom-navigator-keyboard>
+    fn Keyboard(&self, cx: &mut js::context::JSContext) -> DomRoot<Keyboard> {
+        self.keyboard.or_init(|| Keyboard::new(cx, &self.global()))
     }
 
     /// <https://w3c.github.io/clipboard-apis/#h-navigator-clipboard>

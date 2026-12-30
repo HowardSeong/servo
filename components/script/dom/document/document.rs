@@ -481,6 +481,7 @@ pub(crate) struct Document {
     #[no_trace]
     encoding: Cell<&'static Encoding>,
     has_browsing_context: bool,
+    keyboard_map_allowed: Cell<bool>,
     is_html_document: bool,
     #[no_trace]
     activity: Cell<DocumentActivity>,
@@ -3956,6 +3957,34 @@ impl Document {
             .map(ServoUrl::from)
     }
 
+    pub(crate) fn keyboard_map_allowed(&self) -> bool {
+        self.keyboard_map_allowed.get()
+    }
+
+    // Until cross-origin delegation is supported, only self can inherit
+    // keyboard-map. An explicit empty allowlist also disables it for children.
+    pub(crate) fn apply_keyboard_map_policy(&self, policy: &str) {
+        for directive in policy.split(',') {
+            let Some((name, value)) = directive.split_once('=') else {
+                continue;
+            };
+            if name.trim() != "keyboard-map" {
+                continue;
+            }
+            let value = value.trim();
+            let origin = self.origin().immutable().ascii_serialization().into_owned();
+            let allowed = value == "*" || value
+                .strip_prefix('(')
+                .and_then(|list| list.strip_suffix(')'))
+                .is_some_and(|list| list.split_ascii_whitespace().any(|item| {
+                    item == "self" || item.trim_matches('"') == origin
+                }));
+            if !allowed {
+                self.keyboard_map_allowed.set(false);
+            }
+        }
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#allowed-to-use>
     pub(crate) fn allowed_to_use_feature(&self, _feature: PermissionName) -> bool {
         // Step 1. If document's browsing context is null, then return false.
@@ -4764,6 +4793,7 @@ impl Document {
             // which involves more work.
             visibility_state: Cell::new(DocumentVisibilityState::Visible),
             status_code,
+            keyboard_map_allowed: Cell::new(true),
             is_initial_about_blank: Cell::new(is_initial_about_blank),
             allow_declarative_shadow_roots: Cell::new(allow_declarative_shadow_roots),
             inherited_insecure_requests_policy: Cell::new(inherited_insecure_requests_policy),

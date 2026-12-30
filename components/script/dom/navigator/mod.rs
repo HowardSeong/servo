@@ -5,6 +5,8 @@
 pub(crate) use self::navigator::*;
 #[allow(clippy::module_inception, reason = "The interface name is Navigator")]
 pub(crate) mod navigator;
+pub(crate) mod keyboard;
+pub(crate) mod keyboardlayoutmap;
 pub(crate) mod navigatorinfo;
 pub(crate) mod plugin;
 pub(crate) mod pluginarray;

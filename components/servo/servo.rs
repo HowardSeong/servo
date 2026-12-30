@@ -659,6 +659,11 @@ impl ServoInner {
                     webview.clipboard_delegate().clear(webview);
                 }
             },
+            EmbedderMsg::GetKeyboardLayout(webview_id, callback) => {
+                let layout = self.get_webview_handle(webview_id)
+                    .and_then(|view| view.delegate().keyboard_layout(view));
+                let _ = callback.send(layout);
+            },
             EmbedderMsg::GetClipboardText(webview_id, result_sender) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview

@@ -1,0 +1,122 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+use super::keyboardlayoutmap::KeyboardLayoutMap;
+use crate::dom::bindings::codegen::Bindings::ElementBinding::ElementMethods;
+use crate::dom::bindings::codegen::Bindings::KeyboardBinding::KeyboardMethods;
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+use crate::dom::bindings::error::Error;
+use crate::dom::bindings::reflector::DomGlobal;
+use crate::dom::bindings::root::DomRoot;
+use crate::dom::eventtarget::EventTarget;
+use crate::dom::globalscope::GlobalScope;
+use crate::dom::node::NodeTraits;
+use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+use crate::dom::window::Window;
+use crate::routed_promise::{RoutedPromiseListener, callback_promise};
+use dom_struct::dom_struct;
+use embedder_traits::EmbedderMsg;
+use js::context::JSContext;
+use js::realm::CurrentRealm;
+use script_bindings::cell::DomRefCell;
+use script_bindings::reflector::reflect_dom_object;
+
+#[dom_struct]
+pub(crate) struct Keyboard {
+    target: EventTarget,
+    pending: DomRefCell<Option<TracedPromise>>,
+}
+
+impl Keyboard {
+    pub(crate) fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<Self> {
+        reflect_dom_object(
+            cx,
+            Box::new(Self {
+                target: EventTarget::new_inherited(),
+                pending: DomRefCell::new(None),
+            }),
+            global,
+        )
+    }
+}
+
+// Keep the default same-origin policy across the entire embedding chain.
+fn allowed(window: &Window) -> bool {
+    let doc = window.Document();
+    if !doc.is_fully_active() || !doc.origin().is_tuple() {
+        return false;
+    }
+    if window.is_top_level() {
+        return true;
+    }
+    if !doc.keyboard_map_allowed() {
+        return false;
+    }
+    let proxy = window.window_proxy();
+    let Some(frame) = proxy.frame_element() else {
+        return false;
+    };
+    let parent = frame.owner_document();
+    if !parent.keyboard_map_allowed() || parent.origin().immutable() != doc.origin().immutable() {
+        return false;
+    }
+    if let Some(policy) = frame.GetAttribute("allow".into()) {
+        for directive in policy.str().split(';') {
+            let mut tokens = directive.split_ascii_whitespace();
+            if tokens.next() == Some("keyboard-map") {
+                let list: Vec<_> = tokens.collect();
+                if !list.is_empty() && !list.iter().any(|v| matches!(*v, "*" | "'self'" | "'src'"))
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    allowed(parent.window())
+}
+
+impl KeyboardMethods<crate::DomTypeHolder> for Keyboard {
+    /// <https://www.w3.org/TR/keyboard-map/#dom-keyboard-getlayoutmap>
+    fn GetLayoutMap(&self, realm: &mut CurrentRealm) -> RootedPromise {
+        let global = self.global();
+        let window = global.as_window();
+        let promise = Promise::new_in_realm(realm);
+        if !allowed(window) {
+            promise.reject_error(realm, Error::Security(None));
+            return promise;
+        }
+        if let Some(pending) = self.pending.borrow().as_ref() {
+            return pending.root(realm);
+        }
+        *self.pending.borrow_mut() = Some(promise.to_traced());
+        let callback = callback_promise(
+            &promise,
+            self,
+            global.task_manager().dom_manipulation_task_source(),
+        );
+        window.send_to_embedder(EmbedderMsg::GetKeyboardLayout(
+            window.webview_id(),
+            callback,
+        ));
+        promise
+    }
+}
+
+type Labels = Option<Vec<(String, String)>>;
+impl RoutedPromiseListener<crate::DomTypeHolder, Labels> for Keyboard {
+    fn handle_response(&self, cx: &mut JSContext, response: Labels, promise: &RootedPromise) {
+        let global = self.global();
+        self.pending.borrow_mut().take();
+        if !allowed(global.as_window()) {
+            promise.reject_error(cx, Error::Security(None));
+            return;
+        }
+        let Some(labels) = response else {
+            promise.reject_error(cx, Error::NotSupported(None));
+            return;
+        };
+        let map = KeyboardLayoutMap::new(cx, &global, labels);
+        promise.resolve_native(cx, &map);
+    }
+}

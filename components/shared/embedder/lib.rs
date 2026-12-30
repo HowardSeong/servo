@@ -520,6 +520,8 @@ pub enum EmbedderMsg {
     AllowUnload(WebViewId, GenericSender<AllowOrDeny>),
     /// Inform embedder to clear the clipboard
     ClearClipboard(WebViewId),
+    /// Read printable labels from the embedder's current keyboard layout.
+    GetKeyboardLayout(WebViewId, GenericCallback<Option<Vec<(String, String)>>>),
     /// Gets system clipboard contents
     GetClipboardText(WebViewId, GenericCallback<Result<String, String>>),
     /// Sets system clipboard contents
