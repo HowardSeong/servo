@@ -127,7 +127,9 @@ impl Response {
     }
 
     pub(crate) fn error_stream(&self, cx: &mut js::context::JSContext, error: Error) {
-        if let Some(body) = self.fetch_body_stream.get() {
+        if let Some(body) = self.fetch_body_stream.get()
+            && body.is_readable()
+        {
             body.error_native(cx, error);
         }
     }
@@ -697,13 +699,17 @@ impl Response {
     }
 
     pub(crate) fn stream_chunk(&self, cx: &mut js::context::JSContext, chunk: Bytes) {
-        if let Some(body) = self.fetch_body_stream.get() {
+        if let Some(body) = self.fetch_body_stream.get()
+            && body.is_readable()
+        {
             body.enqueue_native(cx, chunk.to_vec());
         }
     }
 
     pub(crate) fn finish(&self, cx: &mut js::context::JSContext) {
-        if let Some(body) = self.fetch_body_stream.get() {
+        if let Some(body) = self.fetch_body_stream.get()
+            && body.is_readable()
+        {
             body.controller_close_native(cx);
         }
     }

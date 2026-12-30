@@ -138,12 +138,19 @@ pub enum ServiceWorkerFetchClient {
     },
 }
 
+/// Net requests one chunk at a time and releases the worker on EOF or cancellation.
+#[derive(Debug, Deserialize, Serialize)]
+pub enum WorkerBodyCommand {
+    Pull(GenericCallback<Result<Option<Vec<u8>>, ()>>),
+    Close,
+}
+
 /// A worker-created response is basic. Network responses keep their existing
 /// visibility, including opaque bodies that must never enter a JS-visible stream.
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub enum WorkerResponse {
-    Basic(CustomResponse),
-    Cors(CustomResponse),
+    Basic(CustomResponse, Option<GenericCallback<WorkerBodyCommand>>),
+    Cors(CustomResponse, Option<GenericCallback<WorkerBodyCommand>>),
     Opaque(Box<Response>, OpaqueResponseBody),
 }
 

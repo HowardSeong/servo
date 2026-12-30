@@ -211,6 +211,9 @@ impl HttpState {
         client: net_traits::ServiceWorkerFetchClient,
         controller: servo_base::id::ServiceWorkerId,
         controller_origin: ImmutableOrigin,
+        context: &FetchContext,
+        done_chan: &mut DoneChannel,
+        timing: ResourceFetchTimingContainer,
     ) -> Result<Option<Response>, ()> {
         let body = if let Some(body) = &request.body {
             let (reply, port) = ipc::channel().map_err(|_| ())?;
@@ -291,11 +294,19 @@ impl HttpState {
             .map_err(|_| ())?
             .map_err(|_| ())??;
         use net_traits::WorkerResponse;
-        let (custom, filter) = match result {
+        let (custom, filter, body_source) = match result {
             None => return Ok(None),
-            Some(WorkerResponse::Basic(response)) => (response, ResponseType::Basic),
-            Some(WorkerResponse::Cors(response)) if request.mode != RequestMode::SameOrigin => {
-                (response, ResponseType::Cors)
+            Some(WorkerResponse::Basic(response, stream)) => {
+                (response, ResponseType::Basic, stream)
+            },
+            Some(WorkerResponse::Cors(response, stream)) => {
+                if request.mode == RequestMode::SameOrigin {
+                    if let Some(commands) = stream {
+                        let _ = commands.send(net_traits::WorkerBodyCommand::Close);
+                    }
+                    return Err(());
+                }
+                (response, ResponseType::Cors, stream)
             },
             Some(WorkerResponse::Opaque(mut internal, handle))
                 if request.mode == RequestMode::NoCors =>
@@ -329,7 +340,63 @@ impl HttpState {
                 .map(|name| name.as_str().to_owned())
                 .collect();
         }
-        *response.body.lock() = ResponseBody::Done(custom.body);
+        if let Some(commands) = body_source {
+            let (sender, receiver) = unbounded_channel();
+            *done_chan = Some((sender.clone(), receiver));
+            let response_body = response.body.clone();
+            *response_body.lock() = ResponseBody::Receiving(Vec::new());
+            let cancel = context.cancellation_listener.clone();
+            let backpressure = response_backpressure(request, context);
+            let url = request.current_url();
+            #[cfg(feature = "devtools")]
+            let devtools = ResponseDevtoolsContext {
+                request: request.clone(),
+                status: response.status.clone(),
+                headers: response.headers.clone(),
+                devtools_chan: context.devtools_chan.clone(),
+            };
+            spawn_task(async move {
+                let stop = cancel.clone();
+                let events = sender.clone();
+                let stream = futures::stream::unfold(WorkerStream(commands), move |source| {
+                    let stop = stop.clone();
+                    let events = events.clone();
+                    async move {
+                        tokio::select! {
+                            biased;
+                            _ = stop.cancellation_notified() => {
+                                let _ = events.send(Data::Cancelled);
+                                None
+                            },
+                            _ = events.closed() => None,
+                            result = source.pull() => match result {
+                                Ok(Some(bytes)) => Some((Ok(bytes::Bytes::from(bytes)), source)),
+                                Ok(None) => None,
+                                Err(()) => {
+                                    let _ = events.send(Data::Error(NetworkError::ResourceLoadError(
+                                        "Service worker response stream failed".to_owned())));
+                                    None
+                                },
+                            }
+                        }
+                    }
+                });
+                handle_response_stream(
+                    Box::pin(stream),
+                    url,
+                    sender,
+                    response_body,
+                    cancel,
+                    backpressure,
+                    timing,
+                    #[cfg(feature = "devtools")]
+                    devtools,
+                )
+                .await;
+            });
+        } else {
+            *response.body.lock() = ResponseBody::Done(custom.body);
+        }
         Ok(Some(response.to_filtered(filter)))
     }
 
@@ -1153,7 +1220,15 @@ pub(crate) async fn http_fetch(
         if let Some((id, client, origin)) = target {
             response = match context
                 .state
-                .worker_response(request, client, id, origin)
+                .worker_response(
+                    request,
+                    client,
+                    id,
+                    origin,
+                    context,
+                    done_chan,
+                    fetch_params.timing_info.clone(),
+                )
                 .await
             {
                 Ok(result) => result,
@@ -2533,33 +2608,13 @@ async fn http_network_fetch(
     let _ = done_sender.send(Data::ContentLength(prealloc_size));
     *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(prealloc_size));
 
-    let backpressure_state: Option<BackpressureState> =
-        if let (Some(backpressure_receiver), BackpressureMode::Controlled { initial_bytes }) = (
-            context.backpressure_listener.as_ref(),
-            request.backpressure_mode,
-        ) {
-            let cancellation_notified =
-                Box::pin(cancellation_listener.clone().cancellation_notified());
-
-            let (guard, guard_receiver) = BackpressureGuard::new();
-
-            Some(BackpressureState {
-                cancellation_notified,
-                backpressure_receiver: backpressure_receiver.clone(),
-                byte_limit: initial_bytes,
-                bytes_received: 0,
-                guard: Some(guard),
-                guard_receiver,
-            })
-        } else {
-            None
-        };
+    let backpressure_state = response_backpressure(request, context);
 
     let timing_ptr2 = fetch_params.timing_info.clone();
     let url2 = request.url();
     spawn_task(async move {
         handle_response_stream(
-            response_stream,
+            response_stream.into_body(),
             url2,
             done_sender,
             response_body,
@@ -2617,7 +2672,7 @@ async fn http_network_fetch(
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_response_stream(
-    response_stream: http::Response<Decoder>,
+    mut body_stream: impl futures::Stream<Item = std::io::Result<bytes::Bytes>> + Unpin,
     url: ServoUrl,
     done_sender: UnboundedSender<Data>,
     response_body: ServoArc<Mutex<ResponseBody>>,
@@ -2626,8 +2681,6 @@ async fn handle_response_stream(
     timing_ptr: ResourceFetchTimingContainer,
     #[cfg(feature = "devtools")] devtools_context: ResponseDevtoolsContext,
 ) {
-    let mut body_stream = response_stream.into_body();
-
     let response_body2 = response_body.clone();
     let done_sender2 = done_sender.clone();
     let _ = async move {
@@ -2748,6 +2801,54 @@ async fn handle_response_stream(
         timing_ptr.set_attribute(ResourceAttribute::ResponseEnd);
         let _ = done_sender.send(Data::Done);
     });
+}
+
+fn response_backpressure(request: &Request, context: &FetchContext) -> Option<BackpressureState> {
+    let cancellation_listener = context.cancellation_listener.clone();
+    if let (Some(backpressure_receiver), BackpressureMode::Controlled { initial_bytes }) = (
+        context.backpressure_listener.as_ref(),
+        request.backpressure_mode,
+    ) {
+        let cancellation_notified = Box::pin(cancellation_listener.clone().cancellation_notified());
+
+        let (guard, guard_receiver) = BackpressureGuard::new();
+
+        Some(BackpressureState {
+            cancellation_notified,
+            backpressure_receiver: backpressure_receiver.clone(),
+            byte_limit: initial_bytes,
+            bytes_received: 0,
+            guard: Some(guard),
+            guard_receiver,
+        })
+    } else {
+        None
+    }
+}
+
+struct WorkerStream(GenericCallback<net_traits::WorkerBodyCommand>);
+
+impl Drop for WorkerStream {
+    fn drop(&mut self) {
+        let _ = self.0.send(net_traits::WorkerBodyCommand::Close);
+    }
+}
+
+impl WorkerStream {
+    async fn pull(&self) -> Result<Option<Vec<u8>>, ()> {
+        let (sender, receiver) = oneshot::channel();
+        let mut sender = Some(sender);
+        let reply = GenericCallback::new(move |result| {
+            if let Some(sender) = sender.take() {
+                let _ = sender.send(result.unwrap_or(Err(())));
+            }
+        })
+        .map_err(|_| ())?;
+        self.0
+            .send(net_traits::WorkerBodyCommand::Pull(reply))
+            .map_err(|_| ())?;
+        receiver.await.map_err(|_| ())?
+    }
 }
 
 struct BackpressureState {

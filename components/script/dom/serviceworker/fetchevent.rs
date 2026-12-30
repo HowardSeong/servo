@@ -2,14 +2,12 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::rc::Rc;
-
 use dom_struct::dom_struct;
 use http::StatusCode;
 use js::context::JSContext;
 use js::realm::CurrentRealm;
 use js::rust::{HandleObject, HandleValue};
-use net_traits::{CustomResponse, CustomResponseRequest, WorkerResponse};
+use net_traits::{CustomResponse, CustomResponseRequest, WorkerBodyCommand, WorkerResponse};
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use servo_base::generic_channel::GenericCallback;
 use stylo_atoms::Atom;
@@ -23,6 +21,8 @@ use crate::dom::bindings::codegen::Bindings::ResponseBinding::{ResponseMethods, 
 use crate::dom::bindings::conversions::{ConversionResult, FromJSValConvertible};
 use crate::dom::bindings::error::{Error, ErrorResult};
 use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::refcounted::Trusted;
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::event::Event;
@@ -104,33 +104,55 @@ impl Callback for FetchFulfilled {
         headers.remove("set-cookie2");
         let raw_status =
             net_traits::http_status::HttpStatus::new(status, response.StatusText().into());
+        let metadata = CustomResponse::new(headers, raw_status, vec![]);
         let Some(stream) = response.GetBody() else {
-            self.0.send(Ok(Some(wrap(CustomResponse::new(
-                headers,
-                raw_status,
-                vec![],
-            )))));
+            self.0.send(Ok(Some(wrap(metadata, None))));
             return;
         };
-        let Ok(reader) = stream.acquire_default_reader(cx) else {
+        if stream.acquire_default_reader(cx).is_err() {
+            self.0.send(Err(()));
+            return;
+        }
+        let source = stream
+            .global()
+            .task_manager()
+            .networking_task_source()
+            .to_sendable();
+        let target = Trusted::new(&*stream);
+        let mut completion = Some(self.0.complete.clone());
+        let Ok(commands) = GenericCallback::new(move |command| {
+            let stream = target.clone();
+            let close = if matches!(command, Ok(WorkerBodyCommand::Pull(_))) {
+                None
+            } else {
+                completion.take()
+            };
+            source.queue(task!(pull_worker_response: move |cx| {
+                let stream = stream.root();
+                if let Ok(WorkerBodyCommand::Pull(reply)) = command {
+                    stream.get_default_reader().read_byte_chunk(cx, reply);
+                } else if let Some(completion) = close {
+                    if stream.is_readable() {
+                        let global = stream.global();
+                        rooted!(&in(cx) let reason = js::jsval::UndefinedValue());
+                        stream.cancel(cx, &global, reason.handle());
+                    }
+                    completion.finish();
+                }
+            }));
+        }) else {
             self.0.send(Err(()));
             return;
         };
-        let success = self.0.clone();
-        let failure = self.0.clone();
-        reader.read_all_bytes(
-            cx,
-            Rc::new(move |_, bytes| {
-                success.send(Ok(Some(wrap(CustomResponse::new(
-                    headers.clone(),
-                    raw_status.clone(),
-                    bytes,
-                )))));
-            }),
-            Rc::new(move |_, _| {
-                failure.send(Err(()));
-            }),
-        );
+        // Keep this event alive until the network finishes consuming the body.
+        if self
+            .0
+            .channel
+            .send(Ok(Some(wrap(metadata, Some(commands)))))
+            .is_err()
+        {
+            self.0.complete.finish();
+        }
     }
 }
 

@@ -368,6 +368,9 @@ pub(crate) fn Fetch(
     // Step 3. Let request be requestObject’s request.
     let request = request_object.request().clone();
     let request_id = request.id;
+    if let Some(stream) = response.GetBody() {
+        stream.set_fetch_request_id(request_id);
+    }
 
     // Step 4. If requestObject’s signal is aborted, then:
     let signal = request_object.Signal();
@@ -726,7 +729,7 @@ impl FetchCallState {
     ) {
         let mut realm = enter_auto_realm(cx, &*self.response);
         let cx = &mut realm.current_realm();
-        if let Err(NetworkError::DecompressionError) = response {
+        if response.is_err() && !self.locally_aborted.get() {
             self.response
                 .error_stream(cx, Error::Type(c"Network error occurred".to_owned()));
         }

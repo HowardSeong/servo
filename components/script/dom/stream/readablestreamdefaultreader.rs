@@ -74,6 +74,7 @@ fn read_loop(
 
     // Step 1 .Let readRequest be a new read request with the following items:
     rooted!(&in(cx) let req = ReadRequest::ReadLoop {
+        chunk_steps: None,
         success_steps,
         failure_steps,
         reader: Dom::from_ref(reader),
@@ -96,6 +97,9 @@ pub(crate) enum ReadRequest {
     /// Spec read loop variant, driven by read-request steps (no Promise).
     /// <https://streams.spec.whatwg.org/#read-loop>
     ReadLoop {
+        #[ignore_malloc_size_of = "dyn Fn"]
+        #[no_trace]
+        chunk_steps: Option<Rc<dyn Fn(Vec<u8>)>>,
         #[ignore_malloc_size_of = "dyn Fn"]
         #[no_trace]
         success_steps: Rc<ReadAllBytesSuccessSteps>,
@@ -142,6 +146,7 @@ impl ReadRequest {
                 byte_tee_read_request.enqueue_chunk_steps(cx, global, chunk);
             },
             ReadRequest::ReadLoop {
+                chunk_steps,
                 success_steps: _,
                 failure_steps,
                 reader,
@@ -188,6 +193,10 @@ impl ReadRequest {
                         .extend_from_slice(array.as_slice_safe(cx.no_gc()).unwrap_or(&[]));
                 }
 
+                if let Some(deliver) = chunk_steps {
+                    deliver(mem::take(&mut *bytes.borrow_mut()));
+                    return;
+                }
                 // Step 3. Read-loop given reader, bytes, successSteps, and failureSteps.
                 // Spec note: Avoid direct recursion; queue into a microtask.
                 // Resolving the promise will queue a microtask to call into the native handler.
@@ -592,6 +601,25 @@ impl ReadableStreamDefaultReader {
         self.closed_promise
             .borrow()
             .append_native_handler(cx, &handler);
+    }
+
+    /// One pull with the same Uint8Array checks as read_all_bytes. An empty
+    /// chunk remains distinguishable from the end of the stream.
+    pub(crate) fn read_byte_chunk(
+        &self,
+        cx: &mut js::context::JSContext,
+        reply: servo_base::generic_channel::GenericCallback<Result<Option<Vec<u8>>, ()>>,
+    ) {
+        let closed = reply.clone();
+        let failed = reply.clone();
+        rooted!(&in(cx) let request = ReadRequest::ReadLoop {
+            chunk_steps: Some(Rc::new(move |bytes| { let _ = reply.send(Ok(Some(bytes))); })),
+            success_steps: Rc::new(move |_, _| { let _ = closed.send(Ok(None)); }),
+            failure_steps: Rc::new(move |_, _| { let _ = failed.send(Err(())); }),
+            reader: Dom::from_ref(self),
+            bytes: Rc::new(DomRefCell::new(Vec::new())),
+        });
+        self.read(cx, &request);
     }
 
     /// <https://streams.spec.whatwg.org/#readablestreamdefaultreader-read-all-bytes>

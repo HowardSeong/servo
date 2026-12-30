@@ -906,6 +906,8 @@ fn readable_byte_stream_tee(
 #[dom_struct]
 pub(crate) struct ReadableStream {
     reflector_: Reflector,
+    #[no_trace]
+    fetch_request_id: Cell<Option<net_traits::request::RequestId>>,
 
     /// <https://streams.spec.whatwg.org/#readablestream-controller>
     /// Note: the inner `MutNullableDom` should really be an `Option<Dom>`,
@@ -927,10 +929,15 @@ pub(crate) struct ReadableStream {
 }
 
 impl ReadableStream {
+    pub(crate) fn set_fetch_request_id(&self, id: net_traits::request::RequestId) {
+        self.fetch_request_id.set(Some(id));
+    }
+
     /// <https://streams.spec.whatwg.org/#initialize-readable-stream>
     fn new_inherited() -> ReadableStream {
         ReadableStream {
             reflector_: Reflector::new(),
+            fetch_request_id: Cell::new(None),
             controller: RefCell::new(None),
             stored_error: Heap::default(),
             disturbed: Default::default(),
@@ -1629,6 +1636,11 @@ impl ReadableStream {
     ) -> RootedPromise {
         // Set stream.[[disturbed]] to true.
         self.disturbed.set(true);
+        if let Some(id) = self.fetch_request_id.take()
+            && let Some(controller) = self.global().fetch_group_mut().fetch_controller(&id)
+        {
+            controller.abort();
+        }
 
         // If stream.[[state]] is "closed", return a promise resolved with undefined.
         if self.is_closed() {
