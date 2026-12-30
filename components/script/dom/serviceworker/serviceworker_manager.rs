@@ -222,17 +222,13 @@ impl ServiceWorkerRegistration {
         );
     }
 
+    /// <https://w3c.github.io/ServiceWorker/#get-newest-worker-algorithm>
     fn get_newest_worker(&self) -> Option<ServiceWorker> {
-        if let Some(worker) = self.active_worker.as_ref() {
-            return Some(worker.clone());
-        }
-        if let Some(worker) = self.waiting_worker.as_ref() {
-            return Some(worker.clone());
-        }
-        if let Some(worker) = self.installing_worker.as_ref() {
-            return Some(worker.clone());
-        }
-        None
+        self.installing_worker
+            .as_ref()
+            .or(self.waiting_worker.as_ref())
+            .or(self.active_worker.as_ref())
+            .cloned()
     }
 
     /// <https://w3c.github.io/ServiceWorker/#update-registration-state>
@@ -1000,7 +996,7 @@ impl ServiceWorkerManager {
     }
 
     /// <https://w3c.github.io/ServiceWorker/#register-algorithm>
-    fn handle_register_job(&mut self, mut job: Job) {
+    fn handle_register_job(&mut self, job: Job) {
         if let Some(pending) = self.pending.get_mut(&job.scope_url) {
             pending.queued.push(job);
             return;
@@ -1113,7 +1109,6 @@ impl ServiceWorkerManager {
                 .insert(job.scope_url.clone(), new_registration);
         }
         // Step 7: Invoke Update algorithm passing job as the argument.
-        job.job_type = JobType::Update;
         self.handle_update_job(job);
     }
 
@@ -1299,7 +1294,10 @@ impl ServiceWorkerManager {
                 let newest_worker = registration.get_newest_worker();
 
                 // Step 4.
-                if let Some(worker) = &newest_worker
+                // An explicit update must still target the latest script. A register
+                // job may deliberately change the script URL at the same scope.
+                if job.job_type == JobType::Update
+                    && let Some(worker) = &newest_worker
                     && worker.script_url != job.script_url
                 {
                     let _ = job.client.send(ServiceWorkerAlgorithmResult::Job(
@@ -1321,6 +1319,9 @@ impl ServiceWorkerManager {
                 );
 
                 let previous = newest_worker.as_ref().and_then(|worker| {
+                    if worker.script_url != job.script_url {
+                        return None;
+                    }
                     registration
                         .threads
                         .get(&worker.id)
