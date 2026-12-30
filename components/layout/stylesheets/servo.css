@@ -120,10 +120,23 @@ input[type="color"],
 input[type="file"]::file-selector-button {
   cursor: default;
   background: ButtonFace;
+  color: ButtonText;
+}
+
+button,
+input[type="button"],
+input[type="submit"],
+input[type="reset"] {
+  border: 2px outset ButtonBorder;
+  padding: 1px 6px;
+}
+
+select,
+input[type="color"],
+input[type="file"]::file-selector-button {
   border-radius: 2px;
   border: 1px solid ButtonBorder;
   padding: 4px;
-  color: ButtonText;
 }
 
 input[type="text"],
