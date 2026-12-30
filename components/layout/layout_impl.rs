@@ -271,6 +271,10 @@ pub struct LayoutThread {
     /// Handler for all Paint Timings
     paint_timing_handler: RefCell<Option<PaintTimingHandler>>,
 
+    /// WebRender reserves fresh buffers at end(). Keep those empty buffers for
+    /// the next list of this pipeline. The size is the requested reservation.
+    display_list_scratch: RefCell<Option<(webrender_api::DisplayListBuilder, usize)>>,
+
     /// The Container Timing records produced by the display list build of the reflow
     /// currently in progress, waiting to be handed to script on the [`ReflowResult`].
     /// Paint receives only their [`servo_base::id::ContainerTimingID`]s, via the display
@@ -908,7 +912,7 @@ impl Layout for LayoutThread {
         reports.push(Report {
             path: path![formatted_url, "layout-thread", "display-list"],
             kind: ReportKind::ExplicitJemallocHeapSize,
-            size: 0,
+            size: self.display_list_scratch.borrow().as_ref().map_or(0, |(_, size)| *size),
         });
 
         reports.push(Report {
@@ -1219,6 +1223,7 @@ impl LayoutThread {
             previously_highlighted_dom_node: Cell::new(None),
             top_layer: Default::default(),
             paint_timing_handler: Default::default(),
+            display_list_scratch: Default::default(),
             pending_container_timing_records: Default::default(),
             user_stylesheets: config.user_stylesheets,
             accessibility_active: Cell::new(false),
@@ -2073,7 +2078,12 @@ impl LayoutThread {
             },
         };
 
+        // A LayoutThread has one immutable pipeline id. begin() resets node
+        // indices, save state, diagnostics and payload lengths for each list.
+        let (mut commands, reserved) = self.display_list_scratch.borrow_mut().take()
+            .unwrap_or_else(|| (webrender_api::DisplayListBuilder::new(self.id.into()), 0));
         let built_display_list = DisplayListBuilder::build(
+            &mut commands,
             stacking_context_tree,
             fragment_tree,
             image_resolver.clone(),
@@ -2084,6 +2094,15 @@ impl LayoutThread {
             reflow_statistics,
             reflow_request.frame_focused,
         );
+
+        let bytes = built_display_list.size_in_bytes();
+        if reflow_request.frame_focused && !self.is_iframe && (16_384..=524_288).contains(&bytes) {
+            *self.display_list_scratch.borrow_mut() = Some((commands, bytes));
+        }
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *TRACE.get_or_init(|| std::env::var_os("ROOK_TRACE_DISPLAY_BUFFERS").is_some()) {
+            eprintln!("display buffers reserved={reserved} current={bytes} focused={}", reflow_request.frame_focused);
+        }
 
         stacking_context_tree.paint_info.paint_timing_info = reflow_request.paint_timing_info;
         let (paint_timing_report, lcp_candidate) = paint_timing_handler.mark_paint_timing(
@@ -2200,6 +2219,7 @@ impl LayoutThread {
         reflow_request: &ReflowRequest,
     ) -> Option<ReflowResult> {
         // Clear layout trees.
+        self.display_list_scratch.borrow_mut().take();
         self.box_tree.borrow_mut().take();
         self.fragment_tree.borrow_mut().take();
         self.stacking_context_tree.borrow_mut().take();
