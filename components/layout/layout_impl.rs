@@ -125,9 +125,10 @@ fn fits_serial_layout_budget(node: impl TNode, remaining: &mut usize) -> bool {
     // Stylo's traversal iterator borrows assigned nodes by index. The layout
     // iterator would first copy the entire list for a wide slot.
     node.as_element().is_none_or(|element| {
-        element
-            .traversal_children()
-            .all(|child| fits_serial_layout_budget(child, remaining))
+        // Include ignored nodes in the budget too: LayoutIterator::next
+        // could otherwise scan an unbounded run of comments in one call.
+        let style::dom::LayoutIterator(mut children) = element.traversal_children();
+        children.all(|child| fits_serial_layout_budget(child, remaining))
     })
 }
 
