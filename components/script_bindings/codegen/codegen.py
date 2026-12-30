@@ -10154,9 +10154,14 @@ class GlobalGenRoots:
         global_descriptors = config.getDescriptors(isGlobal=True)
         flags = [("EMPTY", 0)]
         flags.extend((camel_to_upper_snake(d.name), 2**idx) for (idx, d) in enumerate(global_descriptors))
+        # Test bindings add another global scope. EMPTY has no bit of its own.
+        count = len(flags) - 1
+        width = next((bits for bits in (8, 16, 32, 64, 128) if count <= bits), None)
+        if width is None:
+            raise ValueError(f"Too many global scopes for a Rust bitmask: {count}")
         global_flags = CGWrapper(
             CGIndenter(CGList([CGGeneric(f"const {args[0]} = {args[1]};") for args in flags], "\n")),
-            pre="#[derive(Clone, Copy)]\npub struct Globals: u8 {\n",
+            pre=f"#[derive(Clone, Copy)]\npub struct Globals: u{width} {{\n",
             post="\n}",
         )
         globals_ = CGWrapper(CGIndenter(global_flags), pre="bitflags::bitflags! {\n", post="\n}")
