@@ -7,7 +7,7 @@ use js::context::JSContext;
 use js::realm::CurrentRealm;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use storage_traits::client_storage::connection::{
-    Request, Response, StorageManagerRequest, StorageManagerResponse,
+    FileSystemRequest, Request, Response, StorageManagerRequest, StorageManagerResponse,
 };
 
 use crate::dom::RootedPromise;
@@ -109,6 +109,19 @@ impl StorageManagerEstimateResponseHandler {
 }
 
 impl StorageManagerMethods<crate::DomTypeHolder> for StorageManager {
+    /// <https://fs.spec.whatwg.org/#dom-storagemanager-getdirectory>
+    fn GetDirectory(&self, cx: &mut CurrentRealm) -> RootedPromise {
+        crate::dom::filesystemhandle::request(
+            cx,
+            &self.global(),
+            Ok(FileSystemRequest::Open {
+                path: String::new(),
+                directory: true,
+                create: true,
+            }),
+        )
+    }
+
     /// <https://storage.spec.whatwg.org/#dom-storagemanager-persisted>
     fn Persisted(&self, cx: &mut CurrentRealm) -> RootedPromise {
         // Step 1. Let promise be a new promise.

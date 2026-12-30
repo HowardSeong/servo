@@ -53,6 +53,8 @@ use crate::dom::dompoint::DOMPoint;
 use crate::dom::dompointreadonly::DOMPointReadOnly;
 use crate::dom::file::File;
 use crate::dom::filelist::FileList;
+use crate::dom::filesystemdirectoryhandle::FileSystemDirectoryHandle;
+use crate::dom::filesystemfilehandle::FileSystemFileHandle;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::imagebitmap::ImageBitmap;
 use crate::dom::imagedata::ImageData;
@@ -77,6 +79,8 @@ pub(super) enum StructuredCloneTags {
     DomBlob = 0xFFFF8001,
     DomFile = 0xFFFF8002,
     DomFileList = 0xFFFF8003,
+    FileSystemFileHandle = 0xFFFF8016,
+    FileSystemDirectoryHandle = 0xFFFF8017,
     MessagePort = 0xFFFF8004,
     Principals = 0xFFFF8005,
     DomPointReadOnly = 0xFFFF8006,
@@ -104,6 +108,12 @@ impl From<SerializableInterface> for StructuredCloneTags {
         match v {
             SerializableInterface::File => StructuredCloneTags::DomFile,
             SerializableInterface::FileList => StructuredCloneTags::DomFileList,
+            SerializableInterface::FileSystemFileHandle => {
+                StructuredCloneTags::FileSystemFileHandle
+            },
+            SerializableInterface::FileSystemDirectoryHandle => {
+                StructuredCloneTags::FileSystemDirectoryHandle
+            },
             SerializableInterface::Blob => StructuredCloneTags::DomBlob,
             SerializableInterface::DomPoint => StructuredCloneTags::DomPoint,
             SerializableInterface::DomPointReadOnly => StructuredCloneTags::DomPointReadOnly,
@@ -146,6 +156,10 @@ fn reader_for_type(
     match val {
         SerializableInterface::File => read_object::<File>,
         SerializableInterface::FileList => read_object::<FileList>,
+        SerializableInterface::FileSystemFileHandle => read_object::<FileSystemFileHandle>,
+        SerializableInterface::FileSystemDirectoryHandle => {
+            read_object::<FileSystemDirectoryHandle>
+        },
         SerializableInterface::Blob => read_object::<Blob>,
         SerializableInterface::DomPoint => read_object::<DOMPoint>,
         SerializableInterface::DomPointReadOnly => read_object::<DOMPointReadOnly>,
@@ -306,6 +320,10 @@ fn serialize_for_type(val: SerializableInterface) -> SerializeOperation {
     match val {
         SerializableInterface::File => try_serialize::<File>,
         SerializableInterface::FileList => try_serialize::<FileList>,
+        SerializableInterface::FileSystemFileHandle => try_serialize::<FileSystemFileHandle>,
+        SerializableInterface::FileSystemDirectoryHandle => {
+            try_serialize::<FileSystemDirectoryHandle>
+        },
         SerializableInterface::Blob => try_serialize::<Blob>,
         SerializableInterface::DomPoint => try_serialize::<DOMPoint>,
         SerializableInterface::DomPointReadOnly => try_serialize::<DOMPointReadOnly>,
@@ -700,6 +718,7 @@ pub(crate) fn write(
             blobs: sc_writer.blobs.take(),
             files: sc_writer.files.take(),
             file_lists: sc_writer.file_lists.take(),
+            file_system_handles: sc_writer.file_system_handles.take(),
             image_bitmaps: sc_writer.image_bitmaps.take(),
             transferred_image_bitmaps: sc_writer.transferred_image_bitmaps.take(),
             offscreen_canvases: sc_writer.offscreen_canvases.take(),
@@ -731,6 +750,7 @@ pub(crate) fn read(
         blob_impls: data.blobs.take(),
         files: data.files.take(),
         file_lists: data.file_lists.take(),
+        file_system_handles: data.file_system_handles.take(),
         points: data.points.take(),
         rects: data.rects.take(),
         quads: data.quads.take(),

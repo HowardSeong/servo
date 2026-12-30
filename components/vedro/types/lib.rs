@@ -85,3 +85,72 @@ impl StorageIdentifier {
         }
     }
 }
+
+/// Operations on logical names in one origin's private file system. No native
+/// paths or origin identifiers are supplied by the requesting script.
+#[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
+pub enum FileSystemRequest {
+    Open {
+        path: String,
+        directory: bool,
+        create: bool,
+    },
+    Read(String),
+    List(String),
+    CreateWritable {
+        path: String,
+        keep: bool,
+        writer: u64,
+        exclusive: bool,
+    },
+    Discard {
+        writer: u64,
+    },
+    ValidateSource {
+        path: String,
+        writer: u64,
+    },
+    Remove {
+        path: String,
+        recursive: bool,
+    },
+    Replace {
+        path: String,
+        bytes: Vec<u8>,
+        writer: u64,
+    },
+}
+
+#[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
+pub enum FileSystemResponse {
+    Entries(Vec<(String, bool)>),
+    Writable {
+        path: String,
+        bytes: Vec<u8>,
+        writer: u64,
+    },
+    Handle {
+        path: String,
+        directory: bool,
+    },
+    File {
+        path: String,
+        bytes: Vec<u8>,
+        modified: u64,
+    },
+    Done,
+}
+
+#[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
+pub enum FileSystemError {
+    InvalidName,
+    NotFound,
+    TypeMismatch,
+    NotEmpty,
+    Locked,
+    Quota,
+    Storage,
+}

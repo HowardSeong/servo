@@ -252,8 +252,14 @@ where
             return;
         };
         let origin = self.origin_state(storage_key);
-        self.client_storage_connections
-            .insert(id, ClientStorageConnection { origin, client });
+        self.client_storage_connections.insert(
+            id,
+            ClientStorageConnection {
+                origin,
+                client,
+                writers: Default::default(),
+            },
+        );
     }
 
     /// Returns the state of `storage_key`, creating it if no client of it is
@@ -293,9 +299,18 @@ where
             return;
         };
         let response = match request {
-            Request::StorageManager(request) => Response::StorageManager(
-                handle_storage_manager_request(&mut self.engine, &connection.origin, request),
-            ),
+            Request::StorageManager(request) => {
+                let clients = self
+                    .client_storage_connections
+                    .values()
+                    .filter(|other| Rc::ptr_eq(&connection.origin, &other.origin));
+                Response::StorageManager(handle_storage_manager_request(
+                    &mut self.engine,
+                    connection,
+                    clients,
+                    request,
+                ))
+            },
         };
         let _ = connection.client.send(ToClient::Response { id, response });
     }

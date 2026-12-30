@@ -17,6 +17,7 @@ use net_traits::filemanager_thread::RelativePos;
 use pixels::SharedSnapshot;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+use servo_base::id::FileSystemHandleId;
 use servo_base::id::{
     BlobId, CryptoKeyId, DomExceptionId, DomMatrixId, DomPointId, DomQuadId, DomRectId, FileId,
     FileListId, ImageBitmapId, ImageDataId, QuotaExceededErrorId,
@@ -51,6 +52,8 @@ where
 pub enum Serializable {
     /// The `File` interface.
     File,
+    FileSystemFileHandle,
+    FileSystemDirectoryHandle,
     /// The `FileList` interface.
     FileList,
     /// The `Blob` interface.
@@ -88,6 +91,9 @@ impl Serializable {
     ) -> fn(&StructuredSerializedData, &mut StructuredSerializedData) {
         match self {
             Serializable::File => StructuredSerializedData::clone_all_of_type::<SerializableFile>,
+            Serializable::FileSystemFileHandle | Serializable::FileSystemDirectoryHandle => {
+                StructuredSerializedData::clone_all_of_type::<SerializableFileSystemHandle>
+            },
             Serializable::FileList => {
                 StructuredSerializedData::clone_all_of_type::<SerializableFileList>
             },
@@ -732,6 +738,26 @@ impl BroadcastClone for SerializableCryptoKey {
         &mut data.crypto_keys
     }
 
+    fn clone_for_broadcast(&self) -> Option<Self> {
+        Some(self.clone())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct SerializableFileSystemHandle {
+    pub directory: bool,
+    pub origin: ImmutableOrigin,
+    pub path: String,
+}
+
+impl BroadcastClone for SerializableFileSystemHandle {
+    type Id = FileSystemHandleId;
+    fn source(data: &StructuredSerializedData) -> &Option<FxHashMap<Self::Id, Self>> {
+        &data.file_system_handles
+    }
+    fn destination(data: &mut StructuredSerializedData) -> &mut Option<FxHashMap<Self::Id, Self>> {
+        &mut data.file_system_handles
+    }
     fn clone_for_broadcast(&self) -> Option<Self> {
         Some(self.clone())
     }

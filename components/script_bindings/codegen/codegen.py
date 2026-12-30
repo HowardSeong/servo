@@ -3114,7 +3114,7 @@ def DomTypes(
                     getRetvalDeclarationForType(iterableDecl.keyType, descriptor).define()
                 )
                 traits += [f"crate::like::Setlike<Key={keytype}>"]
-            if iterableDecl.hasKeyType():
+            if iterableDecl.hasKeyType() and not descriptor.interface.isAsyncIterable():
                 traits += [
                     "crate::reflector::DomObjectIteratorWrap<Self>",
                     "crate::iterable::IteratorDerives",

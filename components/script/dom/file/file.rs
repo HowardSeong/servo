@@ -34,6 +34,9 @@ pub(crate) struct File {
     blob: Blob,
     name: TracedDOMString,
     modified: SystemTime,
+    // Only populated for snapshots of an origin-private file.
+    #[no_trace]
+    private_path: std::cell::OnceCell<String>,
     // Only set when a directory is selected.
     // 1. webdriver send keys to <input>.
     // 2. When dom_testing_html_input_element_select_files_enabled,
@@ -43,6 +46,14 @@ pub(crate) struct File {
 }
 
 impl File {
+    pub(crate) fn set_private_path(&self, path: String) {
+        let _ = self.private_path.set(path);
+    }
+
+    pub(crate) fn private_path(&self) -> Option<&str> {
+        self.private_path.get().map(String::as_str)
+    }
+
     fn new_inherited(
         blob_impl: &BlobImpl,
         name: DOMString,
@@ -51,6 +62,7 @@ impl File {
     ) -> File {
         File {
             blob: Blob::new_inherited(blob_impl),
+            private_path: Default::default(),
             name: name.traced(),
             // https://w3c.github.io/FileAPI/#dfn-lastModified
             modified: modified.unwrap_or_else(SystemTime::now),

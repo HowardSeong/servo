@@ -436,6 +436,7 @@ impl std::str::FromStr for WorkerId {
 namespace_id! {BlobId, BlobIndex, "Blob"}
 
 namespace_id! {FileId, FileIndex, "File"}
+namespace_id! {FileSystemHandleId, FileSystemHandleIndex, "FileSystemHandle"}
 
 namespace_id! {FileListId, FileListIndex, "FileList"}
 

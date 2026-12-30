@@ -13,6 +13,8 @@ WorkerNavigator includes NavigatorStorage;
 
 [SecureContext, Exposed=(Window,Worker)]
 interface StorageManager {
+  [NewObject] Promise<FileSystemDirectoryHandle> getDirectory();
+
   [NewObject]
   Promise<boolean> persisted();
 

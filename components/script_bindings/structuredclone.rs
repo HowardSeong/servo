@@ -7,13 +7,14 @@ use js::jsapi::{Heap, JSObject};
 use rustc_hash::FxHashMap;
 use servo_base::id::{
     BlobId, CryptoKeyId, DomExceptionId, DomMatrixId, DomPointId, DomQuadId, DomRectId, FileId,
-    FileListId, ImageBitmapId, ImageDataId, MessagePortId, OffscreenCanvasId, QuotaExceededErrorId,
+    FileListId, FileSystemHandleId, ImageBitmapId, ImageDataId, MessagePortId, OffscreenCanvasId,
+    QuotaExceededErrorId,
 };
 use servo_constellation_traits::{
     BlobImpl, DomException, DomMatrix, DomPoint, DomQuad, DomRect, MessagePortImpl,
-    SerializableCryptoKey, SerializableFile, SerializableFileList, SerializableImageBitmap,
-    SerializableImageData, SerializableQuotaExceededError, TransferableOffscreenCanvas,
-    TransformStreamData,
+    SerializableCryptoKey, SerializableFile, SerializableFileList, SerializableFileSystemHandle,
+    SerializableImageBitmap, SerializableImageData, SerializableQuotaExceededError,
+    TransferableOffscreenCanvas, TransformStreamData,
 };
 
 use crate::error::Error;
@@ -45,6 +46,7 @@ pub struct StructuredDataReader<'a> {
     pub files: Option<FxHashMap<FileId, SerializableFile>>,
     /// A map of serialized file lists.
     pub file_lists: Option<FxHashMap<FileListId, SerializableFileList>>,
+    pub file_system_handles: Option<FxHashMap<FileSystemHandleId, SerializableFileSystemHandle>>,
     /// A map of serialized points.
     pub points: Option<FxHashMap<DomPointId, DomPoint>>,
     /// A map of serialized rects.
@@ -99,6 +101,7 @@ pub struct StructuredDataWriter {
     pub files: Option<FxHashMap<FileId, SerializableFile>>,
     /// Serialized file lists.
     pub file_lists: Option<FxHashMap<FileListId, SerializableFileList>>,
+    pub file_system_handles: Option<FxHashMap<FileSystemHandleId, SerializableFileSystemHandle>>,
     /// Serialized image bitmaps.
     pub image_bitmaps: Option<FxHashMap<ImageBitmapId, SerializableImageBitmap>>,
     /// Transferred image bitmaps.

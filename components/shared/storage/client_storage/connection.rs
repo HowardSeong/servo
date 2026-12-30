@@ -43,6 +43,7 @@ pub enum Response {
 /// <https://storage.spec.whatwg.org/#storagemanager>
 #[derive(Debug, Deserialize, Serialize)]
 pub enum StorageManagerRequest {
+    FileSystem(FileSystemRequest),
     Persisted,
     Persist { permission_granted: bool },
     Estimate,
@@ -50,8 +51,11 @@ pub enum StorageManagerRequest {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub enum StorageManagerResponse {
+    FileSystem(Result<FileSystemResponse, FileSystemError>),
     Persisted(Result<bool, String>),
     Persist(Result<bool, String>),
     /// Usage and quota.
     Estimate(Result<(u64, u64), String>),
 }
+
+pub use vedro_types::{FileSystemError, FileSystemRequest, FileSystemResponse};

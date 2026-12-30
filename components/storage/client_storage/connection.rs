@@ -20,6 +20,8 @@ use crate::connection::DestroyReason;
 /// Everything the thread keeps for a client belongs here, so that it is
 /// released when the client goes away.
 pub(super) struct ClientStorageConnection {
+    // A connection owns its locks. Disconnecting releases even abandoned writers.
+    pub(super) writers: std::cell::RefCell<std::collections::HashMap<u64, (String, bool)>>,
     pub(super) origin: Rc<OriginState>,
     pub(super) client: GenericCallback<ToClient>,
 }

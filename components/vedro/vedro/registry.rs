@@ -5,6 +5,8 @@
 //! The client storage registry: storage sheds, shelves, buckets, bottles and the databases created
 //! in them, persisted in a SQLite database.
 
+use vedro_types::{FileSystemError, FileSystemRequest, FileSystemResponse};
+mod file_system;
 use std::fmt::Debug;
 use std::fs;
 use std::path::PathBuf;
@@ -44,6 +46,11 @@ pub trait RegistryEngine {
     ) -> Result<i64, ClientStorageError<Self::Error>>;
     fn persisted(&mut self, origin: &str) -> Result<bool, String>;
     fn persist(&mut self, origin: &str, permission_granted: bool) -> Result<bool, String>;
+    fn file_system(
+        &mut self,
+        origin: &str,
+        operation: FileSystemRequest,
+    ) -> Result<FileSystemResponse, FileSystemError>;
     fn estimate(&mut self, origin: &str) -> Result<(u64, u64), String>;
 }
 
@@ -124,6 +131,7 @@ impl SqliteEngine {
             [],
         )?;
 
+        file_system::init(connection)?;
         // Note: quota not in db, hardcoded at https://storage.spec.whatwg.org/#storage-endpoint-quota
         connection.execute(
             r#"CREATE TABLE IF NOT EXISTS bottles (
@@ -384,7 +392,7 @@ fn storage_usage_for_bucket(bucket_id: i64, tx: &Transaction) -> Result<u64, Str
         .query_map([bucket_id], |row| row.get::<_, String>(0))
         .map_err(|error| error.to_string())?;
 
-    let mut usage = 0_u64;
+    let mut usage = file_system::usage(tx, bucket_id).map_err(|e| e.to_string())?;
     for path in rows {
         usage += directory_size(&PathBuf::from(path.map_err(|error| error.to_string())?))?;
     }
@@ -581,8 +589,8 @@ impl RegistryEngine for SqliteEngine {
         // otherwise false.
         // It will be false when there’s an internal error.
         let persisted = bucket_mode(shelf.default_bucket_id, &tx)
-            .is_ok_and(|mode| mode == BucketMode::Persistent) &&
-            tx.commit().is_ok();
+            .is_ok_and(|mode| mode == BucketMode::Persistent)
+            && tx.commit().is_ok();
 
         Ok(persisted)
     }
@@ -618,6 +626,22 @@ impl RegistryEngine for SqliteEngine {
         }
 
         Ok(persisted)
+    }
+
+    fn file_system(
+        &mut self,
+        origin: &str,
+        operation: FileSystemRequest,
+    ) -> Result<FileSystemResponse, FileSystemError> {
+        let tx = self
+            .connection
+            .transaction()
+            .map_err(|_| FileSystemError::Storage)?;
+        let shelf =
+            obtain_a_local_storage_shelf(origin, &tx).map_err(|_| FileSystemError::Storage)?;
+        let response = file_system::execute(&tx, shelf.default_bucket_id, operation)?;
+        tx.commit().map_err(|_| FileSystemError::Storage)?;
+        Ok(response)
     }
 
     fn estimate(&mut self, origin: &str) -> Result<(u64, u64), String> {

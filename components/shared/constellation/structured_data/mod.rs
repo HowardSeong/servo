@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 pub use serializable::*;
 use servo_base::id::{
     BlobId, CryptoKeyId, DomExceptionId, DomMatrixId, DomPointId, DomQuadId, DomRectId, FileId,
-    FileListId, ImageBitmapId, ImageDataId, MessagePortId, OffscreenCanvasId, QuotaExceededErrorId,
+    FileListId, FileSystemHandleId, ImageBitmapId, ImageDataId, MessagePortId, OffscreenCanvasId,
+    QuotaExceededErrorId,
 };
 use strum::IntoEnumIterator;
 pub use transferable::*;
@@ -59,6 +60,8 @@ pub struct StructuredSerializedData {
     pub image_data: Option<FxHashMap<ImageDataId, SerializableImageData>>,
     /// Serialized crypto key objects.
     pub crypto_keys: Option<FxHashMap<CryptoKeyId, SerializableCryptoKey>>,
+    // Keep additions at the end: IndexedDB persists this structure using postcard.
+    pub file_system_handles: Option<FxHashMap<FileSystemHandleId, SerializableFileSystemHandle>>,
 }
 
 impl StructuredSerializedData {

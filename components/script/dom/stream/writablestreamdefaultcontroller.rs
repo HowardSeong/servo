@@ -25,6 +25,7 @@ use crate::dom::bindings::codegen::Bindings::WritableStreamDefaultControllerBind
 use crate::dom::bindings::error::{Error, ErrorToJsval, Fallible};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
+use crate::dom::filesystemwritablefilestream::FileSystemWritableFileStream;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::messageport::MessagePort;
 use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
@@ -271,6 +272,7 @@ impl Callback for WriteAlgorithmRejectionHandler {
 #[derive(JSTraceable, PartialEq)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub enum UnderlyingSinkType {
+    File(Dom<FileSystemWritableFileStream>),
     /// Algorithms are provided by Js callbacks.
     Js {
         /// <https://streams.spec.whatwg.org/#writablestreamdefaultcontroller-abortalgorithm>
@@ -296,6 +298,7 @@ pub enum UnderlyingSinkType {
 
 /// The type of sink algorithms we are using.
 pub(crate) enum UnderlyingSinkTypeRef<'a> {
+    File(&'a FileSystemWritableFileStream),
     /// Algorithms are provided by Js callbacks.
     Js {
         /// <https://streams.spec.whatwg.org/#writablestreamdefaultcontroller-abortalgorithm>
@@ -356,6 +359,7 @@ impl From<UnderlyingSinkTypeRef<'_>> for UnderlyingSinkType {
                 backpressure_promise: backpressure_promise.clone(),
                 port: Dom::from_ref(port),
             },
+            UnderlyingSinkTypeRef::File(stream) => UnderlyingSinkType::File(Dom::from_ref(stream)),
             UnderlyingSinkTypeRef::Transform(stream, promise) => {
                 UnderlyingSinkType::Transform(Dom::from_ref(stream), promise.to_traced())
             },
@@ -473,7 +477,7 @@ impl WritableStreamDefaultController {
             } => {
                 backpressure_promise.borrow_mut().take();
             },
-            UnderlyingSinkType::Transform(_, _) => {
+            UnderlyingSinkType::File(_) | UnderlyingSinkType::Transform(_, _) => {
                 return;
             },
         }
@@ -595,6 +599,7 @@ impl WritableStreamDefaultController {
                 // Let startAlgorithm be an algorithm that returns undefined.
                 Ok(Promise::new_resolved(cx, global, ()))
             },
+            UnderlyingSinkType::File(_) => Ok(Promise::new_resolved(cx, global, ())),
             UnderlyingSinkType::Transform(_, start_promise) => {
                 // Let startAlgorithm be an algorithm that returns startPromise.
                 Ok(start_promise.root(cx))
@@ -656,6 +661,7 @@ impl WritableStreamDefaultController {
                 }
                 promise
             },
+            UnderlyingSinkType::File(stream) => stream.discard(cx),
             UnderlyingSinkType::Transform(stream, _) => {
                 // Return ! TransformStreamDefaultSinkAbortAlgorithm(stream, reason).
                 stream
@@ -740,6 +746,7 @@ impl WritableStreamDefaultController {
                     .append_native_handler(realm, &handler);
                 result_promise
             },
+            UnderlyingSinkType::File(stream) => stream.apply_chunk(cx, chunk),
             UnderlyingSinkType::Transform(stream, _) => {
                 // Return ! TransformStreamDefaultSinkWriteAlgorithm(stream, chunk).
                 stream
@@ -787,6 +794,7 @@ impl WritableStreamDefaultController {
                 // Return a promise resolved with undefined.
                 Promise::new_resolved(cx, global, ())
             },
+            UnderlyingSinkType::File(stream) => stream.commit(cx),
             UnderlyingSinkType::Transform(stream, _) => {
                 // Return ! TransformStreamDefaultSinkCloseAlgorithm(stream).
                 stream
