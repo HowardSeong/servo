@@ -8,12 +8,10 @@ use layout_api::{
     DangerousStyleElement, DangerousStyleNode, LayoutDamage, LayoutElement, LayoutNode,
 };
 use script::layout_dom::ServoLayoutNode;
-use selectors::matching::ElementSelectorFlags;
 use style::context::{SharedStyleContext, StyleContext};
 use style::dom::{NodeInfo, TElement, TNode};
 use style::selector_parser::RestyleDamage;
 use style::traversal::{DomTraversal, recalc_style_at};
-use style::values::specified::TreeCountingFunction;
 
 use crate::BoxTree;
 use crate::context::LayoutContext;
@@ -89,22 +87,6 @@ where
             &mut element_data,
             note_child,
         );
-        // Like structural selectors, tree-counting values on an element or
-        // its pseudo-elements depend on mutations to the parent's child list.
-        // Stylo computes keyframes separately, so dependencies in their
-        // declarations are not reflected in the primary computed flags.
-        if servo_config::pref!(layout_css_tree_counting_functions_enabled)
-            && element_data.styles.get_primary().is_some()
-            && (element_data.styles.primary().get_ui().specifies_animations()
-                || element_data
-                    .styles
-                    .uses_tree_counting_function(TreeCountingFunction::SiblingIndex)
-                || element_data
-                    .styles
-                    .uses_tree_counting_function(TreeCountingFunction::SiblingCount))
-        {
-            dangerous_style_element.apply_selector_flags(ElementSelectorFlags::HAS_SLOW_SELECTOR);
-        }
         if let Some(previous) = previous_overflow &&
             let Some(style) = element_data.styles.get_primary() &&
             previous != (style.get_box().overflow_x, style.get_box().overflow_y)

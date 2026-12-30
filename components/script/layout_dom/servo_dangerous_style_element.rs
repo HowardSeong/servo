@@ -25,7 +25,7 @@ use style::CaseSensitivityExt;
 use style::animation::AnimationSetKey;
 use style::applicable_declarations::ApplicableDeclarationBlock;
 use style::bloom::each_relevant_element_hash;
-use style::context::SharedStyleContext;
+use style::context::{SharedStyleContext, TreeCountingCaches};
 use style::data::{ElementDataMut, ElementDataRef};
 use style::dom::{LayoutIterator, TDocument, TElement, TNode, TShadowRoot};
 use style::properties::{ComputedValues, PropertyDeclarationBlock};
@@ -35,7 +35,7 @@ use style::selector_parser::{
 };
 use style::shared_lock::Locked as StyleLocked;
 use style::stylesheets::scope_rule::ImplicitScopeRoot;
-use style::values::computed::{Display, Image};
+use style::values::computed::{Display, Image, TreeCountingResult};
 use style::values::generics::counters::{Content, ContentItem, GenericContentItems};
 use style::values::specified::align::AlignFlags;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
@@ -207,6 +207,31 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
                 .as_ref()
                 .map(|x| x.borrow_arc())
         }
+    }
+
+    fn get_tree_counting_result(&self, caches: &mut TreeCountingCaches) -> TreeCountingResult {
+        let Some(parent) = self.as_node().parent_node() else {
+            return TreeCountingResult::default();
+        };
+        // Record the dependency on the first cache miss for this child list.
+        // This covers keyframes and pseudo-elements as well as normal rules,
+        // without treating unrelated CSS animations as structural selectors.
+        self.apply_selector_flags(ElementSelectorFlags::HAS_SLOW_SELECTOR);
+        let mut count = 0;
+        let mut index = 0;
+        let mut child = parent.first_child();
+        while let Some(node) = child {
+            if let Some(element) = node.as_element() {
+                count += 1;
+                caches.sibling_index.insert(element.opaque(), count);
+                if element == *self {
+                    index = count;
+                }
+            }
+            child = node.next_sibling();
+        }
+        caches.sibling_count.insert(parent.opaque(), count);
+        TreeCountingResult::new(index, count)
     }
 
     fn may_have_animations(&self) -> bool {
