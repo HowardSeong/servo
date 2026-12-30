@@ -30,6 +30,7 @@ mod render_notifier;
 mod screenshot;
 mod touch;
 mod translation_scene;
+mod background_scene;
 mod web_content_animation;
 #[cfg(feature = "webgl")]
 mod webrender_external_images;

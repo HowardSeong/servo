@@ -217,6 +217,10 @@ pub struct LayoutThread {
     /// layout trees remain the same.
     need_new_display_list: Cell<bool>,
 
+    // An opaque node is a hint for choosing one rectangle, not proof of reuse.
+    repaint_target: Cell<Option<OpaqueNode>>,
+    background_key: std::cell::OnceCell<PipelineId>,
+
     /// Whether or not cumulative containing blocks offsets have been set into the
     /// [`FragmentTree`]. This typically happens during [`StackingContextTree`]
     /// construction, but if a layout query needs these value beforehand, they are
@@ -1206,6 +1210,8 @@ impl LayoutThread {
             device_has_changed: false,
             need_containing_block_calculation: Cell::new(false),
             need_new_display_list: Cell::new(false),
+            repaint_target: Cell::new(None),
+            background_key: std::cell::OnceCell::new(),
             need_new_stacking_context_tree: Cell::new(false),
             box_tree: Default::default(),
             fragment_tree: Default::default(),
@@ -1795,6 +1801,11 @@ impl LayoutThread {
                 self.need_new_stacking_context_tree.set(true);
             }
             if damage.contains(LayoutDamage::Repaint) {
+                self.repaint_target.set(
+                    (!self.is_iframe && !self.need_new_stacking_context_tree.get() &&
+                        !damage.contains(LayoutDamage::Relayout))
+                        .then(|| dirty_root.opaque()),
+                );
                 self.need_new_display_list.set(true);
             }
 
@@ -2073,12 +2084,19 @@ impl LayoutThread {
             },
         };
 
+        // Allocate once from the same namespace as the caret's pipeline id.
+        // Unlike a key derived from the DOM address this cannot alias another
+        // pipeline, even when an element is detached and its storage reused.
+        let background_target = self.repaint_target.take()
+            .filter(|_| servo_base::id::PIPELINE_NAMESPACE.with(|slot| slot.get().is_some()))
+            .map(|target| (target, *self.background_key.get_or_init(PipelineId::new)));
         let built_display_list = DisplayListBuilder::build(
             stacking_context_tree,
             fragment_tree,
             image_resolver.clone(),
             self.device().device_pixel_ratio(),
             reflow_request.highlighted_dom_node,
+            background_target,
             &self.debug,
             paint_timing_handler,
             reflow_statistics,

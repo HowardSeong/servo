@@ -174,6 +174,7 @@ pub(crate) struct DisplayListBuilder<'a> {
     /// This data is collected during the traversal of the fragment tree and used
     /// to paint the highlight at the very end.
     inspector_highlight: Option<InspectorHighlight>,
+    background_target: Option<(OpaqueNode, PipelineId)>,
 
     /// Whether or not the `<body>` element should be painted. This is false if the root `<html>`
     /// element inherits the `<body>`'s background to paint the page canvas background.
@@ -260,6 +261,7 @@ impl DisplayListBuilder<'_> {
         image_resolver: Arc<ImageResolver>,
         device_pixel_ratio: Scale<f32, StyloCSSPixel, StyloDevicePixel>,
         highlighted_dom_node: Option<OpaqueNode>,
+        background_target: Option<(OpaqueNode, PipelineId)>,
         debug: &DiagnosticsLogging,
         paint_timing_handler: &mut PaintTimingHandler,
         reflow_statistics: &mut ReflowStatistics,
@@ -300,6 +302,7 @@ impl DisplayListBuilder<'_> {
             paint_info,
             previous_hit_test_items: Default::default(),
             inspector_highlight: highlighted_dom_node.map(InspectorHighlight::for_node),
+            background_target,
             paint_body_background: true,
             clip_map: Default::default(),
             image_resolver,
@@ -315,6 +318,7 @@ impl DisplayListBuilder<'_> {
 
         // Clear any caret color from previous display list constructions.
         builder.paint_info.caret_property_binding = None;
+        builder.paint_info.background_binding = None;
 
         builder.add_all_spatial_nodes();
 
@@ -1873,9 +1877,24 @@ impl<'a> BuilderForBoxFragment<'a> {
             let layer_index = b.background_image.0.len() - 1;
             let bounds = painter.painting_area(self, builder, layer_index);
             let common = painter.common_properties(self, builder, state, layer_index, bounds);
-            builder
-                .wr()
-                .push_rect(&common, bounds, rgba(background_color));
+            let color = rgba(background_color);
+            if let Some((node, key)) = builder.background_target &&
+                color.a == 1.0 &&
+                self.fragment.base.tag.is_some_and(|tag| tag.node == node)
+            {
+                builder.background_target = None;
+                let key = PropertyBindingKey::new(key.into());
+                builder.paint_info.background_binding = Some((key, color));
+                // A constant opaque fallback makes the item stable across
+                // frames. Paint supplies the actual color with the same epoch.
+                builder.wr().push_rect_with_animation(
+                    &common,
+                    bounds,
+                    PropertyBinding::Binding(key, wr::ColorF::WHITE),
+                );
+            } else {
+                builder.wr().push_rect(&common, bounds, color);
+            }
 
             // From <https://www.w3.org/TR/paint-timing/#sec-terminology>:
             // First paint ... includes non-default background paint and the enclosing box of an iframe.

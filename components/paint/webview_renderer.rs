@@ -208,6 +208,7 @@ impl WebViewRenderer {
 
         if new_value {
             for details in self.pipelines.values_mut() {
+                details.background_scene = None;
                 if let Some(scene) = &mut details.translation_scene {
                     scene.release_comparison_data();
                 }
@@ -346,10 +347,11 @@ impl WebViewRenderer {
                 pipeline_details.animation_callbacks_running = false;
             },
         }
-        if !pipeline_details.animating() &&
-            let Some(scene) = &mut pipeline_details.translation_scene
-        {
-            scene.release_comparison_data();
+        if !pipeline_details.animating() {
+            pipeline_details.background_scene = None;
+            if let Some(scene) = &mut pipeline_details.translation_scene {
+                scene.release_comparison_data();
+            }
         }
         let started_animating = !was_animating && pipeline_details.animating();
 
@@ -368,10 +370,11 @@ impl WebViewRenderer {
         let pipeline_details = self.ensure_pipeline_details(pipeline_id);
         let was_animating = pipeline_details.animating();
         pipeline_details.throttled = throttled;
-        if !pipeline_details.animating() &&
-            let Some(scene) = &mut pipeline_details.translation_scene
-        {
-            scene.release_comparison_data();
+        if !pipeline_details.animating() {
+            pipeline_details.background_scene = None;
+            if let Some(scene) = &mut pipeline_details.translation_scene {
+                scene.release_comparison_data();
+            }
         }
         let started_animating = !was_animating && pipeline_details.animating();
 

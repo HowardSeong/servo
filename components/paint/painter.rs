@@ -668,7 +668,7 @@ impl Painter {
     /// transaction. This resets the state of all dynamic WebRender properties.
     fn add_dynamic_properties_to_transaction(&self, transaction: &mut Transaction) {
         transaction.reset_dynamic_properties();
-        let colors = self.web_content_animator.values(&self.webview_renderers);
+        let mut colors = self.web_content_animator.values(&self.webview_renderers);
         let mut transforms: Vec<_> = self
             .webview_renderers
             .values()
@@ -683,6 +683,7 @@ impl Painter {
             })
             .collect();
         for view in self.webview_renderers.values() {
+            colors.extend(view.pipelines.values().filter_map(|details| details.background));
             transforms.extend(view.pipelines.values().filter_map(|details| {
                 details.translation_scene.as_ref().map(|scene| scene.binding)
             }));
@@ -1069,6 +1070,8 @@ impl Painter {
         let starting_epoch = Epoch(0);
         let details = webview_renderer.ensure_pipeline_details(pipeline_id.into());
         details.display_list_epoch = Some(starting_epoch);
+        details.background = None;
+        details.background_scene = None;
         details.translation_scene = None;
         details.last_translation = None;
 
@@ -1187,11 +1190,21 @@ impl Painter {
         let visible_root = !webview_renderer.hidden() &&
             Some(pipeline_id.into()) == webview_renderer.root_pipeline_id;
         let details = webview_renderer.ensure_pipeline_details(pipeline_id.into());
-        let had_translation = details.translation_scene.is_some();
-        let built_display_list = if visible_root &&
-            details.animating() &&
-            display_list_info.iframes.is_empty()
-        {
+        let had_binding = details.translation_scene.is_some() || details.background.is_some();
+        details.background = display_list_info.background_binding
+            .map(|(key, value)| PropertyValue { key, value });
+        let retain = visible_root && details.animating() && display_list_info.iframes.is_empty();
+        if !retain || details.background.is_none() {
+            details.background_scene = None;
+        }
+        let built_display_list = if retain && details.background.is_some() {
+            details.translation_scene = None;
+            details.last_translation = None;
+            crate::background_scene::BackgroundScene::prepare(
+                &mut details.background_scene,
+                built_display_list,
+            )
+        } else if retain {
             crate::translation_scene::TranslationScene::prepare(
                 &mut details.translation_scene,
                 &mut details.last_translation,
@@ -1208,7 +1221,8 @@ impl Painter {
             details.last_translation = None;
             Some(built_display_list)
         };
-        let update_properties = had_translation || details.translation_scene.is_some();
+        let update_properties = had_binding || details.translation_scene.is_some() ||
+            details.background.is_some();
 
         details.install_new_scroll_tree_and_iframes(
             display_list_info.scroll_tree,
