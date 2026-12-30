@@ -191,7 +191,10 @@ impl BaseAudioContext {
 
     // https://webaudio.github.io/web-audio-api/#allowed-to-start
     pub(crate) fn is_allowed_to_start(&self) -> bool {
-        self.state.get() == AudioContextState::Suspended
+        // The control thread can already be suspended while the DOM still
+        // reports running until the queued statechange task is delivered.
+        self.control_thread_state() == ProcessingState::Suspended
+            || self.state.get() == AudioContextState::Suspended
     }
 
     fn push_pending_resume_promise(&self, no_gc: &NoGC, promise: &RootedPromise) {
@@ -412,7 +415,9 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
 
         // Step 3.
         // A synchronous suspend/resume pair precedes the queued statechange event.
-        if control_state == ProcessingState::Running && self.state.get() == AudioContextState::Running {
+        if control_state == ProcessingState::Running
+            && self.state.get() == AudioContextState::Running
+        {
             promise.resolve_native(cx, &());
             return promise;
         }
