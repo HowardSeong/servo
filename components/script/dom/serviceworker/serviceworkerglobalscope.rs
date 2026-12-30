@@ -57,7 +57,7 @@ use crate::dom::csp::Violation;
 use crate::dom::debugger::debuggerglobalscope::DebuggerGlobalScope;
 use crate::dom::dedicatedworkerglobalscope::AutoWorkerReset;
 use crate::dom::event::Event;
-use crate::dom::extendableevent::ExtendableEvent;
+use crate::dom::extendableevent::{ExtendableEvent, LifecycleEvent};
 use crate::dom::extendablemessageevent::ExtendableMessageEvent;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::serviceworker::installevent::InstallEvent;
@@ -721,9 +721,10 @@ impl ServiceWorkerGlobalScope {
             EventCancelable::NotCancelable,
         );
         // Step 10.3.1.3. Dispatch e at installingWorker’s global object.
-        event.upcast::<Event>().dispatch(cx, self.upcast(), false);
-        // Step 10.3.1.4. WaitForAsynchronousExtensions: Run the following substeps in parallel:
-        // TODO
+        event.upcast::<Event>().fire(cx, self.upcast());
+        event
+            .upcast::<ExtendableEvent>()
+            .wait_for_extensions(LifecycleEvent::Install);
     }
 
     /// Step 10.1.1 of <https://w3c.github.io/ServiceWorker/#activate>
@@ -732,9 +733,20 @@ impl ServiceWorkerGlobalScope {
         // Step 10.1.1.2. Initialize e’s type attribute to activate.
         let event = ExtendableEvent::new(cx, self, atom!("activate"), false, false);
         // Step 10.1.1.3. Dispatch e at activeWorker’s global object.
-        event.upcast::<Event>().dispatch(cx, self.upcast(), false);
-        // Step 10.1.1.4. WaitForAsynchronousExtensions: Wait, in parallel, until e is not active.
-        // TODO
+        event.upcast::<Event>().fire(cx, self.upcast());
+        event.wait_for_extensions(LifecycleEvent::Activate);
+    }
+
+    pub(crate) fn lifecycle_settled(&self, event: LifecycleEvent, failed: bool) {
+        let message = match event {
+            LifecycleEvent::Install => {
+                ServiceWorkerMsg::InstallSettled(self.scope_url(), self.worker_id, failed)
+            },
+            LifecycleEvent::Activate => {
+                ServiceWorkerMsg::ActivationSettled(self.scope_url(), self.worker_id)
+            },
+        };
+        let _ = self.swmanager_sender.send(message);
     }
 
     pub(crate) fn event_loop_sender(&self) -> ScriptEventLoopSender {

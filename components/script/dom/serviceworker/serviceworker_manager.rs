@@ -309,20 +309,7 @@ impl ServiceWorkerRegistration {
         {
             warn!("Failed to send activate event to service worker");
         }
-        // Step 10.1.2. Wait for task to have executed or been discarded.
-        // TODO
-        // Step 10.1.3. Wait for the step labeled WaitForAsynchronousExtensions to complete.
-        // TODO
-
-        // Step 11: Run the Update Worker State algorithm passing registration’s active worker
-        // and "activated" as the arguments.
-        if let Some(active_worker) = self.active_worker.as_mut() {
-            update_worker_state(
-                active_worker,
-                ServiceWorkerState::Activated,
-                constellation_sender,
-            );
-        }
+        // Complete activation once the event and all its extensions have settled.
     }
 }
 
@@ -474,6 +461,22 @@ impl ServiceWorkerManager {
             },
             ServiceWorkerMsg::ScriptEvaluated(scope, id, result) => {
                 self.finish_startup(scope, id, result);
+            },
+            ServiceWorkerMsg::InstallSettled(scope, id, failed) => {
+                self.install_settled(scope, id, failed);
+            },
+            ServiceWorkerMsg::ActivationSettled(scope, id) => {
+                if let Some(registration) = self.registrations.get_mut(&scope)
+                    && let Some(worker) = registration.active_worker.as_mut()
+                    && worker.id == id
+                    && worker.state == ServiceWorkerState::Activating
+                {
+                    update_worker_state(
+                        worker,
+                        ServiceWorkerState::Activated,
+                        self.constellation_sender.clone(),
+                    );
+                }
             },
             ServiceWorkerMsg::FinishInstall(worker_id) => {
                 // Find the relevant worker in the registration map.
@@ -795,18 +798,6 @@ impl ServiceWorkerManager {
 
     /// <https://www.w3.org/TR/service-workers/#install>
     fn install(&mut self, job: Job, mut new_worker: ServiceWorker) {
-        // Step 1. Let installFailed be false.
-        let mut install_failed = false;
-
-        // Step 2. Let newestWorker be the result of running
-        // Get Newest Worker algorithm passing registration as its argument.
-        //
-        // We only need to check if it exists later, so store as bool instead
-        let newest_worker = self
-            .registrations
-            .get(&job.scope_url)
-            .is_some_and(|registration| registration.get_newest_worker().is_some());
-
         // Step 3. Set registration’s update via cache mode to job’s update via cache mode.
         // TODO
 
@@ -906,41 +897,32 @@ impl ServiceWorkerManager {
             .send_message(ServiceWorkerScriptMsg::InstallEvent)
             .is_err()
         {
-            install_failed = true;
+            self.install_settled(job.scope_url, new_worker.id, true);
         }
+    }
 
-        // Step 10.3.2. Wait for task to have executed or been discarded.
-        // TODO
-        // Step 10.3.3. Wait for the step labeled WaitForAsynchronousExtensions to complete.
-        // TODO
-
-        // Step 11. If installFailed is true, then:
-        if install_failed {
-            // Step 11.1. Run the Update Worker State algorithm passing registration’s
-            // installing worker and "redundant" as the arguments.
+    fn install_settled(&mut self, scope: ServoUrl, id: ServiceWorkerId, failed: bool) {
+        let Some(registration) = self.registrations.get_mut(&scope) else {
+            return;
+        };
+        let Some(mut new_worker) = registration
+            .installing_worker
+            .as_ref()
+            .filter(|worker| worker.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        if failed {
             update_worker_state(
                 &mut new_worker,
                 ServiceWorkerState::Redundant,
                 self.constellation_sender.clone(),
             );
-
-            // Step 11.2. Run the Update Registration State algorithm passing registration,
-            // "installing" and null as the arguments.
-            {
-                let Some(registration) = self.registrations.get_mut(&job.scope_url) else {
-                    error!("Registration should exist when installing a worker.");
-                    return;
-                };
-                registration.update_registration_state(RegistrationUpdateTarget::Installing, None);
+            registration.update_registration_state(RegistrationUpdateTarget::Installing, None);
+            if registration.get_newest_worker().is_none() {
+                self.registrations.remove(&scope);
             }
-
-            // Step 11.3. If newestWorker is null, then remove registration
-            // map[(registration’s storage key, serialized registration’s scope url)].
-            if !newest_worker {
-                self.registrations.remove(&job.scope_url);
-            }
-
-            // Step 11.4. Invoke Finish Job with job and abort these steps.
             return;
         }
 
@@ -953,11 +935,6 @@ impl ServiceWorkerManager {
             self.constellation_sender.clone(),
         );
 
-        let Some(registration) = self.registrations.get_mut(&job.scope_url) else {
-            error!("Registration should exist when installing a worker.");
-            return;
-        };
-
         // Step 17: Run the Update Registration State algorithm passing registration,
         // "waiting" and registration’s installing worker as the arguments.
         registration.update_registration_state(RegistrationUpdateTarget::Waiting, Some(new_worker));
@@ -969,7 +946,7 @@ impl ServiceWorkerManager {
         // Note: the algorithm will continue in the handler for the ServiceWorkerMsg::FinishInstall message.
 
         // Step 21. Invoke Try Activate with registration.
-        self.try_activate_registration(job.scope_url);
+        self.try_activate_registration(scope);
     }
 
     /// <https://w3c.github.io/ServiceWorker/#update>

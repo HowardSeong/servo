@@ -356,6 +356,8 @@ pub enum ServiceWorkerMsg {
     HandleAlgorithm(ServiceWorkerAlgorithm),
     /// The initial script has been fetched, validated and evaluated.
     ScriptEvaluated(ServoUrl, ServiceWorkerId, Result<(), JobError>),
+    InstallSettled(ServoUrl, ServiceWorkerId, bool),
+    ActivationSettled(ServoUrl, ServiceWorkerId),
     FinishInstall(ServiceWorkerId),
     SetNetworkOnlineState(bool),
     ServiceWorkerUpdateFound(ServiceWorkerRegistrationId),
