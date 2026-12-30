@@ -4098,7 +4098,7 @@ impl Document {
             .reflow_for_non_flushing_update_the_rendering_queries(cx);
 
         if has_frames {
-            IntersectionObserver::update_child_clips(cx, self);
+            IntersectionObserver::update_child_clips(self);
         }
 
         // Step 1-2

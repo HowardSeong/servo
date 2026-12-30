@@ -8,20 +8,23 @@ use std::time::Duration;
 use app_units::Au;
 use cssparser::Parser;
 use dom_struct::dom_struct;
-use euclid::{Rect, SideOffsets2D, Size2D, Vector2D};
+use euclid::{Rect, SideOffsets2D, Size2D};
 use js::context::{JSContext, NoGC};
 use js::rust::{HandleObject, MutableHandleValue};
 use script_bindings::callback::{RootedCallback, TracedCallback};
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
+use layout_api::BoxAreaType;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_geometry::f32_rect_to_au_rect;
 use style::parser::Parse;
 use style::stylesheets::CssRuleType;
 use style::values::computed::Overflow;
+use style::values::generics::box_::OverflowClipMarginBox;
 use style::values::specified::intersection_observer::IntersectionObserverMargin;
 use style_traits::{CSSPixel, ParsingMode, ToCss};
 
+use super::frame_clip::clip_frame;
 use crate::css::css::{ANONYMOUS_CONTENT_URL_DATA, parser_context_for_anonymous_content};
 use crate::dom::bindings::callback::ExceptionHandling;
 use crate::dom::bindings::codegen::Bindings::IntersectionObserverBinding::{
@@ -41,6 +44,7 @@ use crate::dom::domrectreadonly::DOMRectReadOnly;
 use crate::dom::element::Element;
 use crate::dom::intersectionobserverentry::IntersectionObserverEntry;
 use crate::dom::node::{Node, NodeTraits};
+use crate::dom::svg::svgsvgelement::SVGSVGElement;
 use crate::dom::window::Window;
 
 /// The spec leaves the "lazy load scroll margin" implementation-defined.
@@ -509,6 +513,50 @@ impl IntersectionObserver {
             })
     }
 
+    /// Resolve a clip in viewport coordinates. A visible axis must not
+    /// restrict the target, even when the other axis clips its contents.
+    fn ancestor_clip(
+        element: &Element,
+        target: Rect<Au, CSSPixel>,
+        scroll_margin: Option<&IntersectionObserverMargin>,
+    ) -> Option<Rect<Au, CSSPixel>> {
+        let node = element.upcast::<Node>();
+        let overflow = node.effective_overflow_without_reflow()?;
+        if overflow.x == Overflow::Visible && overflow.y == Overflow::Visible {
+            return None;
+        }
+
+        let mut clip = if !overflow.establishes_scroll_container() || element.is::<SVGSVGElement>() {
+            let margin = element.style_without_reflow()?.get_margin().overflow_clip_margin;
+            let area = match margin.visual_box {
+                OverflowClipMarginBox::ContentBox => BoxAreaType::Content,
+                OverflowClipMarginBox::PaddingBox => BoxAreaType::Padding,
+                OverflowClipMarginBox::BorderBox => BoxAreaType::Border,
+            };
+            let bounds = element.owner_window().box_area_query_without_reflow(node, area, false)?;
+            let offset = Au::from_f32_px(margin.offset.px());
+            bounds.inflate(offset, offset)
+        } else {
+            let padding = node.padding_box_without_reflow()?;
+            if let Some(margin) = scroll_margin &&
+                element.establishes_scroll_container_without_reflow()
+            {
+                padding.outer_rect(Self::resolve_percentages_with_basis(margin, padding))
+            } else {
+                padding
+            }
+        };
+        if overflow.x == Overflow::Visible {
+            clip.origin.x = target.origin.x;
+            clip.size.width = target.size.width;
+        }
+        if overflow.y == Overflow::Visible {
+            clip.origin.y = target.origin.y;
+            clip.size.height = target.size.height;
+        }
+        Some(clip)
+    }
+
     /// > The root intersection rectangle for an IntersectionObserver is
     /// > the rectangle we’ll use to check against the targets.
     ///
@@ -589,7 +637,7 @@ impl IntersectionObserver {
 
     /// Forward only the portion of the child viewport inside the parent
     /// scroll clips, expressed in the child's local coordinate space.
-    pub(crate) fn update_child_clips(cx: &mut JSContext, document: &Document) {
+    pub(crate) fn update_child_clips(document: &Document) {
         let root = ElementOrDocument::Document(DomRoot::from_ref(document));
         let viewport = if document.window().is_top_level() {
             Some(f32_rect_to_au_rect(Rect::from_size(document.window().viewport_details().size)))
@@ -598,12 +646,15 @@ impl IntersectionObserver {
         };
         for frame in document.iframes().iter() {
             let clip = viewport.and_then(|viewport| {
-                let bounds = frame.upcast::<Node>().padding_box_without_reflow()?;
-                let visible = compute_the_intersection(
-                    cx, frame.upcast::<Element>(), &root, viewport, bounds, None,
+                let node = frame.upcast::<Node>();
+                let window = document.window();
+                let bounds = window.box_area_query_without_reflow(node, BoxAreaType::Content, true)?;
+                let transform = window.content_transform_after_reflow(node)?;
+                let parent_clip = compute_the_intersection(
+                    frame.upcast::<Element>(), &root, viewport, viewport, None,
                 )?;
-                let offset = visible.origin - bounds.origin;
-                Some([offset.x.0, offset.y.0, visible.size.width.0, visible.size.height.0])
+                let visible = clip_frame(Rect::from_size(bounds.size), transform, parent_clip)?;
+                Some([visible.origin.x.0, visible.origin.y.0, visible.size.width.0, visible.size.height.0])
             });
             frame.publish_embedding_clip(clip);
         }
@@ -624,7 +675,6 @@ impl IntersectionObserver {
     /// <https://www.w3.org/TR/intersection-observer/>
     fn maybe_compute_intersection_output(
         &self,
-        cx: &mut JSContext,
         target: &Element,
         maybe_root_bounds: Option<Rect<Au, CSSPixel>>,
     ) -> IntersectionObservationOutput {
@@ -678,7 +728,6 @@ impl IntersectionObserver {
         // > Let intersectionRect be the result of running the compute the intersection algorithm on
         // > target and observer’s intersection root.
         let maybe_intersection_rect = compute_the_intersection(
-            cx,
             target,
             &root_intersection,
             root_bounds,
@@ -802,7 +851,7 @@ impl IntersectionObserver {
                 root_document.origin().same_origin_domain(&target_document.origin())
             });
             let intersection_output = if same_origin_domain {
-                self.maybe_compute_intersection_output(cx, target, root_bounds)
+                self.maybe_compute_intersection_output(target, root_bounds)
             } else {
                 let target_document = target.owner_document();
                 let bounds = target.upcast::<Node>().border_box_without_reflow();
@@ -810,7 +859,7 @@ impl IntersectionObserver {
                 // Never include either observer margin in a remote clip.
                 let visible = match (bounds, viewport) {
                     (Some(rect), Some(clip)) if self.root.is_none() => compute_the_intersection(
-                        cx, target, &ElementOrDocument::Document(target_document), clip, rect, None,
+                        target, &ElementOrDocument::Document(target_document), clip, rect, None,
                     ),
                     _ => None,
                 };
@@ -1064,7 +1113,6 @@ fn intersect_rectangle(
 /// space of the target's owning [`Document`]. Additionally, we assume that both the target and the root is connected.
 /// <https://w3c.github.io/IntersectionObserver/#compute-the-intersection>
 fn compute_the_intersection(
-    cx: &mut JSContext,
     target: &Element,
     root: &ElementOrDocument,
     root_bounds: Rect<Au, CSSPixel>,
@@ -1083,10 +1131,9 @@ fn compute_the_intersection(
         None => ElementOrDocument::Document(target.owner_document()),
     };
 
-    // Total offsets gained from traversing through multiple navigables. We use this to map the coordinate space.
-    // TODO: We should store the product sum of transformation matrices instead. But this should be enough to handle
-    // scrolling, simple translation, and offset from containing block.
-    let mut total_inter_document_offset = Vector2D::zero();
+    // Keep each target in its local plane until the containing document's
+    // complete clip is known, then apply the clips from the outside in.
+    let mut frames = Vec::new();
 
     // > 3. While container is not root:
     while container != *root {
@@ -1102,21 +1149,39 @@ fn compute_the_intersection(
                         containing_document.window().viewport_details().size,
                     ));
 
+                    // Same-origin frame viewports are scrollports too. The
+                    // remote path passes no margin to preserve origin isolation.
+                    let viewport_rect = if let Some(margin) = scroll_margin {
+                        viewport_rect.outer_rect(IntersectionObserver::resolve_percentages_with_basis(
+                            margin, viewport_rect,
+                        ))
+                    } else {
+                        viewport_rect
+                    };
                     intersection_rect = intersect_rectangle(&intersection_rect, &viewport_rect)?;
 
-                    let current_offset = frame_container
-                        .upcast::<Node>()
-                        .padding_box(cx)?
-                        .origin
-                        .to_vector();
-                    intersection_rect.origin += current_offset;
-                    total_inter_document_offset += current_offset;
-
+                    let parent = frame_container.owner_document();
+                    let window = parent.window();
+                    let transform = window.content_transform_after_reflow(frame_container.upcast())?;
+                    frames.push((intersection_rect, transform));
+                    intersection_rect = if matches!(root, ElementOrDocument::Document(doc) if *doc == parent) {
+                        root_bounds
+                    } else {
+                        let viewport = f32_rect_to_au_rect(Rect::from_size(window.viewport_details().size));
+                        if let Some(margin) = scroll_margin {
+                            viewport.outer_rect(IntersectionObserver::resolve_percentages_with_basis(
+                                margin, viewport,
+                            ))
+                        } else {
+                            viewport
+                        }
+                    };
                     frame_container
                 } else {
-                    // TODO: Theoritically, this shouldn't be reachable as we have ensured that the root is reachable
-                    // in the previous steps. But we are still unable to iterate through cross-origin ancestor iframes,
-                    // and we will need to stop the iteration for that case.
+                    // A same-origin grandchild may have a remote intermediate
+                    // parent. Its embedding clip already incorporates that parent.
+                    let clip = IntersectionObserver::child_viewport(containing_document)?;
+                    intersection_rect = intersect_rectangle(&intersection_rect, &clip)?;
                     break;
                 }
             },
@@ -1132,27 +1197,17 @@ fn compute_the_intersection(
         // >      to the container’s clip rect as described in apply scroll margin to a scrollport.
         // > 3.4. If container has a content clip or a css clip-path property, update intersectionRect
         // >      by applying container’s clip.
-        // TODO(#35767): handle `overflow: clip` and resolve clipping for x-axis and y-axis independently.
-        // Additionally, handle css `clip-path` as well.
-        if IntersectionObserver::has_content_clip(&containing_element) &&
-            let Some(container_padding_box) = containing_element
-                .upcast::<Node>()
-                .padding_box_without_reflow()
+        // TODO(#35767): handle css `clip-path` as well.
+        // The child viewport has already been clipped, including its
+        // scroll margin. Clipping it again to the frame would undo that margin.
+        if !matches!(container, ElementOrDocument::Document(_)) &&
+            let Some(clip) = IntersectionObserver::ancestor_clip(
+                &containing_element,
+                intersection_rect,
+                scroll_margin,
+            )
         {
-            let container_padding_box =
-                if let Some(scroll_margin) = scroll_margin &&
-                    containing_element.establishes_scroll_container_without_reflow()
-                {
-                    let margin = IntersectionObserver::resolve_percentages_with_basis(
-                        scroll_margin,
-                        container_padding_box,
-                    );
-                    container_padding_box.outer_rect(margin)
-                } else {
-                    container_padding_box
-                };
-
-            intersection_rect = intersect_rectangle(&intersection_rect, &container_padding_box)?;
+            intersection_rect = intersect_rectangle(&intersection_rect, &clip)?;
         }
 
         // > 3.5. If container is the root element of a browsing context, update container to be the
@@ -1170,19 +1225,14 @@ fn compute_the_intersection(
         };
     }
 
-    // Step 4
-    // > Map intersectionRect to the coordinate space of root.
-    // TODO(#35767): we don't map the coordinate space per each iteration yet, instead all the rectangles are
-    // in the viewport coordinate space.
-
-    // Step 5
-    // > Update intersectionRect by intersecting it with the root intersection rectangle.
-    intersection_rect = intersect_rectangle(&intersection_rect, &root_bounds)?;
-
-    // Step 6
-    // > Map intersectionRect to the coordinate space of the viewport of the document containing target.
-    // Offset the intersectionRect back to the coordinate space of target's document.
-    intersection_rect.origin -= total_inter_document_offset;
+    // Only intersect the root in its own coordinate system. For a remote
+    // ancestor we have already applied the clip supplied in child coordinates.
+    if container == *root {
+        intersection_rect = intersect_rectangle(&intersection_rect, &root_bounds)?;
+    }
+    for (local, transform) in frames.into_iter().rev() {
+        intersection_rect = clip_frame(local, transform, intersection_rect)?;
+    }
 
     // Step 7
     // > Return intersectionRect.
