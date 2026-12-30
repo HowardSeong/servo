@@ -1449,19 +1449,27 @@ impl LayoutStyle<'_> {
     pub(crate) fn padding(
         &self,
         containing_block_writing_mode: WritingMode,
-    ) -> LogicalSides<LengthPercentage> {
+    ) -> LogicalSides<&LengthPercentage> {
         if matches!(self, Self::Table(table) if table.collapses_borders()) {
             // https://drafts.csswg.org/css-tables/#collapsed-style-overrides
             // > The padding of the table-root is ignored (as if it was set to 0px).
-            return LogicalSides::zero();
+            static ZERO: LazyLock<LengthPercentage> = LazyLock::new(LengthPercentage::zero);
+            return LogicalSides {
+                inline_start: &ZERO,
+                inline_end: &ZERO,
+                block_start: &ZERO,
+                block_end: &ZERO,
+            };
         }
-        let padding = self.style().get_padding().clone();
+        // Axis conversion and percentage resolution only read these values.
+        // Borrow even calc() expressions instead of cloning their backing data.
+        let padding = self.style().get_padding();
         LogicalSides::from_physical(
             &PhysicalSides::new(
-                padding.padding_top.0,
-                padding.padding_right.0,
-                padding.padding_bottom.0,
-                padding.padding_left.0,
+                &padding.padding_top.0,
+                &padding.padding_right.0,
+                &padding.padding_bottom.0,
+                &padding.padding_left.0,
             ),
             containing_block_writing_mode,
         )
