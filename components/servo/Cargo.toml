@@ -16,6 +16,8 @@ path = "lib.rs"
 crate-type = ["rlib"]
 
 [features]
+# Optional XML name and parent-dependent structural selector rules.
+legacy-dom = ["script/legacy-dom"]
 # Note: Servoshell does not use the default features of servo, so you also
 # need to add feature-groups that should be default to ports/servoshell/Cargo.toml
 default = ["aws-lc-rs", "bundled", "clipboard", "default_tooling", "js_jit", "multiprocess"]

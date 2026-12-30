@@ -863,6 +863,11 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
         }
     }
 
+    #[cfg(feature = "legacy-dom")]
+    fn ignores_nth_child_selectors(&self) -> bool {
+        self.parent_element().is_none()
+    }
+
     fn is_root(&self) -> bool {
         self.element.is_root()
     }

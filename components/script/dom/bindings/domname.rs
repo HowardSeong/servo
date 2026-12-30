@@ -43,8 +43,45 @@ pub(crate) fn is_valid_attribute_local_name(name: &str) -> bool {
     })
 }
 
+/// XML 1.0 Fifth Edition, production [4] NameStartChar.
+#[cfg(feature = "legacy-dom")]
+fn xml_start(c: char) -> bool {
+    matches!(c, ':' | '_' | 'A'..='Z' | 'a'..='z' |
+        '\u{C0}'..='\u{D6}' | '\u{D8}'..='\u{F6}' | '\u{F8}'..='\u{2FF}' |
+        '\u{370}'..='\u{37D}' | '\u{37F}'..='\u{1FFF}' | '\u{200C}'..='\u{200D}' |
+        '\u{2070}'..='\u{218F}' | '\u{2C00}'..='\u{2FEF}' | '\u{3001}'..='\u{D7FF}' |
+        '\u{F900}'..='\u{FDCF}' | '\u{FDF0}'..='\u{FFFD}' | '\u{10000}'..='\u{EFFFF}')
+}
+
+#[cfg(feature = "legacy-dom")]
+fn xml_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(xml_start) &&
+        chars.all(|c| xml_start(c) || matches!(c, '-' | '.' | '0'..='9' |
+            '\u{B7}' | '\u{300}'..='\u{36F}' | '\u{203F}'..='\u{2040}'))
+}
+
+/// Distinguish XML Name violations from malformed namespace-qualified names.
+#[cfg(feature = "legacy-dom")]
+pub(crate) fn validate_xml_qname(name: &str) -> Fallible<()> {
+    if !xml_name(name) {
+        return Err(Error::InvalidCharacter(Some("Invalid XML name".into())));
+    }
+    if let Some((prefix, local)) = name.split_once(':') &&
+        (prefix.is_empty() || !xml_name(local) || local.contains(':'))
+    {
+        return Err(Error::Namespace(Some("Malformed qualified XML name".into())));
+    }
+    Ok(())
+}
+
 /// <https://dom.spec.whatwg.org/#valid-element-local-name>
 pub(crate) fn is_valid_element_local_name(name: &str) -> bool {
+    #[cfg(feature = "legacy-dom")]
+    if !xml_name(name) {
+        return false;
+    }
+
     // Step 1. If name’s length is 0, then return false.
     if name.is_empty() {
         return false;
@@ -139,6 +176,8 @@ pub(crate) fn validate_and_extract(
     context: Context,
 ) -> Fallible<(Namespace, Option<Prefix>, LocalName)> {
     let qualified_name = String::from(&*qualified_name.str());
+    #[cfg(feature = "legacy-dom")]
+    validate_xml_qname(&qualified_name)?;
 
     // Step 1. If namespace is the empty string, then set it to null.
     let namespace = namespace_from_domstring(namespace);

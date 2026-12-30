@@ -66,6 +66,8 @@ impl DOMImplementationMethods<crate::DomTypeHolder> for DOMImplementation {
     ) -> Fallible<DomRoot<DocumentType>> {
         // Step 1. If name is not a valid doctype name, then throw an
         //      "InvalidCharacterError" DOMException.
+        #[cfg(feature = "legacy-dom")]
+        crate::dom::bindings::domname::validate_xml_qname(&qualified_name.str())?;
         if !is_valid_doctype_name(&qualified_name) {
             return Err(Error::InvalidCharacter(Some(
                 "Doctype name contains ASCII whitespace".into(),
