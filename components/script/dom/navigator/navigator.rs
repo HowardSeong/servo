@@ -147,8 +147,15 @@ pub(crate) struct Navigator {
 }
 
 impl Navigator {
-    pub(crate) fn controller_id(&self) -> Option<servo_base::id::ServiceWorkerId> {
-        self.service_worker.get()?.controller_id()
+    pub(crate) fn service_worker_client_id(&self) -> Option<uuid::Uuid> {
+        Some(self.service_worker.get()?.client_id())
+    }
+
+    pub(crate) fn controlled_client(
+        &self,
+    ) -> Option<(servo_base::id::ServiceWorkerId, uuid::Uuid)> {
+        let container = self.service_worker.get()?;
+        Some((container.controller_id()?, container.client_id()))
     }
 
     pub(crate) fn release_locks(&self) {

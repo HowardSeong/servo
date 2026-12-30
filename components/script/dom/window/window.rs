@@ -1079,6 +1079,10 @@ impl Window {
     }
 
     /// Part of <https://fetch.spec.whatwg.org/#populate-request-from-client>
+    pub(crate) fn service_worker_client_id(&self) -> Option<uuid::Uuid> {
+        self.navigator.get()?.service_worker_client_id()
+    }
+
     pub(crate) fn request_client(&self, no_gc: Option<&NoGC>) -> RequestClient {
         // Step 1.2.2. If global is a Window object and global’s navigable is not null,
         // then set request’s traversable for user prompts to global’s navigable’s traversable navigable.
@@ -1114,7 +1118,7 @@ impl Window {
             service_worker: self
                 .navigator
                 .get()
-                .and_then(|navigator| navigator.controller_id()),
+                .and_then(|navigator| navigator.controlled_client()),
             preloaded_resources,
             policy_container,
             origin: Origin::Origin(origin.immutable().clone()),

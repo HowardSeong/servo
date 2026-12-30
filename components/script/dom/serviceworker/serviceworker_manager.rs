@@ -398,6 +398,7 @@ impl ServiceWorkerManager {
                         return None;
                     }
                     Some(net_traits::ServiceWorkerController {
+                        reserved_client: Some(uuid::Uuid::new_v4()),
                         id: worker.id,
                         scope_url,
                         script_url: worker.script_url.clone(),
@@ -495,6 +496,7 @@ impl ServiceWorkerManager {
                 };
                 let claim = servo_constellation_traits::ServiceWorkerClaim {
                     controller: net_traits::ServiceWorkerController {
+                        reserved_client: None,
                         id,
                         scope_url: scope.clone(),
                         script_url: worker.script_url.clone(),

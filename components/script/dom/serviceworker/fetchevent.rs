@@ -107,6 +107,8 @@ impl Callback for FetchFulfilled {
 pub(crate) struct FetchEvent {
     event: ExtendableEvent,
     request: Dom<Request>,
+    client_id: DOMString,
+    resulting_client_id: DOMString,
     response: DomRefCell<Option<TracedPromise>>,
 }
 
@@ -115,12 +117,16 @@ impl FetchEvent {
         cx: &mut JSContext,
         worker: &ServiceWorkerGlobalScope,
         proto: Option<HandleObject>,
+        client_id: DOMString,
+        resulting_client_id: DOMString,
         request: &Request,
     ) -> DomRoot<Self> {
         reflect_dom_object_with_proto(
             cx,
             Box::new(Self {
                 event: ExtendableEvent::new_inherited(),
+                client_id,
+                resulting_client_id,
                 request: Dom::from_ref(request),
                 response: DomRefCell::new(None),
             }),
@@ -143,7 +149,16 @@ impl FetchEvent {
             let _ = message.response_chan.send(Err(()));
             return;
         }
-        let event = Self::new(cx, worker, None, &request);
+        let (client, resulting) = match message.client {
+            net_traits::ServiceWorkerFetchClient::Existing(id) => {
+                (id.to_string().into(), DOMString::new())
+            },
+            net_traits::ServiceWorkerFetchClient::Navigation { previous, reserved } => (
+                previous.map(|id| id.to_string().into()).unwrap_or_default(),
+                reserved.to_string().into(),
+            ),
+        };
+        let event = Self::new(cx, worker, None, client, resulting, &request);
         let base = event.upcast::<Event>();
         base.init_event(Atom::from("fetch"), false, true);
         let fallback = base.fire(cx, worker.upcast());
@@ -175,7 +190,14 @@ impl FetchEventMethods<crate::DomTypeHolder> for FetchEvent {
         type_: DOMString,
         init: &FetchEventInit,
     ) -> DomRoot<Self> {
-        let event = Self::new(cx, worker, proto, &init.request);
+        let event = Self::new(
+            cx,
+            worker,
+            proto,
+            init.clientId.clone(),
+            init.resultingClientId.clone(),
+            &init.request,
+        );
         event.upcast::<Event>().init_event(
             Atom::from(type_),
             init.parent.parent.bubbles,
@@ -185,6 +207,12 @@ impl FetchEventMethods<crate::DomTypeHolder> for FetchEvent {
     }
     fn IsTrusted(&self) -> bool {
         self.event.IsTrusted()
+    }
+    fn ClientId(&self) -> DOMString {
+        self.client_id.clone()
+    }
+    fn ResultingClientId(&self) -> DOMString {
+        self.resulting_client_id.clone()
     }
     fn Request(&self) -> DomRoot<Request> {
         self.request.as_rooted()

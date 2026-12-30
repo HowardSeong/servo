@@ -7,9 +7,13 @@
 interface FetchEvent : ExtendableEvent {
   constructor(DOMString type, FetchEventInit eventInitDict);
   [SameObject] readonly attribute Request request;
+  readonly attribute DOMString clientId;
+  readonly attribute DOMString resultingClientId;
   [Throws] undefined respondWith(Promise<Response> r);
 };
 
 dictionary FetchEventInit : ExtendableEventInit {
   required Request request;
+  DOMString clientId = "";
+  DOMString resultingClientId = "";
 };

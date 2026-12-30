@@ -251,7 +251,7 @@ pub type PreloadedResources = FxHashMap<PreloadKey, PreloadId>;
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct RequestClient {
     /// Control belongs to the requesting document, not the resource URL.
-    pub service_worker: Option<servo_base::id::ServiceWorkerId>,
+    pub service_worker: Option<(servo_base::id::ServiceWorkerId, Uuid)>,
     /// <https://html.spec.whatwg.org/multipage/#map-of-preloaded-resources>
     pub preloaded_resources: PreloadedResources,
     /// <https://html.spec.whatwg.org/multipage/#concept-settings-object-policy-container>
@@ -514,6 +514,8 @@ pub struct RequestBuilder {
     /// <https://fetch.spec.whatwg.org/#request-service-workers-mode>
     pub service_workers_mode: ServiceWorkersMode,
     pub client: Option<RequestClient>,
+    /// Active window replaced by this navigation. Its ID is scoped to its origin.
+    pub replaced_window: Option<(ImmutableOrigin, Uuid)>,
     /// <https://fetch.spec.whatwg.org/#concept-request-destination>
     pub destination: Destination,
     pub synchronous: bool,
@@ -606,6 +608,7 @@ impl RequestBuilder {
             user_activation: false,
             origin: Origin::Client,
             client: None,
+            replaced_window: None,
             policy_container: RequestPolicyContainer::default(),
             referrer,
             referrer_policy: ReferrerPolicy::EmptyString,
@@ -839,6 +842,7 @@ impl RequestBuilder {
         request.response_tainting = self.response_tainting;
         request.crash = self.crash;
         request.client = self.client;
+        request.replaced_window = self.replaced_window;
         request.user_activation = self.user_activation;
         request.policy_container = self.policy_container;
         request.is_internal_request = self.is_internal_request;
@@ -880,6 +884,8 @@ pub struct Request {
     pub history_navigation: bool,
     /// <https://fetch.spec.whatwg.org/#concept-request-client>
     pub client: Option<RequestClient>,
+    /// Active window replaced by this navigation. Its ID is scoped to its origin.
+    pub replaced_window: Option<(ImmutableOrigin, Uuid)>,
     /// <https://fetch.spec.whatwg.org/#concept-request-window>
     pub traversable_for_user_prompts: TraversableForUserPrompts,
     pub target_webview_id: Option<WebViewId>,
@@ -957,6 +963,7 @@ impl Request {
             reload_navigation: false,
             history_navigation: false,
             client: None,
+            replaced_window: None,
             traversable_for_user_prompts: TraversableForUserPrompts::Client,
             keep_alive: false,
             service_workers_mode: ServiceWorkersMode::All,

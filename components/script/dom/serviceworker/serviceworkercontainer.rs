@@ -46,7 +46,8 @@ use crate::dom::{RootedPromise, TracedPromise};
 #[dom_struct]
 pub(crate) struct ServiceWorkerContainer {
     eventtarget: EventTarget,
-    client_id: String,
+    #[no_trace]
+    client_id: std::cell::Cell<uuid::Uuid>,
     controller: MutNullableDom<ServiceWorker>,
     ready: DomRefCell<Option<TracedPromise>>,
 
@@ -70,14 +71,25 @@ impl ServiceWorkerContainer {
             .fire_event(cx, stylo_atoms::Atom::from("controllerchange"));
     }
 
-    pub(crate) fn set_initial_controller(&self, worker: &ServiceWorker) {
+    pub(crate) fn client_id(&self) -> uuid::Uuid {
+        self.client_id.get()
+    }
+
+    pub(crate) fn set_initial_controller(
+        &self,
+        worker: &ServiceWorker,
+        reserved_client: Option<uuid::Uuid>,
+    ) {
+        if let Some(id) = reserved_client {
+            self.client_id.set(id);
+        }
         self.controller.set(Some(worker));
     }
 
     fn new_inherited() -> ServiceWorkerContainer {
         ServiceWorkerContainer {
             eventtarget: EventTarget::new_inherited(),
-            client_id: uuid::Uuid::new_v4().to_string(),
+            client_id: std::cell::Cell::new(uuid::Uuid::new_v4()),
             controller: Default::default(),
             ready: Default::default(),
             pending_algorithm_results: Default::default(),
@@ -340,7 +352,7 @@ impl ServiceWorkerContainer {
             };
         servo_constellation_traits::ServiceWorkerClient {
             url: global.creation_url(),
-            id: self.client_id.clone(),
+            id: self.client_id.get().to_string(),
             frame,
             focused,
             visible,

@@ -3922,7 +3922,7 @@ impl ScriptThread {
                 window
                     .Navigator(cx)
                     .ServiceWorker(cx)
-                    .set_initial_controller(&worker);
+                    .set_initial_controller(&worker, controller.reserved_client);
             }
         }
 
@@ -4346,7 +4346,16 @@ impl ScriptThread {
             .borrow_mut()
             .push((incomplete.pipeline_id, context));
 
-        let request_builder = incomplete.request_builder();
+        let mut request_builder = incomplete.request_builder();
+        request_builder.replaced_window = self
+            .window_proxies
+            .find_window_proxy(incomplete.browsing_context_id)
+            .and_then(|proxy| proxy.document())
+            .filter(|document| document.is_fully_active())
+            .and_then(|document| {
+                let id = document.window().service_worker_client_id()?;
+                Some((document.origin().immutable().clone(), id))
+            });
         incomplete.controller = FetchController::new(
             request_builder.id,
             false,

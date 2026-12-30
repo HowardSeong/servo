@@ -113,6 +113,8 @@ impl CustomResponse {
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct ServiceWorkerController {
+    /// A new navigation reserves an identity. Claiming a live window preserves its ID.
+    pub reserved_client: Option<Uuid>,
     pub id: ServiceWorkerId,
     pub scope_url: ServoUrl,
     pub script_url: ServoUrl,
@@ -127,9 +129,19 @@ pub enum CustomResponseMediator {
     Fetch(CustomResponseRequest),
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub enum ServiceWorkerFetchClient {
+    Existing(Uuid),
+    Navigation {
+        previous: Option<Uuid>,
+        reserved: Uuid,
+    },
+}
+
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct CustomResponseRequest {
     pub response_chan: GenericCallback<Result<Option<CustomResponse>, ()>>,
+    pub client: ServiceWorkerFetchClient,
     pub controller: ServiceWorkerId,
     pub body: Option<servo_base::generic_channel::GenericSharedMemory>,
     pub request: Box<RequestBuilder>,
