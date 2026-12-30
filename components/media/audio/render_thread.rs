@@ -442,7 +442,10 @@ impl AudioRenderThread {
             // push into the audio sink the result of processing a
             // render quantum.
             let data = self.process();
-            if self.sink.push_data(data).is_ok() {
+            let skip_output = startup
+                .as_mut()
+                .is_some_and(|clock| clock.skip_leading_silence(&data, full));
+            if skip_output || self.sink.push_data(data).is_ok() {
                 // increment current frame by the render quantum size.
                 self.current_frame += FRAMES_PER_BLOCK;
                 rendered_frames.store(self.current_frame.0, Ordering::Relaxed);
