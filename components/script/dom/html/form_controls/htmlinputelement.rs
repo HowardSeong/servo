@@ -1116,7 +1116,11 @@ impl HTMLInputElement {
                     // unselecting any selected text and resetting the selection direction to "none".
                     let is_different = old_value != value;
                     let mut text_input = self.text_input.safe_borrow_mut(cx.no_gc());
-                    text_input.set_content(value);
+                    if changed_by_user {
+                        text_input.set_content(value);
+                    } else {
+                        text_input.set_value_from_script(value);
+                    }
                     if is_different {
                         text_input.clear_selection_to_end();
                     }

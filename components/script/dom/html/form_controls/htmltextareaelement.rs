@@ -513,7 +513,7 @@ impl HTMLTextAreaElementMethods<crate::DomTypeHolder> for HTMLTextAreaElement {
         // Step 2:  Set this element's raw value to the new value.
         self.text_input
             .safe_borrow_mut(cx.no_gc())
-            .set_content(value);
+            .set_value_from_script(value);
 
         // Step 3: Set this element's dirty value flag to true.
         self.value_dirty.set(true);

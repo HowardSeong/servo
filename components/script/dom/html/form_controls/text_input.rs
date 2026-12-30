@@ -841,6 +841,15 @@ impl<T: ClipboardProvider> TextInput<T> {
         self.interrupted_composition.take()
     }
 
+    /// Controlled form fields can write the current value back during an input event.
+    /// Retain the marked range so the next preedit replaces it instead of appending.
+    pub(crate) fn set_value_from_script(&mut self, value: DOMString) {
+        if self.has_active_composition() && self.get_content() == value {
+            return;
+        }
+        self.set_content(value);
+    }
+
     /// Set the current contents of the text input. If this is control supports multiple lines,
     /// any \n encountered will be stripped and force a new logical line.
     ///
