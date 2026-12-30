@@ -1234,11 +1234,12 @@ impl TaffyContainer {
                 min_content: Au::from_f32_px(min_content_output.size.width) - pb_sums.inline,
             },
 
-            // TODO: determine this accurately
-            //
-            // "true" is a safe default as it will prevent Servo from performing optimizations based
-            // on the assumption that the node's size does not depend on block constraints.
-            depends_on_block_constraints: true,
+            // Standalone intrinsic passes use no parent or known dimensions.
+            // Neither pass reads the caller's block constraint. Grid track
+            // sizing can ask twice with different heights on every reflow,
+            // evicting the same min/max pair from LayoutBoxBase otherwise.
+            // Inherited tracks and the final fragment layout remain separate.
+            depends_on_block_constraints: subgrid.is_some(),
         }
     }
 }
