@@ -11,7 +11,6 @@ use js::rust::{HandleObject, MutableHandleValue};
 use net_traits::image_cache::Image;
 use script_bindings::cell::DomRefCell;
 use script_bindings::domstring::TracedDOMString;
-use script_bindings::match_domstring_ascii;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 
 use crate::dom::bindings::codegen::Bindings::DataTransferBinding::DataTransferMethods;
@@ -24,7 +23,7 @@ use crate::dom::element::Element;
 use crate::dom::filelist::FileList;
 use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::window::Window;
-use crate::drag::drag_data_store::{DragDataStore, Mode};
+use crate::drag::drag_data_store::{DragDataStore, Mode, normalize_format};
 
 const VALID_DROP_EFFECTS: [&str; 4] = ["none", "copy", "link", "move"];
 const VALID_EFFECTS_ALLOWED: [&str; 9] = [
@@ -172,7 +171,7 @@ impl DataTransferMethods<crate::DomTypeHolder> for DataTransfer {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-datatransfer-getdata>
-    fn GetData(&self, mut format: DOMString) -> DOMString {
+    fn GetData(&self, format: DOMString) -> DOMString {
         // Step 1 If the DataTransfer object is not associated with a drag data store, then return the empty string.
         let option = self.data_store.borrow();
         let data_store = match option.as_ref() {
@@ -185,25 +184,8 @@ impl DataTransferMethods<crate::DomTypeHolder> for DataTransfer {
             return DOMString::new();
         }
 
-        // Step 3 Let format be the first argument, converted to ASCII lowercase.
-        format.strip_leading_and_trailing_ascii_whitespace();
-        format.make_ascii_lowercase();
-        // Step 4 Let convert-to-URL be false.
-        let mut convert_to_url = false;
-
-        let type_override = match_domstring_ascii!(format,
-            // Step 5 If format equals "text", change it to "text/plain".
-            "text" => Some(DOMString::from_static("text/plain")),
-            // Step 6 If format equals "url", change it to "text/uri-list" and set convert-to-URL to true.
-            "url" => {
-                convert_to_url = true;
-                Some(DOMString::from_static("text/uri-list"))
-            },
-            _ => None,
-        );
-        // Clone outside of `match_domstring_ascii!` to avoid "RefCell already borrowed" panic
-        let type_ = type_override.unwrap_or_else(|| format.clone());
-
+        // Steps 3–6.
+        let (type_, convert_to_url) = normalize_format(format);
         let data = data_store.find_matching_text(&type_);
 
         // Step 8

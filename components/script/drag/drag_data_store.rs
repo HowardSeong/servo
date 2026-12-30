@@ -191,7 +191,7 @@ impl DragDataStore {
 
     pub(crate) fn set_data(&mut self, format: DOMString, data: DOMString) {
         // Step 3-4
-        let type_ = normalize_mime(format);
+        let (type_, _) = normalize_format(format);
 
         // Step 5 Remove the item in the drag data store item list whose kind is text
         // and whose type string is equal to format, if there is one.
@@ -209,7 +209,7 @@ impl DragDataStore {
 
         if let Some(format) = format {
             // Step 4-5
-            let type_ = normalize_mime(format);
+            let (type_, _) = normalize_format(format);
 
             // Step 6 Remove the item in the item list whose kind is text and whose type is format.
             self.item_list.retain(|_, item| {
@@ -282,15 +282,17 @@ impl DragDataStore {
     }
 }
 
-fn normalize_mime(mut format: DOMString) -> DOMString {
-    // Convert format to ASCII lowercase.
+/// Normalize the DataTransfer string API's aliases. Only the URL shorthand
+/// requests conversion of the stored URI list to its first URL.
+pub(crate) fn normalize_format(mut format: DOMString) -> (DOMString, bool) {
+    format.strip_leading_and_trailing_ascii_whitespace();
     format.make_ascii_lowercase();
 
-    match &*format.str() {
-        // If format equals "text", change it to "text/plain".
-        "text" => DOMString::from_static("text/plain"),
-        // If format equals "url", change it to "text/uri-list".
-        "url" => DOMString::from_static("text/uri-list"),
-        s => DOMString::from(s),
+    if format == "text" || format.starts_with_str("text/plain;") {
+        (DOMString::from_static("text/plain"), false)
+    } else if format == "url" {
+        (DOMString::from_static("text/uri-list"), true)
+    } else {
+        (format, false)
     }
 }
