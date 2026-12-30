@@ -362,6 +362,15 @@ impl<T: Copy> LogicalSides<T> {
 
 impl LogicalSides<&LengthPercentage> {
     pub fn percentages_relative_to(&self, basis: Au) -> LogicalSides<Au> {
+        // Absolute zero and 0% resolve to zero for every containing block.
+        // Keep calc expressions on the normal resolution path.
+        if self.inline_start.is_zero() &&
+            self.inline_end.is_zero() &&
+            self.block_start.is_zero() &&
+            self.block_end.is_zero()
+        {
+            return LogicalSides::zero();
+        }
         self.map(|value| value.to_used_value(basis))
     }
 }
