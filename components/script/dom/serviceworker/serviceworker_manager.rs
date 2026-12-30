@@ -27,7 +27,6 @@ use servo_constellation_traits::{
 };
 use servo_url::{ImmutableOrigin, ServoUrl};
 
-use crate::dom::abstractworker::{MessageData, WorkerScriptMsg};
 use crate::dom::serviceworkerglobalscope::{
     ServiceWorkerControlMsg, ServiceWorkerGlobalScope, ServiceWorkerScriptMsg,
 };
@@ -69,18 +68,9 @@ impl ServiceWorker {
 
     /// Forward a DOM message to the running service worker scope.
     fn forward_dom_message(&self, msg: DOMMessage) {
-        let DOMMessage {
-            origin,
-            data,
-            pipeline_id,
-        } = msg;
-        let _ = self.sender.send(ServiceWorkerScriptMsg::CommonWorker(
-            WorkerScriptMsg::DOMMessage(MessageData {
-                origin,
-                pipeline_id,
-                data: Box::new(data),
-            }),
-        ));
+        let _ = self
+            .sender
+            .send(ServiceWorkerScriptMsg::ClientMessage(Box::new(msg)));
     }
 
     /// Send a message to the running service worker scope.
@@ -155,15 +145,21 @@ struct ServiceWorkerRegistration {
     context: Option<ThreadSafeJSContext>,
     /// The closing flag for the worker.
     closing: Option<Arc<AtomicBool>>,
-    /// <https://w3c.github.io/ServiceWorker/#serviceworkercontainer-service-worker-client>
-    /// The client of the container to which this registration belongs.
-    client: GenericCallback<ServiceWorkerAlgorithmResult>,
 }
 
 impl ServiceWorkerRegistration {
-    pub(crate) fn new(
-        client: GenericCallback<ServiceWorkerAlgorithmResult>,
-    ) -> ServiceWorkerRegistration {
+    fn worker_by_id(&self, id: ServiceWorkerId) -> Option<&ServiceWorker> {
+        [
+            self.active_worker.as_ref(),
+            self.waiting_worker.as_ref(),
+            self.installing_worker.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|worker| worker.id == id)
+    }
+
+    pub(crate) fn new() -> ServiceWorkerRegistration {
         ServiceWorkerRegistration {
             id: ServiceWorkerRegistrationId::new(),
             active_worker: None,
@@ -173,7 +169,6 @@ impl ServiceWorkerRegistration {
             control_sender: None,
             context: None,
             closing: None,
-            client,
         }
     }
 
@@ -440,14 +435,11 @@ impl ServiceWorkerManager {
                 }
             },
             ServiceWorkerMsg::ForwardDOMMessage(msg, scope_url) => {
-                if let Some(registration) = self.registrations.get_mut(&scope_url) {
-                    if let Some(ref worker) = registration.active_worker {
-                        worker.forward_dom_message(msg);
-                    } else if let Some(ref worker) = registration.waiting_worker {
-                        worker.forward_dom_message(msg);
-                    } else if let Some(ref worker) = registration.installing_worker {
-                        worker.forward_dom_message(msg);
-                    }
+                if msg.origin == scope_url.origin()
+                    && let Some(registration) = self.registrations.get(&scope_url)
+                    && let Some(worker) = registration.worker_by_id(msg.target)
+                {
+                    worker.forward_dom_message(msg);
                 }
             },
             ServiceWorkerMsg::FinishInstall(worker_id) => {
@@ -470,6 +462,7 @@ impl ServiceWorkerManager {
                 }
             },
             ServiceWorkerMsg::ForwardWorkerMessage {
+                destination,
                 data,
                 url,
                 source,
@@ -479,18 +472,11 @@ impl ServiceWorkerManager {
                     warn!("No registration found for scope URL when forwarding message to worker.");
                     return true;
                 };
-                let script_url = if let Some(worker) = registration.active_worker.as_ref() {
-                    worker.script_url.clone()
-                } else if let Some(worker) = registration.waiting_worker.as_ref() {
-                    worker.script_url.clone()
-                } else if let Some(worker) = registration.installing_worker.as_ref() {
-                    worker.script_url.clone()
-                } else {
-                    warn!("No worker found for scope URL when forwarding message to worker.");
+                let Some(worker) = registration.worker_by_id(source) else {
                     return true;
                 };
-                if registration
-                    .client
+                let script_url = worker.script_url.clone();
+                if destination
                     .send(ServiceWorkerAlgorithmResult::MessageFromWorker {
                         message: data,
                         source,
@@ -800,7 +786,7 @@ impl ServiceWorkerManager {
         } else {
             // Step 6: Else
             // Step 6.1: Invoke Set Registration algorithm with job’s storage key, job’s scope url, and job’s update via cache mode.
-            let new_registration = ServiceWorkerRegistration::new(job.client.clone());
+            let new_registration = ServiceWorkerRegistration::new();
             self.registrations
                 .insert(job.scope_url.clone(), new_registration);
         }

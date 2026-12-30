@@ -124,10 +124,36 @@ impl ServiceWorker {
         // Step 7
         let data = structuredclone::write(cx, message, Some(transfer))?;
         let incumbent = GlobalScope::incumbent().expect("no incumbent global?");
-        let pipeline_id = incumbent.pipeline_id();
+        use crate::dom::bindings::codegen::Bindings::NavigatorBinding::NavigatorMethods;
+        use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+        use crate::dom::bindings::codegen::Bindings::WorkerGlobalScopeBinding::WorkerGlobalScopeMethods;
+        use crate::dom::bindings::codegen::Bindings::WorkerNavigatorBinding::WorkerNavigatorMethods;
+        use crate::dom::window::Window;
+        use crate::dom::workerglobalscope::WorkerGlobalScope;
+
+        use servo_constellation_traits::ServiceWorkerClientFrame;
+
+        let client = if let Some(window) = incumbent.downcast::<Window>() {
+            let frame = if !window.is_top_level() {
+                ServiceWorkerClientFrame::Nested
+            } else if window.window_proxy().has_opener() {
+                ServiceWorkerClientFrame::Auxiliary
+            } else {
+                ServiceWorkerClientFrame::TopLevel
+            };
+            window.Navigator(cx).ServiceWorker(cx).message_client(frame)
+        } else if let Some(worker) = incumbent.downcast::<WorkerGlobalScope>() {
+            worker
+                .Navigator(cx)
+                .ServiceWorker(cx)
+                .message_client(ServiceWorkerClientFrame::Worker)
+        } else {
+            return Err(Error::InvalidState(None));
+        };
         let msg_vec = DOMMessage {
             origin: incumbent.origin().immutable().clone(),
-            pipeline_id,
+            client,
+            target: self.worker_id,
             data,
         };
         let _ = self.global().script_to_constellation_chan().send(

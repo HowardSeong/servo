@@ -204,7 +204,7 @@ impl MessageEvent {
         scope: &GlobalScope,
         message: HandleValue,
         origin: Option<Cow<'_, str>>,
-        source: Option<&WindowProxy>,
+        source: Option<&WindowProxyOrMessagePortOrServiceWorker>,
         ports: Vec<DomRoot<MessagePort>>,
     ) {
         let messageevent = MessageEvent::new(
@@ -215,11 +215,7 @@ impl MessageEvent {
             false,
             message,
             origin.map(|origin| origin.into()).unwrap_or_default(),
-            source
-                .map(|source| {
-                    WindowProxyOrMessagePortOrServiceWorker::WindowProxy(DomRoot::from_ref(source))
-                })
-                .as_ref(),
+            source,
             DOMString::new(),
             ports,
         );

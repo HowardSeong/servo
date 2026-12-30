@@ -175,6 +175,7 @@ impl ExtendableMessageEvent {
         target: &EventTarget,
         scope: &GlobalScope,
         message: HandleValue,
+        origin: DOMString,
         source: Option<&ClientOrServiceWorkerOrMessagePort>,
         ports: Vec<DomRoot<MessagePort>>,
     ) {
@@ -185,7 +186,7 @@ impl ExtendableMessageEvent {
             false,
             false,
             message,
-            DOMString::new(),
+            origin,
             DOMString::new(),
             source,
             ports,
@@ -231,7 +232,7 @@ impl ExtendableMessageEventMethods<crate::DomTypeHolder> for ExtendableMessageEv
             init.origin.clone(),
             init.lastEventId.clone(),
             init.source.as_ref().and_then(Option::as_ref),
-            vec![],
+            init.ports.iter().map(Dom::as_rooted).collect(),
         );
         Ok(ev)
     }

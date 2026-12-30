@@ -24,7 +24,9 @@ use crate::dom::bindings::codegen::Bindings::ServiceWorkerContainerBinding::{
 };
 use crate::dom::bindings::codegen::Bindings::ServiceWorkerRegistrationBinding::ServiceWorkerUpdateViaCache;
 use crate::dom::bindings::codegen::Bindings::WorkerBinding::WorkerType;
-use crate::dom::bindings::codegen::UnionTypes::TrustedScriptURLOrUSVString;
+use crate::dom::bindings::codegen::UnionTypes::{
+    TrustedScriptURLOrUSVString, WindowProxyOrMessagePortOrServiceWorker,
+};
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
@@ -44,6 +46,7 @@ use crate::dom::{RootedPromise, TracedPromise};
 #[dom_struct]
 pub(crate) struct ServiceWorkerContainer {
     eventtarget: EventTarget,
+    client_id: String,
     controller: MutNullableDom<ServiceWorker>,
     ready: DomRefCell<Option<TracedPromise>>,
 
@@ -60,6 +63,7 @@ impl ServiceWorkerContainer {
     fn new_inherited() -> ServiceWorkerContainer {
         ServiceWorkerContainer {
             eventtarget: EventTarget::new_inherited(),
+            client_id: uuid::Uuid::new_v4().to_string(),
             controller: Default::default(),
             ready: Default::default(),
             pending_algorithm_results: Default::default(),
@@ -246,10 +250,15 @@ impl ServiceWorkerContainer {
                 // that represents contextObject’s relevant global object’s service worker in targetClient.
                 let global = self.global();
 
-                // Note: spec uses a MesssageEvent, so it's unclear what to do with source.
-                // Perhaps an ExtendableMessageEvent should be used instead.
-                // See https://github.com/w3c/ServiceWorker/issues/1823
-                let _source = global.get_serviceworker(cx, &script_url, &scope_url, source);
+                use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+                if origin != *global.origin().immutable()
+                    || global
+                        .downcast::<crate::dom::window::Window>()
+                        .is_some_and(|window| !window.Document().is_fully_active())
+                {
+                    return;
+                }
+                let worker = global.get_serviceworker(cx, &script_url, &scope_url, source);
 
                 // Step 4.5.4: Let messageClone be deserializeRecord.[[Deserialized]].
                 // Step 4.5.5: Let newPorts be a new frozen array consisting of all MessagePort objects
@@ -267,11 +276,13 @@ impl ServiceWorkerContainer {
                         &global,
                         message_val.handle(),
                         Some(origin.ascii_serialization()),
-                        None,
+                        Some(&WindowProxyOrMessagePortOrServiceWorker::ServiceWorker(
+                            worker,
+                        )),
                         ports,
                     );
                 } else {
-                    error!("Failed to deserialize message ports in message from service worker.");
+                    MessageEvent::dispatch_error(cx, self.upcast(), &global);
                 }
             },
         }
@@ -285,7 +296,23 @@ impl ServiceWorkerContainer {
         self.pending_algorithm_results
             .borrow_mut()
             .push_back(promise.to_traced());
-        if let Some(cb) = self.callback.borrow_mut().as_ref() {
+        self.result_callback()
+    }
+
+    pub(crate) fn message_client(
+        &self,
+        frame: servo_constellation_traits::ServiceWorkerClientFrame,
+    ) -> servo_constellation_traits::ServiceWorkerClient {
+        servo_constellation_traits::ServiceWorkerClient {
+            url: self.global().creation_url(),
+            id: self.client_id.clone(),
+            frame,
+            destination: self.result_callback(),
+        }
+    }
+
+    fn result_callback(&self) -> GenericCallback<ServiceWorkerAlgorithmResult> {
+        if let Some(cb) = self.callback.borrow().as_ref() {
             return cb.clone();
         }
 
@@ -307,7 +334,7 @@ impl ServiceWorkerContainer {
                     );
                 },
             };
-            task_source.queue(task!(set_request_result_to_database: move |cx| {
+            task_source.queue(task!(deliver_service_worker_result: move |cx| {
                 let container = response_listener.root();
                 container.handle_algorithm_result(cx, response)
             }));

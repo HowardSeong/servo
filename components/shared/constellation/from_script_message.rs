@@ -295,13 +295,29 @@ pub struct ScopeThings {
     pub webview_id: WebViewId,
 }
 
-/// Message that gets passed to service worker scope on postMessage
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub enum ServiceWorkerClientFrame {
+    TopLevel,
+    Auxiliary,
+    Nested,
+    Worker,
+}
+
+/// Reply route and client identity of the sending global, independent of
+/// the global that originally registered a service worker.
+#[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct ServiceWorkerClient {
+    pub id: String,
+    pub url: ServoUrl,
+    pub frame: ServiceWorkerClientFrame,
+    pub destination: GenericCallback<ServiceWorkerAlgorithmResult>,
+}
+
+#[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct DOMMessage {
-    /// The origin of the message
     pub origin: ImmutableOrigin,
-    pub pipeline_id: PipelineId,
-    /// The payload of the message
+    pub client: ServiceWorkerClient,
+    pub target: ServiceWorkerId,
     pub data: StructuredSerializedData,
 }
 
@@ -330,6 +346,7 @@ pub enum ServiceWorkerMsg {
     /// Message sent by constellation to forward to a running service worker
     ForwardDOMMessage(DOMMessage, ServoUrl),
     ForwardWorkerMessage {
+        destination: GenericCallback<ServiceWorkerAlgorithmResult>,
         data: StructuredSerializedData,
         url: ServoUrl,
         source: ServiceWorkerId,

@@ -474,6 +474,10 @@ impl WindowProxy {
         self.delaying_load_events_mode.set(false);
     }
 
+    pub(crate) fn has_opener(&self) -> bool {
+        self.opener.is_some() && !self.disowned.get()
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#disowned-its-opener>
     pub(crate) fn disown(&self) {
         self.disowned.set(true);

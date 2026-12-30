@@ -11,7 +11,7 @@ use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::root::DomRoot;
 use servo_base::generic_channel::GenericSender;
 use servo_base::id::ServiceWorkerId;
-use servo_constellation_traits::ServiceWorkerMsg;
+use servo_constellation_traits::{ServiceWorkerClient, ServiceWorkerClientFrame, ServiceWorkerMsg};
 use servo_url::ServoUrl;
 
 use crate::dom::bindings::codegen::Bindings::ClientBinding::{ClientMethods, FrameType};
@@ -32,10 +32,10 @@ pub(crate) struct Client {
     swmanager_sender: GenericSender<ServiceWorkerMsg>,
 
     #[no_trace]
-    url: ServoUrl,
+    scope_url: ServoUrl,
 
-    /// <https://w3c.github.io/ServiceWorker/#dfn-service-worker-client-frame-type>
-    frame_type: FrameType,
+    #[no_trace]
+    client: ServiceWorkerClient,
 
     #[no_trace]
     worker_id: ServiceWorkerId,
@@ -44,15 +44,15 @@ pub(crate) struct Client {
 impl Client {
     fn new_inherited(
         swmanager_sender: GenericSender<ServiceWorkerMsg>,
-        url: ServoUrl,
-        frame_type: FrameType,
+        scope_url: ServoUrl,
+        client: ServiceWorkerClient,
         worker_id: ServiceWorkerId,
     ) -> Client {
         Client {
             reflector_: Reflector::new(),
             swmanager_sender,
-            url,
-            frame_type,
+            scope_url,
+            client,
             worker_id,
         }
     }
@@ -61,16 +61,16 @@ impl Client {
         cx: &mut JSContext,
         global: &GlobalScope,
         swmanager_sender: GenericSender<ServiceWorkerMsg>,
-        url: ServoUrl,
-        frame_type: FrameType,
+        scope_url: ServoUrl,
+        client: ServiceWorkerClient,
         worker_id: ServiceWorkerId,
     ) -> DomRoot<Client> {
         reflect_dom_object(
             cx,
             Box::new(Client::new_inherited(
                 swmanager_sender,
-                url,
-                frame_type,
+                scope_url,
+                client,
                 worker_id,
             )),
             global,
@@ -99,7 +99,8 @@ impl Client {
             .send(ServiceWorkerMsg::ForwardWorkerMessage {
                 data,
                 source: self.worker_id,
-                url: self.url.clone(),
+                url: self.scope_url.clone(),
+                destination: self.client.destination.clone(),
                 origin: origin.immutable().clone(),
             })
             .map_err(|_| {
@@ -137,16 +138,21 @@ impl ClientMethods<crate::DomTypeHolder> for Client {
 
     /// <https://w3c.github.io/ServiceWorker/#client-url-attribute>
     fn Url(&self) -> USVString {
-        USVString(self.url.as_str().to_owned())
+        USVString(self.client.url.as_str().to_owned())
     }
 
     /// <https://w3c.github.io/ServiceWorker/#client-frametype>
     fn FrameType(&self) -> FrameType {
-        self.frame_type
+        match self.client.frame {
+            ServiceWorkerClientFrame::Nested => FrameType::Nested,
+            ServiceWorkerClientFrame::TopLevel => FrameType::Top_level,
+            ServiceWorkerClientFrame::Auxiliary => FrameType::Auxiliary,
+            ServiceWorkerClientFrame::Worker => FrameType::None,
+        }
     }
 
     /// <https://w3c.github.io/ServiceWorker/#client-id>
     fn Id(&self) -> DOMString {
-        format!("{}", self.worker_id).into()
+        self.client.id.clone().into()
     }
 }

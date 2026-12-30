@@ -136,6 +136,7 @@ use crate::dom::bindings::codegen::Bindings::WindowBinding::{
 };
 use crate::dom::bindings::codegen::UnionTypes::{
     RequestOrUSVString, TrustedScriptOrString, TrustedScriptOrStringOrFunction,
+    WindowProxyOrMessagePortOrServiceWorker,
 };
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::{Castable, ElementTypeId, HTMLElementTypeId, NodeTypeId};
@@ -4685,7 +4686,7 @@ impl Window {
                     this.upcast(),
                     message_clone.handle(),
                     Some(source_origin.ascii_serialization()),
-                    Some(&*source),
+                    Some(&WindowProxyOrMessagePortOrServiceWorker::WindowProxy(source)),
                     ports,
                 );
             } else {

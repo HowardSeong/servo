@@ -252,9 +252,7 @@ impl ScriptEventLoopSender {
                 ))
                 .map_err(|_| SendError(())),
             Self::ServiceWorker(sender) => sender
-                .send(ServiceWorkerScriptMsg::CommonWorker(
-                    WorkerScriptMsg::Common(message),
-                ))
+                .send(ServiceWorkerScriptMsg::CommonWorker(message))
                 .map_err(|_| SendError(())),
             Self::DedicatedWorker {
                 sender,

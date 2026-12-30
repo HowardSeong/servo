@@ -38,9 +38,7 @@ use servo_constellation_traits::{
 use servo_url::{MutableOrigin, ServoUrl};
 use style::thread_state::{self, ThreadState};
 
-use crate::dom::abstractworker::WorkerScriptMsg;
 use crate::dom::abstractworkerglobalscope::{WorkerEventLoopMethods, run_worker_event_loop};
-use crate::dom::bindings::codegen::Bindings::ClientBinding::FrameType;
 use crate::dom::bindings::codegen::Bindings::ServiceWorkerGlobalScopeBinding;
 use crate::dom::bindings::codegen::Bindings::ServiceWorkerGlobalScopeBinding::ServiceWorkerGlobalScopeMethods;
 use crate::dom::bindings::codegen::Bindings::WorkerBinding::WorkerType;
@@ -82,7 +80,8 @@ use crate::tasks::task_queue::{QueuedTask, QueuedTaskConversion, TaskQueue};
 #[derive(MallocSizeOf)]
 pub(crate) enum ServiceWorkerScriptMsg {
     /// Message common to all workers
-    CommonWorker(WorkerScriptMsg),
+    CommonWorker(CommonScriptMsg),
+    ClientMessage(Box<servo_constellation_traits::DOMMessage>),
     /// Message to request a custom response by the service worker
     Response(CustomResponseMediator),
     /// Wake-up call from the task queue.
@@ -104,7 +103,7 @@ impl QueuedTaskConversion for ServiceWorkerScriptMsg {
 
     fn into_queued_task(self) -> Option<QueuedTask> {
         let script_msg = match self {
-            ServiceWorkerScriptMsg::CommonWorker(WorkerScriptMsg::Common(script_msg)) => script_msg,
+            ServiceWorkerScriptMsg::CommonWorker(script_msg) => script_msg,
             _ => return None,
         };
         let (event_category, task, pipeline_id, task_source) = match script_msg {
@@ -129,7 +128,7 @@ impl QueuedTaskConversion for ServiceWorkerScriptMsg {
             queued_task.pipeline_id,
             queued_task.task_source,
         );
-        ServiceWorkerScriptMsg::CommonWorker(WorkerScriptMsg::Common(script_msg))
+        ServiceWorkerScriptMsg::CommonWorker(script_msg)
     }
 
     fn inactive_msg() -> Self {
@@ -601,7 +600,7 @@ impl ServiceWorkerGlobalScope {
 
     fn handle_script_event(&self, msg: ServiceWorkerScriptMsg, cx: &mut JSContext) {
         match msg {
-            ServiceWorkerScriptMsg::CommonWorker(WorkerScriptMsg::DOMMessage(msg)) => {
+            ServiceWorkerScriptMsg::ClientMessage(msg) => {
                 let scope = self.upcast::<WorkerGlobalScope>();
                 let target = self.upcast();
 
@@ -614,17 +613,18 @@ impl ServiceWorkerGlobalScope {
                     scope.upcast(),
                     self.swmanager_sender.clone(),
                     self.scope_url.clone(),
-                    FrameType::None,
+                    msg.client,
                     self.worker_id,
                 );
                 if let Ok(ports) =
-                    structuredclone::read(cx, scope.upcast(), *msg.data, message.handle_mut())
+                    structuredclone::read(cx, scope.upcast(), msg.data, message.handle_mut())
                 {
                     ExtendableMessageEvent::dispatch_jsval(
                         cx,
                         target,
                         scope.upcast(),
                         message.handle(),
+                        msg.origin.ascii_serialization().into(),
                         Some(&ClientOrServiceWorkerOrMessagePort::Client(client)),
                         ports,
                     );
@@ -632,7 +632,7 @@ impl ServiceWorkerGlobalScope {
                     ExtendableMessageEvent::dispatch_error(cx, target, scope.upcast());
                 }
             },
-            ServiceWorkerScriptMsg::CommonWorker(WorkerScriptMsg::Common(msg)) => {
+            ServiceWorkerScriptMsg::CommonWorker(msg) => {
                 self.upcast::<WorkerGlobalScope>().process_event(msg, cx);
             },
             ServiceWorkerScriptMsg::Response(mediator) => {
