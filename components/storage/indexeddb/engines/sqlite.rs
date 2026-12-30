@@ -59,6 +59,22 @@ fn key_condition(
     (condition, params)
 }
 
+// One-entry metadata caches live only for a single read-only SQLite snapshot.
+// A version change or a write can change both index membership and pending keys.
+#[derive(Default)]
+struct ReadSnapshot {
+    store: Option<object_store_model::Model>,
+    index: Option<IndexMetadata>,
+}
+
+struct IndexMetadata {
+    store_id: i32,
+    name: Vec<u16>,
+    id: i64,
+    unique: bool,
+    pending: bool,
+}
+
 pub struct SqliteEngine {
     db_path: PathBuf,
     connection: Connection,
@@ -74,11 +90,9 @@ impl SqliteEngine {
         connection: &Connection,
         store_name: &str,
     ) -> Result<object_store_model::Model, Error> {
-        connection.query_row(
-            "SELECT * FROM object_store WHERE name = ?",
-            params![store_name.to_string()],
-            |row| object_store_model::Model::try_from(row),
-        )
+        connection
+            .prepare_cached("SELECT * FROM object_store WHERE name = ?")?
+            .query_row(params![store_name], |row| object_store_model::Model::try_from(row))
     }
 
     // TODO: intake dual pools
@@ -233,19 +247,49 @@ impl SqliteEngine {
     fn read_index(
         connection: &Connection,
         store: object_store_model::Model,
-        name: &[u16],
+        name: Vec<u16>,
+        snapshot: Option<&mut ReadSnapshot>,
         range: IndexedDBKeyRange,
         limit: Option<u32>,
         kind: IndexReadKind,
     ) -> Result<IndexResult, Error> {
-        let (id, unique, pending): (i64, bool, bool) = connection.prepare_cached(
-            "SELECT id, unique_index, EXISTS(SELECT 1 FROM pending_index_keys WHERE index_id = i.id)
-             FROM object_store_index i WHERE object_store_id = ? AND name = ?"
-        )?.query_row(params![store.id, object_store_index_model::sql_name(name)],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        let (id, unique, pending) = if let Some(index) = snapshot.as_deref()
+            .and_then(|snapshot| snapshot.index.as_ref())
+            .filter(|index| index.store_id == store.id && index.name == name)
+        {
+            (index.id, index.unique, index.pending)
+        } else {
+            let (id, unique, pending): (i64, bool, bool) = connection.prepare_cached(
+                "SELECT id, unique_index, EXISTS(SELECT 1 FROM pending_index_keys WHERE index_id = i.id)
+                 FROM object_store_index i WHERE object_store_id = ? AND name = ?"
+            )?.query_row(params![store.id, object_store_index_model::sql_name(&name)],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            if let Some(snapshot) = snapshot {
+                snapshot.index = Some(IndexMetadata { store_id: store.id, name, id, unique, pending });
+            }
+            (id, unique, pending)
+        };
         if pending {
             return Self::get_all_records(connection, store, IndexedDBKeyRange::default())
                 .map(IndexResult::Unindexed);
+        }
+        // Exact getKey requests need neither a dynamic range predicate nor
+        // a copy of the primary key blob. Duplicate values sort by primary key.
+        if matches!(kind, IndexReadKind::Key) && let Some(key) = range.as_singleton() {
+            let sql = if unique {
+                "SELECT object_data_key FROM unique_index_data WHERE index_id = ? AND value = ?"
+            } else {
+                "SELECT object_data_key FROM index_data WHERE index_id = ? AND value = ?
+                 ORDER BY object_data_key LIMIT 1"
+            };
+            let result = connection
+                .prepare_cached(sql)?
+                .query_row(params![id, encoding::serialize(key)], |row| {
+                    let bytes = row.get_ref(0)?.as_blob().map_err(|_| Error::InvalidQuery)?;
+                    encoding::deserialize(bytes).ok_or(Error::InvalidQuery)
+                })
+                .optional()?;
+            return Ok(IndexResult::Keys(result.into_iter().collect()));
         }
         let table = if unique {
             "unique_index_data"
@@ -717,6 +761,8 @@ impl KvsEngine for SqliteEngine {
         };
         let path = self.db_path.clone();
         let writer = transaction.mode == IndexedDBTxnMode::Readwrite;
+        let batch_reads = transaction.mode == IndexedDBTxnMode::Readonly &&
+            transaction.requests.len() > 1;
         let worker_slot = if writer {
             let Some(slot) = self.writer.clone() else {
                 for request in transaction.requests {
@@ -750,8 +796,12 @@ impl KvsEngine for SqliteEngine {
                     return;
                 },
             };
+            // Share the read lock across requests already queued together. Never
+            // keep it across a callback round trip or return it to the pool.
+            let mut snapshot = (batch_reads && connection.execute_batch("BEGIN DEFERRED").is_ok())
+                .then(ReadSnapshot::default);
             for request in transaction.requests {
-                if writer && connection.is_autocommit() {
+                if (writer || snapshot.is_some()) && connection.is_autocommit() {
                     request.operation.notify_error(BackendError::Abort);
                     continue;
                 }
@@ -768,26 +818,28 @@ impl KvsEngine for SqliteEngine {
                     continue;
                 }
 
-                let object_store = connection
-                    .prepare_cached("SELECT * FROM object_store WHERE name = ?")
-                    .and_then(|mut stmt| {
-                        stmt.query_row(params![request.store_name.to_string()], |row| {
-                            object_store_model::Model::try_from(row)
-                        })
-                        .optional()
-                    });
-                let object_store = match object_store {
-                    Ok(Some(store)) => store,
-                    Ok(None) => {
-                        request.operation.notify_error(BackendError::StoreNotFound);
-                        continue;
-                    },
-                    Err(error) => {
-                        request
-                            .operation
-                            .notify_error(BackendError::DbErr(format!("{error:?}")));
-                        continue;
-                    },
+                let object_store = if let Some(store) = snapshot.as_ref()
+                    .and_then(|snapshot| snapshot.store.as_ref())
+                    .filter(|store| store.name == request.store_name)
+                {
+                    store.clone()
+                } else {
+                    match Self::object_store_by_name(&connection, &request.store_name) {
+                        Ok(store) => {
+                            if let Some(snapshot) = &mut snapshot {
+                                snapshot.store = Some(store.clone());
+                            }
+                            store
+                        },
+                        Err(Error::QueryReturnedNoRows) => {
+                            request.operation.notify_error(BackendError::StoreNotFound);
+                            continue;
+                        },
+                        Err(error) => {
+                            request.operation.notify_error(BackendError::DbErr(format!("{error:?}")));
+                            continue;
+                        },
+                    }
                 };
 
                 match request.operation {
@@ -897,7 +949,7 @@ impl KvsEngine for SqliteEngine {
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::ReadIndex {
                         callback, name, kind, range, limit,
                     }) => {
-                        let _ = callback.send(Self::read_index(&connection, object_store, &name, range, limit, kind)
+                        let _ = callback.send(Self::read_index(&connection, object_store, name, snapshot.as_mut(), range, limit, kind)
                             .map_err(|error| BackendError::DbErr(error.to_string())));
                     },
                     AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate { callback, key_range }) => {
@@ -961,6 +1013,11 @@ impl KvsEngine for SqliteEngine {
                         }
                     },
                 }
+            }
+            if snapshot.is_some() && !connection.is_autocommit() {
+                // Read-only snapshots have nothing to commit. A failed rollback
+                // leaves the connection ineligible for reuse below.
+                let _ = connection.execute_batch("ROLLBACK");
             }
             if connection.is_autocommit() != writer && let Ok(mut slot) = worker_slot.lock() {
                 *slot = Some(connection);
