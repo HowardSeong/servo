@@ -743,9 +743,11 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
         } else {
             inputs
         };
-        // Reuse measurements for direct flow and standalone grid children.
-        // Projected descendants, inherited tracks and baseline passes have extra inputs. Final layout
-        // must still populate fragments, baselines and positioned descendants.
+        // A small grid of flow items rarely amortizes the extra per-item
+        // allocations. Keep the existing standalone grid cache at all sizes.
+        // Inherited tracks, projected descendants and baseline passes have
+        // extra inputs. Always perform final layout for fragments and baselines.
+        const MIN_FLOW_ITEMS_FOR_CACHE: usize = 128;
         let reusable = inputs.run_mode == RunMode::ComputeSize &&
             !orthogonal &&
             !self.measuring_inline &&
@@ -754,8 +756,9 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
             self.contributions.is_empty() &&
             self.provisional_tracks.is_empty() &&
             matches!(&child.taffy_level_box, TaffyItemBoxInner::InFlowBox(context)
-                if context.is_block_container() ||
-                    (context.is_grid() && !Subgrid::applies(context.style())));
+                if (context.is_grid() && !Subgrid::applies(context.style())) ||
+                    (self.source_child_nodes.len() >= MIN_FLOW_ITEMS_FOR_CACHE &&
+                        context.is_block_container()));
         if reusable &&
             let Some(size) = child.with_base(|base| {
                 base.grid_measurement(inputs, self.content_box_size_override, None)
