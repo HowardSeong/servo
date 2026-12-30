@@ -927,6 +927,8 @@ impl ScriptThread {
         let (image_cache_sender, image_cache_receiver) = unbounded();
 
         let receivers = ScriptThreadReceivers {
+            #[cfg(windows)]
+            deadline_timer: Default::default(),
             constellation_receiver,
             image_cache_receiver,
             #[cfg(feature = "devtools")]

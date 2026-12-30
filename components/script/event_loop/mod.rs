@@ -13,3 +13,6 @@ pub(crate) mod script_window_proxies;
 pub(crate) mod svg_font;
 pub(crate) mod timers;
 pub(crate) mod webdriver_handlers;
+#[cfg(windows)]
+#[expect(unsafe_code)]
+pub(crate) mod windows_deadline;

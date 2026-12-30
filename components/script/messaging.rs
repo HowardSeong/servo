@@ -28,6 +28,8 @@ use stylo_atoms::Atom;
 #[cfg(feature = "webgpu")]
 use webgpu_traits::WebGPUMsg;
 
+#[cfg(windows)]
+use crate::event_loop::windows_deadline::DeadlineTimer;
 use crate::dom::WorkletExecutor;
 use crate::dom::abstractworker::WorkerScriptMsg;
 use crate::dom::bindings::trace::CustomTraceable;
@@ -448,6 +450,10 @@ pub(crate) struct ScriptThreadSenders {
 
 #[derive(JSTraceable)]
 pub(crate) struct ScriptThreadReceivers {
+    #[cfg(windows)]
+    #[no_trace]
+    pub(crate) deadline_timer: std::cell::OnceCell<Option<DeadlineTimer>>,
+
     /// A [`Receiver`] that receives messages from the constellation.
     #[no_trace]
     pub(crate) constellation_receiver: RoutedReceiver<ScriptThreadMessage>,
@@ -478,7 +484,19 @@ impl ScriptThreadReceivers {
         wake_at: Option<Instant>,
         fully_active: &FxHashSet<PipelineId>,
     ) -> MixedMessage {
+        #[cfg(windows)]
+        let deadline_guard = wake_at.and_then(|deadline| {
+            self.deadline_timer
+                .get_or_init(DeadlineTimer::new)
+                .as_ref()?
+                .arm(deadline)
+        });
         let mut select = Select::new();
+        #[cfg(windows)]
+        let timer = deadline_guard.as_ref().map(|guard| {
+            let receiver = guard.receiver();
+            (select.recv(receiver), receiver)
+        });
 
         let task_recv = task_queue.select();
         let task_index = select.recv(task_recv);
@@ -494,6 +512,13 @@ impl ScriptThreadReceivers {
 
         let message_from_operation = |operation: SelectedOperation| {
             let index = operation.index();
+            #[cfg(windows)]
+            if let Some((timer_index, receiver)) = timer &&
+                index == timer_index
+            {
+                let _ = operation.recv(receiver);
+                return MixedMessage::TimerFired;
+            }
             if index == task_index {
                 let msg = operation.recv(task_recv).unwrap();
                 task_queue.take_tasks(msg, fully_active);
