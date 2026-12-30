@@ -36,14 +36,7 @@ use crate::dom::indexeddb::idbrequest::{IDBRequest, IdbResult, RecordQuery};
 use crate::dom::indexeddb::key::{ExtractionResult, convert_value_to_key_range, extract_key};
 use crate::realms::enter_auto_realm;
 
-#[derive(Clone, Copy)]
-enum ReadKind {
-    Value,
-    Key,
-    Values,
-    Keys,
-    Count,
-}
+use storage_traits::indexeddb::{IndexReadKind as ReadKind, IndexResult};
 
 #[derive(Clone)]
 pub(crate) struct IndexRead {
@@ -61,13 +54,27 @@ pub(crate) struct RecordView<'a> {
 }
 
 impl IndexRead {
-    pub(crate) fn resolve(
-        &self,
-        cx: &mut JSContext,
-        records: &[IndexedDBRecord],
-    ) -> Fallible<IdbResult> {
+    pub(crate) fn resolve(&self, cx: &mut JSContext, result: IndexResult) -> Fallible<IdbResult> {
+        let records = match result {
+            IndexResult::Keys(keys) => {
+                return Ok(if matches!(self.kind, ReadKind::Key) {
+                    keys.into_iter().next().into()
+                } else {
+                    IdbResult::Keys(keys)
+                });
+            },
+            IndexResult::Values(values) => {
+                return Ok(if matches!(self.kind, ReadKind::Value) {
+                    values.into_iter().next().into()
+                } else {
+                    IdbResult::Values(values)
+                });
+            },
+            IndexResult::Count(count) => return Ok(IdbResult::Count(count)),
+            IndexResult::Unindexed(records) => records,
+        };
         let index = self.index.root();
-        let mut rows = index.records(cx, records, &self.range)?;
+        let mut rows = index.records(cx, &records, &self.range)?;
         if let Some(limit) = self.limit.filter(|limit| *limit != 0) {
             rows.truncate(limit as usize);
         }
@@ -293,13 +300,9 @@ impl IDBIndex {
             query,
             Some(matches!(kind, ReadKind::Value | ReadKind::Key)),
         )?;
-        // Exact matches can avoid deserializing unrelated structured clones.
-        let index_filter = range
-            .as_singleton()
-            .map(|key| (Self::name_units(&self.Name()), key.clone()));
         let read = IndexRead {
             index: Trusted::new(self),
-            range,
+            range: range.clone(),
             limit,
             kind,
         };
@@ -307,10 +310,12 @@ impl IDBIndex {
             cx,
             &self.object_store,
             |callback| {
-                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
+                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::ReadIndex {
                     callback,
-                    index_filter,
-                    key_range: IndexedDBKeyRange::default(),
+                    name: Self::name_units(&self.Name()),
+                    kind,
+                    range,
+                    limit,
                 })
             },
             None,
@@ -413,7 +418,6 @@ impl IDBIndex {
             |callback| {
                 AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                     callback,
-                    index_filter: None,
                     key_range: IndexedDBKeyRange::default(),
                 })
             },

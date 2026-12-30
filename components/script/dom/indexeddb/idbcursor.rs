@@ -345,7 +345,6 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
             |callback| {
                 AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                     callback,
-                    index_filter: None,
                     key_range: range,
                 })
             },
@@ -440,7 +439,6 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
             |callback| {
                 AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                     callback,
-                    index_filter: None,
                     key_range: range,
                 })
             },
@@ -587,7 +585,6 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
             |callback| {
                 AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                     callback,
-                    index_filter: None,
                     key_range: range,
                 })
             },

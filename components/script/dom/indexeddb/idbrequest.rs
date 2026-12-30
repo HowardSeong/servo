@@ -17,8 +17,9 @@ use script_bindings::reflector::{DomObject, reflect_dom_object};
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{GenericSend, SendError};
 use storage_traits::indexeddb::{
-    AsyncOperation, AsyncReadOnlyOperation, BackendError, BackendResult, IndexedDBKeyType,
-    IndexedDBRecord, IndexedDBThreadMsg, IndexedDBTxnMode, PutItemResult, SyncOperation,
+    AsyncOperation, AsyncReadOnlyOperation, BackendError, BackendResult, IndexResult,
+    IndexedDBKeyType, IndexedDBRecord, IndexedDBThreadMsg, IndexedDBTxnMode, PutItemResult,
+    SyncOperation,
 };
 use stylo_atoms::Atom;
 
@@ -65,6 +66,7 @@ pub enum IdbResult {
     Values(Vec<Vec<u8>>),
     Count(u64),
     Iterate(Vec<IndexedDBRecord>),
+    Index(IndexResult),
     Error(Error),
     None,
 }
@@ -99,6 +101,12 @@ impl From<PutItemResult> for IdbResult {
             PutItemResult::Key(key) => Self::Key(key),
             PutItemResult::CannotOverwrite => Self::Error(Error::Constraint(None)),
         }
+    }
+}
+
+impl From<IndexResult> for IdbResult {
+    fn from(result: IndexResult) -> Self {
+        Self::Index(result)
     }
 }
 
@@ -180,8 +188,8 @@ impl RequestListener {
 
         if let Ok(data) = result {
             let data = match (data, &self.record_query) {
-                (IdbResult::Iterate(records), Some(RecordQuery::Index(read))) => {
-                    read.resolve(cx, &records).unwrap_or_else(IdbResult::Error)
+                (IdbResult::Index(records), Some(RecordQuery::Index(read))) => {
+                    read.resolve(cx, records).unwrap_or_else(IdbResult::Error)
                 },
                 (data, _) => data,
             };
@@ -231,6 +239,7 @@ impl RequestListener {
                 IdbResult::Count(count) => {
                     answer.handle_mut().set(DoubleValue(count as f64));
                 },
+                IdbResult::Index(_) => unreachable!("Index result requires an index query"),
                 IdbResult::Iterate(records) => {
                     let Some(RecordQuery::Cursor(param)) = &self.record_query else {
                         unreachable!("Only cursor requests return unresolved records");
@@ -576,7 +585,9 @@ impl IDBRequest {
 
         if matches!(
             operation,
-            AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate { .. })
+            AsyncOperation::ReadOnly(
+                AsyncReadOnlyOperation::Iterate { .. } | AsyncReadOnlyOperation::ReadIndex { .. }
+            )
         ) {
             assert!(
                 record_query.is_some(),

@@ -282,6 +282,24 @@ pub enum PutItemResult {
     CannotOverwrite,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub enum IndexReadKind {
+    Value,
+    Key,
+    Values,
+    Keys,
+    Count,
+}
+
+#[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
+pub enum IndexResult {
+    Values(Vec<Vec<u8>>),
+    Keys(Vec<IndexedDBKeyType>),
+    Count(u64),
+    // Databases created before secondary keys were stored need script projection.
+    Unindexed(Vec<IndexedDBRecord>),
+}
+
 #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
 pub enum AsyncReadOnlyOperation {
     /// Gets the value associated with the given key in the associated idb data
@@ -309,9 +327,15 @@ pub enum AsyncReadOnlyOperation {
         callback: GenericCallback<BackendResult<u64>>,
         key_range: IndexedDBKeyRange,
     },
+    ReadIndex {
+        callback: GenericCallback<BackendResult<IndexResult>>,
+        name: Vec<u16>,
+        kind: IndexReadKind,
+        range: IndexedDBKeyRange,
+        limit: Option<u32>,
+    },
     Iterate {
         callback: GenericCallback<BackendResult<Vec<IndexedDBRecord>>>,
-        index_filter: Option<(Vec<u16>, IndexedDBKeyType)>,
         key_range: IndexedDBKeyRange,
     },
 }
@@ -324,6 +348,7 @@ impl AsyncReadOnlyOperation {
             Self::GetAllKeys { callback, .. } => callback.send(Err(error)),
             Self::GetAllItems { callback, .. } => callback.send(Err(error)),
             Self::Count { callback, .. } => callback.send(Err(error)),
+            Self::ReadIndex { callback, .. } => callback.send(Err(error)),
             Self::Iterate { callback, .. } => callback.send(Err(error)),
         };
     }

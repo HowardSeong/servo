@@ -561,7 +561,6 @@ impl IDBObjectStore {
             |callback| {
                 AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                     callback,
-                    index_filter: None,
                     key_range: range,
                 })
             },
