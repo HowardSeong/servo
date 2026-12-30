@@ -2473,6 +2473,7 @@ impl GlobalScope {
             return window.request_client(no_gc);
         }
         RequestClient {
+            service_worker: None,
             preloaded_resources: Default::default(),
             policy_container: self.policy_container(),
             origin: RequestOrigin::Origin(self.origin().immutable().clone()),

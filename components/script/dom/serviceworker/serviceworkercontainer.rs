@@ -60,6 +60,10 @@ pub(crate) struct ServiceWorkerContainer {
 }
 
 impl ServiceWorkerContainer {
+    pub(crate) fn controller_id(&self) -> Option<servo_base::id::ServiceWorkerId> {
+        self.controller.get().map(|worker| worker.id())
+    }
+
     pub(crate) fn set_initial_controller(&self, worker: &ServiceWorker) {
         self.controller.set(Some(worker));
     }

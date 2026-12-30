@@ -1111,6 +1111,10 @@ impl Window {
             )
         };
         RequestClient {
+            service_worker: self
+                .navigator
+                .get()
+                .and_then(|navigator| navigator.controller_id()),
             preloaded_resources,
             policy_container,
             origin: Origin::Origin(origin.immutable().clone()),

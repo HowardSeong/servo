@@ -250,6 +250,8 @@ pub type PreloadedResources = FxHashMap<PreloadKey, PreloadId>;
 /// <https://fetch.spec.whatwg.org/#concept-request-client>
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct RequestClient {
+    /// Control belongs to the requesting document, not the resource URL.
+    pub service_worker: Option<servo_base::id::ServiceWorkerId>,
     /// <https://html.spec.whatwg.org/multipage/#map-of-preloaded-resources>
     pub preloaded_resources: PreloadedResources,
     /// <https://html.spec.whatwg.org/multipage/#concept-settings-object-policy-container>

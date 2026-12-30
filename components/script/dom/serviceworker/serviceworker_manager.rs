@@ -418,10 +418,12 @@ impl ServiceWorkerManager {
             CustomResponseMediator::Fetch(mediator) => mediator,
         };
         if serviceworker_enabled()
-            && let Some(scope) = self.get_matching_scope(&mediator.request.url.url())
-            && let Some(registration) = self.registrations.get(&scope)
-            && let Some(ref worker) = registration.active_worker
-            && worker.id == mediator.controller
+            && let Some(worker) = self
+                .registrations
+                .values()
+                .filter_map(|registration| registration.active_worker.as_ref())
+                .find(|worker| worker.id == mediator.controller)
+            && worker.script_url.origin() == mediator.request.url.url().origin()
             && worker.state == ServiceWorkerState::Activated
         {
             if let Err(SendError(ServiceWorkerScriptMsg::Response(request))) =

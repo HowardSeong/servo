@@ -203,11 +203,11 @@ impl HttpState {
             .ok()?
     }
 
-    /// Dispatch a bodyless navigation without forwarding ambient credentials.
+    /// Dispatch a bodyless request without forwarding ambient credentials.
     async fn worker_response(
         &self,
         request: &Request,
-        controller: &net_traits::ServiceWorkerController,
+        controller: servo_base::id::ServiceWorkerId,
     ) -> Result<Option<Response>, ()> {
         if request.body.is_some() || !matches!(request.method, Method::GET | Method::HEAD) {
             return Ok(None);
@@ -229,7 +229,7 @@ impl HttpState {
             request.referrer.clone(),
         )
         .origin(url.origin())
-        .mode(RequestMode::Navigate)
+        .mode(request.mode.clone())
         .method(request.method.clone())
         .destination(request.destination)
         .credentials_mode(request.credentials_mode)
@@ -248,7 +248,7 @@ impl HttpState {
         manager
             .send(net_traits::CustomResponseMediator::Fetch(
                 net_traits::CustomResponseRequest {
-                    controller: controller.id,
+                    controller,
                     request: Box::new(worker_request),
                     response_chan,
                 },
@@ -1051,8 +1051,23 @@ pub(crate) async fn http_fetch(
     if request.service_workers_mode == ServiceWorkersMode::All {
         controller = context.state.navigation_controller(request).await;
         // Steps 3.1–3.5. A rejected respondWith must never fall through to the network.
-        if let Some(worker) = &controller {
-            response = match context.state.worker_response(request, worker).await {
+        // Subresources inherit the controller of their client, even outside
+        // its registration path. Cross-origin requests need filtered responses.
+        let worker_id = if request.is_subresource_request() {
+            request.client.as_ref().and_then(|client| {
+                if client.origin == Origin::Origin(request.current_url().origin())
+                    && request.origin == client.origin
+                {
+                    client.service_worker
+                } else {
+                    None
+                }
+            })
+        } else {
+            controller.as_ref().map(|worker| worker.id)
+        };
+        if let Some(id) = worker_id {
+            response = match context.state.worker_response(request, id).await {
                 Ok(result) => result,
                 Err(()) => {
                     return Response::network_error(NetworkError::ResourceLoadError(

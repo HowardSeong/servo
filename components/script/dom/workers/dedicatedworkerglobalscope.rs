@@ -474,6 +474,7 @@ impl DedicatedWorkerGlobalScope {
                 let referrer = referrer_url.map(Referrer::ReferrerUrl).unwrap_or(referrer);
 
                 let request_client = RequestClient {
+                    service_worker: None,
                     preloaded_resources: PreloadedResources::default(),
                     policy_container,
                     origin: Origin::Origin(origin.clone()),

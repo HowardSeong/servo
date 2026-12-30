@@ -147,6 +147,10 @@ pub(crate) struct Navigator {
 }
 
 impl Navigator {
+    pub(crate) fn controller_id(&self) -> Option<servo_base::id::ServiceWorkerId> {
+        self.service_worker.get()?.controller_id()
+    }
+
     pub(crate) fn release_locks(&self) {
         if let Some(locks) = self.locks.get() {
             locks.release_all();

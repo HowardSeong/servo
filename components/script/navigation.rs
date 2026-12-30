@@ -236,6 +236,7 @@ impl InProgressLoad {
             .unwrap_or(InsecureRequestsPolicy::DoNotUpgrade);
 
         let request_client = RequestClient {
+            service_worker: None,
             preloaded_resources: PreloadedResources::default(),
             policy_container: self.load_data.policy_container.clone().unwrap_or_default(),
             origin: Origin::Origin(client_origin),
