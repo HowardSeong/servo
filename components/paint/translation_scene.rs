@@ -35,8 +35,8 @@ impl TranslationScene {
     ) -> Option<BuiltDisplayList> {
         // Avoid copying small, cheap lists and limit retained data per active root.
         let old = previous.take();
-        if !(16_384..=1_048_576).contains(&list.items_data().len()) ||
-            !(3..=64).contains(&list.total_spatial_nodes())
+        if !(16_384..=1_048_576).contains(&list.items_data().len())
+            || !(3..=64).contains(&list.total_spatial_nodes())
         {
             return Some(list);
         }
@@ -50,14 +50,22 @@ impl TranslationScene {
             let frame = &mut descriptor.reference_frame;
             let ReferenceTransformBinding::Static {
                 binding: PropertyBinding::Value(value),
-            } = frame.transform else {
+            } = frame.transform
+            else {
                 return Some(list);
             };
-            if translation.is_some() ||
-                frame.transform_style != TransformStyle::Flat ||
-                !matches!(frame.kind, ReferenceFrameKind::Transform { paired_with_perspective: false, .. }) ||
-                !value.m41.is_finite() || !value.m42.is_finite() ||
-                value != LayoutTransform::translation(value.m41, value.m42, 0.)
+            if translation.is_some()
+                || frame.transform_style != TransformStyle::Flat
+                || !matches!(
+                    frame.kind,
+                    ReferenceFrameKind::Transform {
+                        paired_with_perspective: false,
+                        ..
+                    }
+                )
+                || !value.m41.is_finite()
+                || !value.m42.is_finite()
+                || value != LayoutTransform::translation(value.m41, value.m42, 0.)
             {
                 return Some(list);
             }
@@ -69,11 +77,11 @@ impl TranslationScene {
         let Some((index, value)) = translation else {
             return Some(list);
         };
-        if let Some(mut scene) = old &&
-            scene.nodes == list.total_spatial_nodes() &&
-            scene.clips == list.total_clip_nodes() &&
-            scene.spatial == spatial &&
-            scene.items == list.items_data()
+        if let Some(mut scene) = old
+            && scene.nodes == list.total_spatial_nodes()
+            && scene.clips == list.total_clip_nodes()
+            && scene.spatial == spatial
+            && scene.items == list.items_data()
         {
             scene.binding.value = value;
             *previous = Some(scene);
@@ -86,7 +94,9 @@ impl TranslationScene {
         let mut builder = DisplayListBuilder::new(pipeline);
         builder.begin();
         for (position, mut item) in spatial.iter().copied().enumerate() {
-            if position == index && let SpatialTreeItem::ReferenceFrame(ref mut descriptor) = item {
+            if position == index
+                && let SpatialTreeItem::ReferenceFrame(ref mut descriptor) = item
+            {
                 descriptor.reference_frame.transform = ReferenceTransformBinding::Static {
                     binding: PropertyBinding::Binding(key, value),
                 };
@@ -103,5 +113,109 @@ impl TranslationScene {
         let (mut payload, descriptor) = list.into_data();
         payload.spatial_tree = builder.end().1.into_data().0.spatial_tree;
         Some(BuiltDisplayList::from_data(payload, descriptor))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize};
+    use webrender_api::{ClipChainId, PrimitiveFlags, SpatialId};
+
+    use super::*;
+
+    const PIPELINE: PipelineId = PipelineId(4, 5);
+
+    fn list(matrix: LayoutTransform, tag: u64, origin: f32, count: usize) -> BuiltDisplayList {
+        let mut builder = DisplayListBuilder::new(PIPELINE);
+        builder.begin();
+        let id = builder.push_reference_frame(
+            LayoutPoint::new(origin, 0.),
+            SpatialId::root_scroll_node(PIPELINE),
+            TransformStyle::Flat,
+            PropertyBinding::Value(matrix),
+            ReferenceFrameKind::Transform {
+                is_2d_scale_translation: false,
+                should_snap: false,
+                paired_with_perspective: false,
+            },
+        );
+        for index in 0..count {
+            builder.push_hit_test(
+                LayoutRect::from_origin_and_size(
+                    LayoutPoint::new(index as f32, 0.),
+                    LayoutSize::new(1., 1.),
+                ),
+                ClipChainId::INVALID,
+                id,
+                PrimitiveFlags::default(),
+                (tag, 0),
+            );
+        }
+        builder.pop_reference_frame();
+        builder.end().1
+    }
+
+    #[test]
+    fn only_translation_can_reuse_scene() {
+        let mut previous = None;
+        let initial = LayoutTransform::translation(15., 12., 0.);
+        let moved = LayoutTransform::translation(16., 12., 0.);
+        let key = PropertyBindingKey::new(53);
+        let original = list(initial, 1, 10., 1024);
+        let bytes = original.items_data().to_vec();
+        let installed = TranslationScene::prepare(&mut previous, PIPELINE, original, || key)
+            .expect("first frame needs a scene");
+        assert_eq!(installed.items_data(), bytes);
+        let mut transforms = Vec::new();
+        installed.iter_spatial_tree(|item| {
+            if let SpatialTreeItem::ReferenceFrame(info) = item {
+                transforms.push(info.reference_frame.transform);
+            }
+        });
+        assert_eq!(
+            transforms,
+            [ReferenceTransformBinding::Static {
+                binding: PropertyBinding::Binding(key, initial),
+            }]
+        );
+        assert!(
+            TranslationScene::prepare(&mut previous, PIPELINE, list(moved, 1, 10., 1024), || key)
+                .is_none()
+        );
+        let scene = previous.as_mut().expect("retain the original binding");
+        assert_eq!(scene.binding.value, moved);
+        scene.release_comparison_data();
+        assert!(scene.items.is_empty() && scene.spatial.is_empty());
+        assert_eq!(scene.binding.value, moved);
+        for (tag, origin) in [(1, 10.), (2, 10.), (2, 11.)] {
+            assert!(
+                TranslationScene::prepare(
+                    &mut previous,
+                    PIPELINE,
+                    list(moved, tag, origin, 1024),
+                    || key
+                )
+                .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn bypass_scales_and_out_of_budget_lists() {
+        for (matrix, count) in [
+            (LayoutTransform::scale(2., 1., 1.), 1024),
+            (LayoutTransform::identity(), 1),
+            (LayoutTransform::identity(), 65_536),
+        ] {
+            let mut cache = None;
+            let original = list(matrix, 0, 0., count);
+            assert!(
+                TranslationScene::prepare(&mut cache, PIPELINE, original, || {
+                    PropertyBindingKey::new(1)
+                })
+                .is_some()
+            );
+            assert!(cache.is_none());
+        }
     }
 }

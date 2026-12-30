@@ -1183,10 +1183,11 @@ impl Painter {
 
         let old_scale = webview_renderer.device_pixels_per_page_pixel();
         let pipeline_id = display_list_info.pipeline_id;
-        let root = Some(pipeline_id.into()) == webview_renderer.root_pipeline_id;
+        let visible_root = !webview_renderer.hidden() &&
+            Some(pipeline_id.into()) == webview_renderer.root_pipeline_id;
         let details = webview_renderer.ensure_pipeline_details(pipeline_id.into());
         let had_translation = details.translation_scene.is_some();
-        let built_display_list = if root && details.animating() && display_list_info.iframes.is_empty() {
+        let built_display_list = if visible_root && details.animating() && display_list_info.iframes.is_empty() {
             crate::translation_scene::TranslationScene::prepare(
                 &mut details.translation_scene, pipeline_id, built_display_list, || {
                     let value = self.property_binding_key_counter.get();

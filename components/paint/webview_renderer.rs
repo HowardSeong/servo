@@ -206,6 +206,13 @@ impl WebViewRenderer {
             return false;
         }
 
+        if new_value {
+            for details in self.pipelines.values_mut() {
+                if let Some(scene) = &mut details.translation_scene {
+                    scene.release_comparison_data();
+                }
+            }
+        }
         let _ = self.embedder_to_constellation_sender.send(
             EmbedderToConstellationMessage::SetWebViewHidden(self.id, new_value),
         );
