@@ -99,7 +99,18 @@ unsafe extern "C" fn get_host_defined_data(
         return true;
     }
 
-    // we have no schedulingState
+    wrap_panic(&mut || {
+        // Pending reactions must distinguish an explicitly empty context from
+        // a settled reaction for which SpiderMonkey omits host data. Use the
+        // current realm's global as the empty marker, keeping data in realm.
+        if let Some(global) = GlobalScope::current() {
+            let state = global.scheduling_state().get();
+            data.set(match state {
+                Some(state) => state.reflector().get_jsobject().get(),
+                None => global.reflector().get_jsobject().get(),
+            });
+        }
+    });
 
     true
 }
@@ -173,6 +184,7 @@ pub(crate) trait MicrotaskRunnable: JSTraceable + MallocSizeOf {
 #[derive(JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct UserMicrotask {
+    pub(crate) state: Option<Dom<crate::dom::schedulingstate::SchedulingState>>,
     pub(crate) callback: TracedCallback<VoidFunction>,
     pub(crate) global: Dom<GlobalScope>,
 }
@@ -181,9 +193,12 @@ impl MicrotaskRunnable for UserMicrotask {
     fn handler(&self, cx: &mut JSContext) {
         let mut realm = enter_auto_realm(cx, &*self.global);
         let cx = &mut realm;
-        let _ = self
-            .callback
-            .Call_(cx, &*self.global, ExceptionHandling::Report);
+        self.global
+            .with_scheduling_state(self.state.as_deref(), || {
+                let _ = self
+                    .callback
+                    .Call_(cx, &*self.global, ExceptionHandling::Report);
+            });
     }
 }
 
@@ -280,17 +295,33 @@ pub(crate) fn job_queue_microtask_checkpoint(
                 None
             };
         let global_scope = unsafe { GlobalScope::from_object(execution_global.get()) };
-        run_a_script::<DomTypeHolder, _, _>(cx, &global_scope, |cx| {
-            let mut r = || {
-                let mut realm = AutoRealm::new_from_handle(cx, execution_global.handle());
-                let _ = unsafe { RunJSMicroTask(&mut realm, js_micro_task.handle()) };
-            };
-            if incumbent_global.get().is_null() {
-                r();
-            } else {
-                let global_scope = unsafe { GlobalScope::from_object(incumbent_global.get()) };
-                run_a_callback::<DomTypeHolder, _>(&global_scope, r);
+        let state = if data.get().is_null() {
+            // Already settled reactions run in the enclosing task's checkpoint.
+            global_scope.scheduling_state().get()
+        } else if data.get() == execution_global.get() {
+            None
+        } else {
+            // Only SchedulingState reflectors carry scheduling information.
+            unsafe {
+                crate::dom::bindings::conversions::root_from_object::<
+                    crate::dom::schedulingstate::SchedulingState,
+                >(cx, data.get())
+                .ok()
             }
+        };
+        global_scope.with_scheduling_state(state.as_deref(), || {
+            run_a_script::<DomTypeHolder, _, _>(cx, &global_scope, |cx| {
+                let mut r = || {
+                    let mut realm = AutoRealm::new_from_handle(cx, execution_global.handle());
+                    let _ = unsafe { RunJSMicroTask(&mut realm, js_micro_task.handle()) };
+                };
+                if incumbent_global.get().is_null() {
+                    r();
+                } else {
+                    let global_scope = unsafe { GlobalScope::from_object(incumbent_global.get()) };
+                    run_a_callback::<DomTypeHolder, _>(&global_scope, r);
+                }
+            })
         });
     }
 

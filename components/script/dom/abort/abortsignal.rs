@@ -47,6 +47,7 @@ impl js::gc::Rootable for AbortAlgorithm {}
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) enum AbortAlgorithm {
     Lock(Dom<crate::dom::lockmanager::LockManager>, u64),
+    ScheduledTask(Dom<crate::dom::scheduler::Scheduler>, u64),
     /// <https://dom.spec.whatwg.org/#add-an-event-listener>
     DomEventListener(RemovableDomEventListener),
     /// <https://streams.spec.whatwg.org/#readable-stream-pipe-to>
@@ -95,7 +96,7 @@ pub(crate) struct AbortSignal {
 }
 
 impl AbortSignal {
-    fn new_inherited() -> AbortSignal {
+    pub(crate) fn new_inherited() -> AbortSignal {
         AbortSignal {
             eventtarget: EventTarget::new_inherited(),
             abort_reason: Default::default(),
@@ -195,6 +196,10 @@ impl AbortSignal {
         algorithm: &AbortAlgorithm,
     ) {
         match algorithm {
+            AbortAlgorithm::ScheduledTask(scheduler, id) => {
+                rooted!(&in(cx) let reason = self.abort_reason.get());
+                scheduler.abort(cx, *id, reason.handle());
+            },
             AbortAlgorithm::Lock(manager, id) => {
                 rooted!(&in(cx) let reason = self.abort_reason.get());
                 manager.abort(cx, *id, reason.handle());
@@ -264,6 +269,15 @@ impl AbortSignal {
     ) -> DomRoot<AbortSignal> {
         // Step 1. Let resultSignal be a new object implementing signalInterface using realm.
         let result_signal = Self::new_with_proto(cx, global, None);
+        Self::initialize_dependent(cx, signals, global, result_signal)
+    }
+
+    pub(crate) fn initialize_dependent(
+        cx: &mut JSContext,
+        signals: Vec<DomRoot<AbortSignal>>,
+        global: &GlobalScope,
+        result_signal: DomRoot<AbortSignal>,
+    ) -> DomRoot<AbortSignal> {
         // Step 2. For each signal of signals: if signal is aborted,
         // then set resultSignal’s abort reason to signal’s abort reason and return resultSignal.
         for signal in signals.iter() {

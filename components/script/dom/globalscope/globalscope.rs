@@ -200,6 +200,9 @@ pub(crate) struct GlobalScope {
 
     /// <https://w3c.github.io/IndexedDB/#factory-interface>
     indexeddb: MutNullableDom<IDBFactory>,
+    /// <https://wicg.github.io/scheduling-apis/#dom-windoworworkerglobalscope-scheduler>
+    scheduler: MutNullableDom<crate::dom::scheduler::Scheduler>,
+    scheduling_state: MutNullableDom<crate::dom::schedulingstate::SchedulingState>,
 
     /// <https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-object-map>
     worker_map: DomRefCell<HashMapTracedValues<ServiceWorkerId, Dom<ServiceWorker>, FxBuildHasher>>,
@@ -453,6 +456,8 @@ impl GlobalScope {
             eventtarget: EventTarget::new_inherited(),
             registration_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             indexeddb: Default::default(),
+            scheduler: Default::default(),
+            scheduling_state: Default::default(),
             worker_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             pending_worker_ready: Default::default(),
             console_timers: DomRefCell::new(Default::default()),
@@ -3567,3 +3572,15 @@ impl GlobalScopeHelpers<crate::DomTypeHolder> for GlobalScope {
 }
 
 impl OwnerWindow<DomTypeHolder> for GlobalScope {}
+
+impl GlobalScope {
+    pub(crate) fn task_scheduler(&self) -> &MutNullableDom<crate::dom::scheduler::Scheduler> {
+        &self.scheduler
+    }
+
+    pub(crate) fn scheduling_state(
+        &self,
+    ) -> &MutNullableDom<crate::dom::schedulingstate::SchedulingState> {
+        &self.scheduling_state
+    }
+}

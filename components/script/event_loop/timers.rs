@@ -503,7 +503,27 @@ impl OneshotTimers {
 
         // A callback can cancel a timer from the same batch, so we take one at
         // a time.
-        while let Some(timer) = self.take_and_root_next_timer(cx) {
+        while !self.due_timers.borrow().is_empty() {
+            // Split a coalesced batch at a foreground yield. Keep the original
+            // deadlines and limit deferral so repeated yields cannot starve timers.
+            if self
+                .global_scope
+                .task_scheduler()
+                .get()
+                .is_some_and(|s| s.has_foreground_continuation())
+                && self.due_timers.borrow().front().is_some_and(|timer| {
+                    self.base_time()
+                        .saturating_duration_since(timer.data.scheduled_for)
+                        < Duration::from_millis(16)
+                })
+            {
+                let mut timers = self.timers.borrow_mut();
+                timers.extend(self.due_timers.borrow_mut().drain(..).rev());
+                break;
+            }
+            let Some(timer) = self.take_and_root_next_timer(cx) else {
+                break;
+            };
             // Since timers can be coalesced together inside a task,
             // this loop can keep running, including after an interrupt of the JS,
             // and prevent a clean-shutdown of a JS-running thread.

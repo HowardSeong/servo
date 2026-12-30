@@ -1220,6 +1220,12 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
         )
     }
 
+    fn Scheduler(&self, cx: &mut JSContext) -> DomRoot<crate::dom::scheduler::Scheduler> {
+        self.globalscope
+            .task_scheduler()
+            .or_init(|| crate::dom::scheduler::Scheduler::new(cx, &self.globalscope))
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#global-caches-attribute>
     fn Caches(&self, cx: &mut JSContext) -> DomRoot<CacheStorage> {
         self.caches
@@ -1236,6 +1242,12 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
         self.enqueue_microtask(
             cx,
             Box::new(UserMicrotask {
+                state: self
+                    .globalscope
+                    .scheduling_state()
+                    .get()
+                    .as_deref()
+                    .map(Dom::from_ref),
                 callback: callback.to_traced(),
                 global: Dom::from_ref(&self.globalscope),
             }),
