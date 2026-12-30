@@ -2014,7 +2014,7 @@ impl ScriptThread {
                 self.handle_set_document_activity_msg(cx, pipeline_id, activity)
             },
             ScriptThreadMessage::SetThrottled(pipeline_id, throttled) => {
-                self.handle_set_throttled_msg(pipeline_id, throttled)
+                self.handle_set_throttled_msg(cx, pipeline_id, throttled)
             },
             ScriptThreadMessage::PostMessage {
                 target: target_pipeline_id,
@@ -3127,11 +3127,17 @@ impl ScriptThread {
         reports_chan.send(ProcessReports::new(reports));
     }
 
-    fn handle_set_throttled_msg(&self, pipeline_id: PipelineId, throttled: bool) {
+    fn handle_set_throttled_msg(
+        &self,
+        cx: &mut JSContext,
+        pipeline_id: PipelineId,
+        throttled: bool,
+    ) {
         let window = self.documents.borrow().find_window(pipeline_id);
         match window {
             Some(window) => {
                 window.set_throttled(throttled);
+                window.Document().sync_webview_visibility(cx);
                 return;
             },
             None => {
@@ -4008,6 +4014,10 @@ impl ScriptThread {
 
         // Step 10. Set window's associated Document to document.
         window.init_document(&document);
+        if incomplete.throttled {
+            window.set_throttled(true);
+            document.sync_webview_visibility(cx);
+        }
         if let Some(request) = incomplete.load_data.navigation_snapshot_id {
             crate::dom::navigation::Navigation::restore_snapshot(cx, &window, request);
         }
@@ -4150,10 +4160,6 @@ impl ScriptThread {
             window.resume(cx);
         } else {
             window.suspend(cx);
-        }
-
-        if incomplete.throttled {
-            window.set_throttled(true);
         }
 
         document

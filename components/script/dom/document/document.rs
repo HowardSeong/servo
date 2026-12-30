@@ -1305,7 +1305,7 @@ impl Document {
                 // Step 4.6.2 Set document's page showing flag to true.
                 document.page_showing.set(true);
                 // Step 4.6.3 Update the visibility state of document to "visible".
-                document.update_visibility_state(cx, DocumentVisibilityState::Visible);
+                document.sync_webview_visibility(cx);
                 // Step 4.6.4 Fire a page transition event named pageshow at document's relevant
                 // global object with true.
                 let event = PageTransitionEvent::new(
@@ -6079,6 +6079,20 @@ impl Document {
     }
     pub(crate) fn set_declarative_refresh(&self, refresh: DeclarativeRefresh) {
         *self.declarative_refresh.borrow_mut() = Some(refresh);
+    }
+
+    /// The embedder can hide a WebView without navigating away. A restored
+    /// document must also respect the current visibility of its WebView.
+    pub(crate) fn sync_webview_visibility(&self, cx: &mut JSContext) {
+        if !self.is_fully_active() {
+            return;
+        }
+        let state = if self.window.throttled() {
+            DocumentVisibilityState::Hidden
+        } else {
+            DocumentVisibilityState::Visible
+        };
+        self.update_visibility_state(cx, state);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#visibility-state>
