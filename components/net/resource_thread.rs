@@ -217,6 +217,7 @@ fn create_http_states(
 
     let override_manager = CertificateErrorOverrideManager::new();
     let http_state = HttpState {
+        background_loads: Default::default(),
         sw_managers: Default::default(),
         hsts_list: RwLock::new(hsts_list),
         cookie_jar: RwLock::new(cookie_jar),
@@ -235,6 +236,7 @@ fn create_http_states(
 
     let override_manager = CertificateErrorOverrideManager::new();
     let private_http_state = HttpState {
+        background_loads: Default::default(),
         sw_managers: Default::default(),
         hsts_list: RwLock::new(HstsList::default()),
         cookie_jar: RwLock::new(CookieStorage::new(150)),

@@ -51,7 +51,7 @@ use net_traits::policy_container::RequestPolicyContainer;
 use net_traits::pub_domains::is_same_site;
 use net_traits::request::{
     BackpressureMode, BodyChunkRequest, BodyChunkResponse, CacheMode, CredentialsMode, Destination,
-    Initiator, Origin, RedirectMode, Referrer, Request, RequestBuilder, RequestMode,
+    Initiator, Origin, RedirectMode, Referrer, Request, RequestBuilder, RequestMode, RequestPriority,
     ResponseTainting, ServiceWorkersMode, TraversableForUserPrompts, get_cors_unsafe_header_names,
     is_cors_non_wildcard_request_header_name, is_cors_safelisted_method,
     is_cors_safelisted_request_header,
@@ -135,7 +135,56 @@ pub enum HttpCacheEntryState {
     PendingStore(usize),
 }
 
+/// Limit concurrent low-priority requests until response headers arrive.
+/// Separate instances belong to the regular and private network contexts.
+#[derive(Default)]
+pub struct BackgroundLoads(Mutex<FxHashMap<ImmutableOrigin, OriginSlots>>);
+
+struct OriginSlots {
+    users: usize,
+    slots: StdArc<tokio::sync::Semaphore>,
+    interactive: StdArc<tokio::sync::Notify>,
+}
+
+struct BackgroundQueue<'a> {
+    loads: &'a BackgroundLoads,
+    origin: ImmutableOrigin,
+    slots: StdArc<tokio::sync::Semaphore>,
+    interactive: StdArc<tokio::sync::Notify>,
+}
+
+impl BackgroundLoads {
+    fn queue(&self, origin: ImmutableOrigin) -> BackgroundQueue<'_> {
+        // Leave room for an interactive request on a six-connection server.
+        let mut queues = self.0.lock();
+        let entry = queues.entry(origin.clone()).or_insert_with(|| OriginSlots {
+            users: 0,
+            slots: StdArc::new(tokio::sync::Semaphore::new(5)),
+            interactive: Default::default(),
+        });
+        entry.users += 1;
+        BackgroundQueue {
+            loads: self,
+            origin,
+            slots: entry.slots.clone(),
+            interactive: entry.interactive.clone(),
+        }
+    }
+}
+
+impl Drop for BackgroundQueue<'_> {
+    fn drop(&mut self) {
+        let mut queues = self.loads.0.lock();
+        let entry = queues.get_mut(&self.origin).expect("registered background load");
+        entry.users -= 1;
+        if entry.users == 0 {
+            queues.remove(&self.origin);
+        }
+    }
+}
+
 pub struct HttpState {
+    pub background_loads: BackgroundLoads,
     pub sw_managers:
         RwLock<FxHashMap<ImmutableOrigin, GenericSender<net_traits::CustomResponseMediator>>>,
     pub hsts_list: RwLock<HstsList>,
@@ -758,6 +807,47 @@ async fn obtain_response(
     context: &FetchContext,
     fetch_terminated: UnboundedSender<bool>,
 ) -> Result<(HyperResponse<Decoder>, DevtoolsResponse), NetworkError> {
+    // Only use same-origin plain HTTP GETs here. Avoid delaying multiplexed
+    // HTTPS requests, uploads, preflights, keepalive beacons and navigation.
+    let request = &fetch_params.request;
+    let queue = if request.method == Method::GET &&
+        url.scheme() == "http" &&
+        !request.keep_alive &&
+        request.mode != RequestMode::Navigate &&
+        matches!(&request.origin, Origin::Origin(origin) if *origin == url.origin())
+    {
+        let loads = &context.state.background_loads;
+        if request.priority == RequestPriority::Low {
+            Some(loads.queue(url.origin()))
+        } else {
+            if let Some(entry) = loads.0.lock().get(&url.origin()) {
+                entry.interactive.notify_waiters();
+            }
+            None
+        }
+    } else {
+        None
+    };
+    let _permit = if let Some(queue) = &queue {
+        // Bound the wait even when an earlier response stalls indefinitely.
+        tokio::select! {
+            biased;
+            _ = context.cancellation_listener.clone().cancellation_notified() => {
+                return Err(NetworkError::LoadCancelled);
+            },
+            permit = queue.slots.acquire() => permit.ok(),
+            // Give the interactive request a scheduling turn to reach Hyper,
+            // then release the burst without waiting for response headers.
+            _ = async {
+                queue.interactive.notified().await;
+                tokio::time::sleep(Duration::from_millis(4)).await;
+            } => None,
+            _ = tokio::time::sleep(Duration::from_millis(100)) => None,
+        }
+    } else {
+        None
+    };
+
     #[cfg(feature = "devtools")]
     let (destination, pipeline_id, browsing_context_id) = {
         let request = &fetch_params.request;

@@ -19,7 +19,7 @@ use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::fetch_controller::FetchController;
 use net_traits::request::{
     CorsSettings, CredentialsMode, Destination, Referrer, Request as NetTraitsRequest,
-    RequestBuilder, RequestId, RequestMode, ServiceWorkersMode,
+    RequestBuilder, RequestId, RequestMode, RequestPriority, ServiceWorkersMode,
 };
 use net_traits::{
     CoreResourceMsg, CoreResourceThread, ExposedMetadata, FetchChannels, FetchMetadata,
@@ -395,6 +395,13 @@ pub(crate) fn Fetch(
     // NOTE:   We already get the global object as an argument
     let mut request_builder =
         request_init_from_request(request).client(global.request_client(None));
+    // Only downgrade automatic fetches from a hidden Window. Do not mutate
+    // the caller's Request or override an explicit fetch priority.
+    if request_builder.priority == RequestPriority::Auto &&
+        global.downcast::<Window>().is_some_and(Window::throttled)
+    {
+        request_builder.priority = RequestPriority::Low;
+    }
     request_builder.retain_response_for_cache = pref!(dom_serviceworker_enabled) &&
         (global.is_secure_context() || global.origin().immutable().is_potentially_trustworthy());
 
