@@ -831,6 +831,50 @@ pub(crate) struct NavigationSnapshot {
 }
 
 impl Navigation {
+    // Live child documents keep their own entry objects. Reconcile the other
+    // documents' entries before the embedder observes the reactivated frame.
+    pub(crate) fn sync_traversed_entries(cx: &mut JSContext, previous: &Window, window: &Window) {
+        let source = previous.Document();
+        let target = window.Document();
+        if !target.origin().is_tuple() || source.origin().immutable() != target.origin().immutable()
+        {
+            return;
+        }
+        let from = source.history(cx).navigation();
+        let to = target.history(cx).navigation();
+        let current = to.current.get();
+        let entries = from.entries.borrow();
+        if entries
+            .get(current)
+            .is_none_or(|entry| entry.key() != to.entries.borrow()[current].key())
+        {
+            return;
+        }
+        let hide_url = source.get_referrer_policy() == net_traits::ReferrerPolicy::NoReferrer;
+        for (index, entry) in entries.iter().enumerate() {
+            if to
+                .entries
+                .borrow()
+                .get(index)
+                .is_some_and(|old| old.belongs_to_document())
+            {
+                continue;
+            }
+            let data = entry.snapshot(false, hide_url && entry.belongs_to_document());
+            let restored = NavigationHistoryEntry::restore(cx, window, index, data);
+            let mut destination = to.entries.borrow_mut();
+            if index == destination.len() {
+                destination.push(Dom::from_ref(&*restored));
+            } else {
+                destination[index].detach();
+                destination[index] = Dom::from_ref(&*restored);
+            }
+        }
+        for removed in to.entries.borrow_mut().drain(entries.len()..) {
+            removed.detach();
+        }
+    }
+
     pub(crate) fn save_snapshot(
         &self,
         url: &ServoUrl,

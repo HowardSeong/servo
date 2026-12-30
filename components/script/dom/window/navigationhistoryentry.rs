@@ -148,6 +148,10 @@ pub(crate) struct EntrySnapshot {
 }
 
 impl NavigationHistoryEntry {
+    pub(crate) fn belongs_to_document(&self) -> bool {
+        self.same_document
+    }
+
     pub(crate) fn snapshot(&self, reload: bool, hide_url: bool) -> EntrySnapshot {
         EntrySnapshot {
             key: self.key.clone(),

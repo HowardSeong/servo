@@ -3349,6 +3349,7 @@ impl ScriptThread {
         let Some(frame_element) = frame_element else {
             return;
         };
+        let previous_pipeline = frame_element.pipeline_id();
         if !frame_element.update_pipeline_id(cx, new_pipeline_id, reason) {
             return;
         };
@@ -3372,6 +3373,13 @@ impl ScriptThread {
             None,
             new_pipeline_id,
         );
+        if reason == UpdatePipelineIdReason::Traversal && previous_pipeline != Some(new_pipeline_id) {
+            let previous = previous_pipeline.and_then(|id| self.documents.borrow().find_window(id));
+            if let Some(previous) = previous {
+                crate::dom::navigation::Navigation::sync_traversed_entries(cx, &previous, &window);
+            }
+            frame_element.run_iframe_load_event_steps(cx);
+        }
     }
 
     fn handle_update_history_state_msg(
