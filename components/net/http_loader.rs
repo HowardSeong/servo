@@ -210,6 +210,7 @@ impl HttpState {
         request: &Request,
         client: net_traits::ServiceWorkerFetchClient,
         controller: servo_base::id::ServiceWorkerId,
+        controller_origin: ImmutableOrigin,
     ) -> Result<Option<Response>, ()> {
         let body = if let Some(body) = &request.body {
             let (reply, port) = ipc::channel().map_err(|_| ())?;
@@ -245,7 +246,7 @@ impl HttpState {
         let manager = self
             .sw_managers
             .read()
-            .get(&url.origin())
+            .get(&controller_origin)
             .cloned()
             .ok_or(())?;
         let mut headers = request.headers.clone();
@@ -257,7 +258,7 @@ impl HttpState {
             UrlWithBlobClaim::for_url(url.clone()).map_err(|_| ())?,
             request.referrer.clone(),
         )
-        .origin(url.origin())
+        .origin(controller_origin)
         .mode(request.mode.clone())
         .method(request.method.clone())
         .destination(request.destination)
@@ -289,14 +290,47 @@ impl HttpState {
             .await
             .map_err(|_| ())?
             .map_err(|_| ())??;
-        Ok(result.map(|custom| {
-            let mut response =
-                Response::new(url, ResourceFetchTiming::new(ResourceTimingType::None));
-            response.status = custom.raw_status;
-            response.headers = custom.headers;
-            *response.body.lock() = ResponseBody::Done(custom.body);
-            response
-        }))
+        use net_traits::WorkerResponse;
+        let (custom, filter) = match result {
+            None => return Ok(None),
+            Some(WorkerResponse::Basic(response)) => (response, ResponseType::Basic),
+            Some(WorkerResponse::Cors(response)) if request.mode != RequestMode::SameOrigin => {
+                (response, ResponseType::Cors)
+            },
+            Some(WorkerResponse::Opaque(mut internal, handle))
+                if request.mode == RequestMode::NoCors =>
+            {
+                // Keep the body inside the network pipeline. Resource consumers
+                // may use it, but script must get an opaque filtered response.
+                let (reply, receiver) = servo_base::generic_channel::channel().ok_or(())?;
+                handle.send(reply).map_err(|_| ())?;
+                let bytes = tokio::task::spawn_blocking(move || {
+                    receiver.try_recv_timeout(Duration::from_secs(30))
+                })
+                .await
+                .map_err(|_| ())?
+                .map_err(|_| ())?
+                .map_err(|_| ())?;
+                *internal.body.lock() = ResponseBody::Done(bytes.to_vec());
+                internal.headers.remove("set-cookie");
+                internal.headers.remove("set-cookie2");
+                return Ok(Some(internal.to_filtered(ResponseType::Opaque)));
+            },
+            _ => return Err(()),
+        };
+        let mut response = Response::new(url, ResourceFetchTiming::new(ResourceTimingType::None));
+        response.status = custom.raw_status;
+        response.headers = custom.headers;
+        if filter == ResponseType::Cors {
+            // The worker only supplied the headers visible on the filtered DOM response.
+            response.cors_exposed_header_name_list = response
+                .headers
+                .keys()
+                .map(|name| name.as_str().to_owned())
+                .collect();
+        }
+        *response.body.lock() = ResponseBody::Done(custom.body);
+        Ok(Some(response.to_filtered(filter)))
     }
 
     async fn request_authentication(
@@ -1082,19 +1116,23 @@ pub(crate) async fn http_fetch(
     if request.service_workers_mode == ServiceWorkersMode::All {
         controller = context.state.navigation_controller(request).await;
         // Steps 3.1–3.5. A rejected respondWith must never fall through to the network.
-        // Subresources inherit the controller of their client, even outside
-        // its registration path. Cross-origin requests need filtered responses.
+        // The controlling registration belongs to the client, even when its
+        // subresource is hosted by a different origin.
         let target = if request.is_subresource_request() {
             request.client.as_ref().and_then(|client| {
-                if client.origin == Origin::Origin(request.current_url().origin())
-                    && request.origin == client.origin
-                {
-                    client.service_worker.map(|(worker, id)| {
-                        (worker, net_traits::ServiceWorkerFetchClient::Existing(id))
-                    })
-                } else {
-                    None
+                let Origin::Origin(origin) = &client.origin else {
+                    return None;
+                };
+                if request.origin != client.origin {
+                    return None;
                 }
+                client.service_worker.map(|(worker, id)| {
+                    (
+                        worker,
+                        net_traits::ServiceWorkerFetchClient::Existing(id),
+                        origin.clone(),
+                    )
+                })
             })
         } else {
             controller.as_ref().and_then(|worker| {
@@ -1108,11 +1146,16 @@ pub(crate) async fn http_fetch(
                             .map(|(_, id)| *id),
                         reserved: worker.reserved_client?,
                     },
+                    worker.scope_url.origin(),
                 ))
             })
         };
-        if let Some((id, client)) = target {
-            response = match context.state.worker_response(request, client, id).await {
+        if let Some((id, client, origin)) = target {
+            response = match context
+                .state
+                .worker_response(request, client, id, origin)
+                .await
+            {
                 Ok(result) => result,
                 Err(()) => {
                     return Response::network_error(NetworkError::ResourceLoadError(
@@ -1196,6 +1239,11 @@ pub(crate) async fn http_fetch(
     let mut response = response.unwrap();
 
     // The controller belongs to this navigation, never to a cached response.
+    // Worker responses can already be filtered. Navigation consumes the
+    // internal metadata, while a filtered view keeps its own metadata.
+    if let Some(internal) = response.internal_response.as_mut() {
+        internal.controller.clone_from(&controller);
+    }
     response.controller = controller;
 
     // Step 5: If either request’s response tainting or response’s type is "opaque",

@@ -532,7 +532,9 @@ impl ServiceWorkerManager {
                 if worker.id != mediator.controller { return None; }
                 Some((worker, registration.threads.get(&worker.id)?))
             })
-            && worker.script_url.origin() == mediator.request.url.url().origin()
+            && mediator.request.origin == net_traits::request::Origin::Origin(worker.script_url.origin())
+            && (matches!(mediator.client, net_traits::ServiceWorkerFetchClient::Existing(_))
+                || worker.script_url.origin() == mediator.request.url.url().origin())
             // clients.claim() can dispatch controllerchange while an
             // activation extension still depends on a client request.
             && worker.is_active()

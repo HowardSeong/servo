@@ -9,7 +9,7 @@ use http::StatusCode;
 use js::context::JSContext;
 use js::realm::CurrentRealm;
 use js::rust::{HandleObject, HandleValue};
-use net_traits::{CustomResponse, CustomResponseRequest};
+use net_traits::{CustomResponse, CustomResponseRequest, WorkerResponse};
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use servo_base::generic_channel::GenericCallback;
 use stylo_atoms::Atom;
@@ -34,7 +34,7 @@ use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::{Promise, TracedPromise};
 use script_bindings::cell::DomRefCell;
 
-type FetchResult = Result<Option<CustomResponse>, ()>;
+type FetchResult = Result<Option<WorkerResponse>, ()>;
 
 #[derive(Clone, MallocSizeOf)]
 struct Reply {
@@ -69,6 +69,23 @@ impl Callback for FetchFulfilled {
             self.0.send(Err(()));
             return;
         };
+        if response.Type() == ResponseType::Opaque {
+            match response.for_cache(cx) {
+                Ok((snapshot, None, Some(body))) => {
+                    self.0.send(Ok(Some(WorkerResponse::Opaque(
+                        Box::new(snapshot.to_actual()),
+                        body,
+                    ))));
+                },
+                _ => self.0.send(Err(())),
+            }
+            return;
+        }
+        let wrap = if response.Type() == ResponseType::Cors {
+            WorkerResponse::Cors
+        } else {
+            WorkerResponse::Basic
+        };
         if response.BodyUsed()
             || !matches!(
                 response.Type(),
@@ -88,8 +105,11 @@ impl Callback for FetchFulfilled {
         let raw_status =
             net_traits::http_status::HttpStatus::new(status, response.StatusText().into());
         let Some(stream) = response.GetBody() else {
-            self.0
-                .send(Ok(Some(CustomResponse::new(headers, raw_status, vec![]))));
+            self.0.send(Ok(Some(wrap(CustomResponse::new(
+                headers,
+                raw_status,
+                vec![],
+            )))));
             return;
         };
         let Ok(reader) = stream.acquire_default_reader(cx) else {
@@ -101,11 +121,11 @@ impl Callback for FetchFulfilled {
         reader.read_all_bytes(
             cx,
             Rc::new(move |_, bytes| {
-                success.send(Ok(Some(CustomResponse::new(
+                success.send(Ok(Some(wrap(CustomResponse::new(
                     headers.clone(),
                     raw_status.clone(),
                     bytes,
-                ))));
+                )))));
             }),
             Rc::new(move |_, _| {
                 failure.send(Err(()));

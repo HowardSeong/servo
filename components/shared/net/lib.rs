@@ -138,9 +138,18 @@ pub enum ServiceWorkerFetchClient {
     },
 }
 
+/// A worker-created response is basic. Network responses keep their existing
+/// visibility, including opaque bodies that must never enter a JS-visible stream.
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub enum WorkerResponse {
+    Basic(CustomResponse),
+    Cors(CustomResponse),
+    Opaque(Box<Response>, OpaqueResponseBody),
+}
+
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct CustomResponseRequest {
-    pub response_chan: GenericCallback<Result<Option<CustomResponse>, ()>>,
+    pub response_chan: GenericCallback<Result<Option<WorkerResponse>, ()>>,
     pub client: ServiceWorkerFetchClient,
     pub controller: ServiceWorkerId,
     pub body: Option<servo_base::generic_channel::GenericSharedMemory>,
