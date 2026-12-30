@@ -328,7 +328,7 @@ impl ServiceWorkerGlobalScope {
             );
             let (response_url, bytes, muted_errors) = self
                 .upcast::<WorkerGlobalScope>()
-                .fetch_classic_import(cx, url)
+                .fetch_worker_import(cx, url)
                 .map_err(|_| JobError::TypeError)?;
             let unchanged = bytes == old.bytes;
             self.checked_imports.borrow_mut().push(
@@ -353,6 +353,7 @@ impl ServiceWorkerGlobalScope {
         browsing_context_id: BrowsingContextId,
         webview_id: WebViewId,
         worker_url: ServoUrl,
+        worker_type: WorkerType,
         from_devtools_receiver: Option<RoutedReceiver<WorkerDevtoolsControlMsg>>,
         runtime: Runtime,
         own_sender: Sender<ServiceWorkerScriptMsg>,
@@ -372,7 +373,7 @@ impl ServiceWorkerGlobalScope {
                 webview_id,
                 browsing_context_id,
                 DOMString::new(),
-                WorkerType::Classic, // FIXME(cybai): Should be provided from `Run Service Worker`
+                worker_type,
                 worker_url,
                 runtime,
                 from_devtools_receiver,
@@ -409,6 +410,7 @@ impl ServiceWorkerGlobalScope {
         browsing_context_id: BrowsingContextId,
         webview_id: WebViewId,
         worker_url: ServoUrl,
+        worker_type: WorkerType,
         from_devtools_receiver: Option<RoutedReceiver<WorkerDevtoolsControlMsg>>,
         runtime: Runtime,
         own_sender: Sender<ServiceWorkerScriptMsg>,
@@ -430,6 +432,7 @@ impl ServiceWorkerGlobalScope {
             browsing_context_id,
             webview_id,
             worker_url,
+            worker_type,
             from_devtools_receiver,
             runtime,
             own_sender,
@@ -477,6 +480,7 @@ impl ServiceWorkerGlobalScope {
         previous_source: Option<ScriptSnapshot>,
     ) -> JoinHandle<()> {
         let ScopeThings {
+            is_module,
             script_url,
             init,
             worker_load_origin,
@@ -553,6 +557,11 @@ impl ServiceWorkerGlobalScope {
                     browsing_context_id,
                     webview_id,
                     script_url.clone(),
+                    if is_module {
+                        WorkerType::Module
+                    } else {
+                        WorkerType::Classic
+                    },
                     devtools_mpsc_port,
                     runtime,
                     own_sender,
@@ -666,23 +675,34 @@ impl ServiceWorkerGlobalScope {
                     let mut realm = realm.current_realm();
                     define_all_exposed_interfaces(&mut realm, global_scope);
 
-                    let script = global_scope.create_a_classic_script(
-                        &mut realm,
-                        String::from_utf8_lossy(&source),
-                        url,
-                        ScriptOptions::External,
-                        ScriptFetchOptions::default(),
-                        Some(IntroductionType::WORKER),
-                        1,
-                    );
-                    global_scope.run_a_classic_script(
-                        &mut realm,
-                        script,
-                        RethrowErrors::No,
-                        None, // return_value
-                    )
+                    if is_module {
+                        crate::scripting::script_module::run_service_worker_module(
+                            &mut realm,
+                            global_scope,
+                            url,
+                            &source,
+                        )
+                    } else {
+                        let script = global_scope.create_a_classic_script(
+                            &mut realm,
+                            String::from_utf8_lossy(&source),
+                            url,
+                            ScriptOptions::External,
+                            ScriptFetchOptions::default(),
+                            Some(IntroductionType::WORKER),
+                            1,
+                        );
+                        global_scope
+                            .run_a_classic_script(
+                                &mut realm,
+                                script,
+                                RethrowErrors::No,
+                                None, // return_value
+                            )
+                            .is_ok()
+                    }
                 };
-                if evaluated.is_err() {
+                if !evaluated {
                     report_startup(Err(JobError::TypeError));
                     global_scope.tear_down();
                     worker_global_scope.clear_js_runtime();

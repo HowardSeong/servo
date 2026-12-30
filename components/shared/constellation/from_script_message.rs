@@ -300,6 +300,7 @@ pub enum NavigationHistoryBehavior {
 /// Entities required to spawn service workers
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct ScopeThings {
+    pub is_module: bool,
     /// script resource url
     pub script_url: ServoUrl,
     /// network load origin of the resource
@@ -551,12 +552,15 @@ impl Job {
 impl PartialEq for Job {
     /// Equality criteria as described in <https://w3c.github.io/ServiceWorker/#dfn-job-equivalent>
     fn eq(&self, other: &Self) -> bool {
-        // TODO: match on job type, take worker type and `update_via_cache_mode` into account.
+        // TODO: match on job type, take `update_via_cache_mode` into account.
         let same_job = self.job_type == other.job_type;
         if same_job {
             match self.job_type {
                 JobType::Register | JobType::Update => {
-                    self.scope_url == other.scope_url && self.script_url == other.script_url
+                    self.scope_url == other.scope_url
+                        && self.script_url == other.script_url
+                        && self.scope_things.as_ref().map(|s| s.is_module)
+                            == other.scope_things.as_ref().map(|s| s.is_module)
                 },
                 JobType::Unregister => self.scope_url == other.scope_url,
             }

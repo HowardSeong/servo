@@ -3109,6 +3109,7 @@ where
                     |(pipeline_id, browsing_context_id, webview_id, script_url)| {
                         let worker_id = WorkerId::new();
                         Box::new(ScopeThings {
+                            is_module: false,
                             script_url,
                             browsing_context_id,
                             webview_id,

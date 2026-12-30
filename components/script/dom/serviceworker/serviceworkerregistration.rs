@@ -200,6 +200,7 @@ impl ServiceWorkerRegistration {
             .webview_id()
             .expect("Service worker must have a WebViewId");
         ScopeThings {
+            is_module: false,
             script_url,
             init,
             worker_load_origin,

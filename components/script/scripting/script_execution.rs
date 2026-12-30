@@ -328,14 +328,14 @@ impl GlobalScope {
         &self,
         cx: &mut JSContext,
         module_tree: RootedTraceableBox<Rc<ModuleTree>>,
-    ) {
+    ) -> bool {
         // Step 1. Let settings be the settings object of script.
         // NOTE(pylbrecht): "settings" is `self` here.
 
         // Step 2. Check if we can run script with settings. If this returns "do not run", then
         // return a promise resolved with undefined.
         if !self.can_run_script() {
-            return;
+            return false;
         }
 
         // Step 3. Record module script execution start time given script.
@@ -357,7 +357,7 @@ impl GlobalScope {
                     Some(Box::new(ReportErrorRejectionHandler)),
                 );
                 evaluation_promise.append_native_handler(cx, &handler);
-                return;
+                return false;
             }
 
             // Step 7.1. Otherwise: Let record be script's record.
@@ -383,7 +383,11 @@ impl GlobalScope {
                     ModuleErrorBehaviour::ReportModuleErrorsAsync,
                 )
             };
-        });
+            matches!(
+                unsafe { js::rust::wrappers2::GetPromiseState(evaluation_promise.handle()) },
+                js::jsapi::PromiseState::Fulfilled
+            )
+        })
     }
 
     /// <https://html.spec.whatwg.org/multipage/#check-if-we-can-run-script>

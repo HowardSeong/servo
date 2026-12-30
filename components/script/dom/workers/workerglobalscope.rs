@@ -434,7 +434,39 @@ pub(crate) struct WorkerGlobalScope {
 impl WorkerGlobalScope {
     /// Use the same request, CSP, response status and MIME checks for importScripts
     /// and the byte comparison performed by a service worker update.
-    pub(crate) fn fetch_classic_import(
+    pub(crate) fn load_worker_import(
+        &self,
+        cx: &mut JSContext,
+        url: net_traits::blob_url_store::UrlWithBlobClaim,
+    ) -> Result<(ServoUrl, Vec<u8>, bool), Error> {
+        let service_worker =
+            self.downcast::<crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope>();
+        let request_url = url.url();
+        let cached = service_worker
+            .map(|worker| worker.lookup_import(&request_url))
+            .transpose()?
+            .flatten();
+        let (url, bytes, muted_errors) = if let Some(script) = cached {
+            (script.response_url, script.bytes, script.muted_errors)
+        } else {
+            let (url, bytes, muted_errors) = self.fetch_worker_import(cx, url)?;
+
+            // Record successful fetches before evaluation, including nested imports.
+            if let Some(worker) = service_worker {
+                worker.remember_import(storage_traits::worker_registry::ImportedScript {
+                    request_url,
+                    response_url: url.clone(),
+                    bytes: bytes.clone(),
+                    muted_errors,
+                });
+            }
+            (url, bytes, muted_errors)
+        };
+
+        Ok((url, bytes, muted_errors))
+    }
+
+    pub(crate) fn fetch_worker_import(
         &self,
         cx: &mut JSContext,
         url: net_traits::blob_url_store::UrlWithBlobClaim,
@@ -443,10 +475,17 @@ impl WorkerGlobalScope {
         let request =
             RequestBuilder::new(global_scope.webview_id(), url, global_scope.get_referrer())
                 .destination(Destination::Script)
-                .credentials_mode(CredentialsMode::Include)
                 .parser_metadata(ParserMetadata::NotParserInserted)
-                .use_url_credentials(true)
                 .with_global_scope(global_scope);
+        let request = if self.worker_type == WorkerType::Module {
+            request
+                .mode(net_traits::request::RequestMode::CorsMode)
+                .credentials_mode(CredentialsMode::CredentialsSameOrigin)
+        } else {
+            request
+                .credentials_mode(CredentialsMode::Include)
+                .use_url_credentials(true)
+        };
 
         // https://html.spec.whatwg.org/multipage/#fetch-a-classic-worker-imported-script
         let (url, bytes, muted_errors) = match load_whole_resource(
@@ -986,30 +1025,7 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
         }
 
         for url in urls {
-            let service_worker =
-                self.downcast::<crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope>();
-            let request_url = url.url();
-            let cached = service_worker
-                .map(|worker| worker.lookup_import(&request_url))
-                .transpose()?
-                .flatten();
-            let (url, bytes, muted_errors) = if let Some(script) = cached {
-                (script.response_url, script.bytes, script.muted_errors)
-            } else {
-                let (url, bytes, muted_errors) = self.fetch_classic_import(cx, url)?;
-
-                // Record successful fetches before evaluation, including nested imports.
-                if let Some(worker) = service_worker {
-                    worker.remember_import(storage_traits::worker_registry::ImportedScript {
-                        request_url,
-                        response_url: url.clone(),
-                        bytes: bytes.clone(),
-                        muted_errors,
-                    });
-                }
-                (url, bytes, muted_errors)
-            };
-
+            let (url, bytes, muted_errors) = self.load_worker_import(cx, url)?;
             // Step 8. Let sourceText be the result of UTF-8 decoding bodyBytes.
             let (source, _) = UTF_8.decode_with_bom_removal(&bytes);
 

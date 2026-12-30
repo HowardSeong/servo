@@ -497,7 +497,7 @@ impl ServiceWorkerContainer {
         script_url: Option<ServoUrl>,
         promise: &RootedPromise,
         referrer: ServoUrl,
-        _worker_type: WorkerType,
+        worker_type: WorkerType,
         _update_via_cache: ServiceWorkerUpdateViaCache,
     ) {
         // Step 1. Set scriptURL to the result of running
@@ -544,8 +544,9 @@ impl ServiceWorkerContainer {
         // Step 7. Let job be the result of running Create Job with register,
         // storage key, scopeURL, scriptURL, promise, and client.
         let result_handler = self.result_callback(Some(promise));
-        let scope_things =
+        let mut scope_things =
             ServiceWorkerRegistration::create_scope_things(client, script_url.clone());
+        scope_things.is_module = worker_type == WorkerType::Module;
         let job = Job::create_job(
             JobType::Register,
             scope_url,

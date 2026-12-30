@@ -53,6 +53,7 @@ pub(crate) struct ServiceWorker {
     pub(crate) id: ServiceWorkerId,
     /// <https://w3c.github.io/ServiceWorker/#dfn-script-url>
     pub(crate) script_url: ServoUrl,
+    is_module: bool,
     /// A sender to the running service worker scope.
     is_private: bool,
     pub(crate) sender: Option<Sender<ServiceWorkerScriptMsg>>,
@@ -87,12 +88,14 @@ impl ServiceWorker {
 
     fn new(
         script_url: ServoUrl,
+        is_module: bool,
         sender: Sender<ServiceWorkerScriptMsg>,
         id: ServiceWorkerId,
     ) -> ServiceWorker {
         ServiceWorker {
             id,
             script_url,
+            is_module,
             sender: Some(sender),
             is_private: false,
             state: ServiceWorkerState::Parsed,
@@ -420,6 +423,7 @@ impl ServiceWorkerManager {
             }
             let mut things = template.clone();
             things.script_url = record.url.clone();
+            things.is_module = record.is_module;
             things.init.worker_id = servo_base::id::WorkerId::new();
             #[cfg(feature = "devtools")]
             {
@@ -429,6 +433,7 @@ impl ServiceWorkerManager {
             registration.active_worker = Some(ServiceWorker {
                 id: ServiceWorkerId::new(),
                 script_url: record.url.clone(),
+                is_module: record.is_module,
                 sender: None,
                 is_private: false,
                 state: ServiceWorkerState::Activated,
@@ -700,6 +705,7 @@ impl ServiceWorkerManager {
                         && let Some(registry) = &self.registry
                     {
                         let record = InstalledScript {
+                            is_module: worker.is_module,
                             scope: scope.clone(),
                             imports: thread.imports.as_ref().clone(),
                             url: worker.script_url.clone(),
@@ -1063,8 +1069,11 @@ impl ServiceWorkerManager {
             if job.job_type != JobType::Update
                 && newest_worker.is_some()
                 && newest_worker.as_ref().unwrap().script_url == job.script_url
+                && job.scope_things.as_ref().is_some_and(|things| {
+                    things.is_module == newest_worker.as_ref().unwrap().is_module
+                })
             {
-                // TODO: Check worker type and cache mode.
+                // TODO: Check cache mode.
 
                 // Step 5.2.1: Invoke Resolve Job Promise with job and registration.
                 let client = job.client.clone();
@@ -1308,11 +1317,16 @@ impl ServiceWorkerManager {
                     return;
                 }
 
-                let scope_things = job
+                let mut scope_things = job
                     .scope_things
                     .clone()
                     .expect("Update job should have scope things.");
 
+                if job.job_type == JobType::Update
+                    && let Some(worker) = &newest_worker
+                {
+                    scope_things.is_module = worker.is_module;
+                }
                 let image_cache = self.image_cache_factory.create(
                     scope_things.webview_id,
                     scope_things.init.pipeline_id,
@@ -1321,7 +1335,9 @@ impl ServiceWorkerManager {
                 );
 
                 let previous = newest_worker.as_ref().and_then(|worker| {
-                    if worker.script_url != job.script_url {
+                    if worker.script_url != job.script_url
+                        || worker.is_module != scope_things.is_module
+                    {
                         return None;
                     }
                     registration
@@ -1558,7 +1574,12 @@ fn update_serviceworker(
         .expect("Couldn't receive a context for worker.");
 
     (
-        ServiceWorker::new(scope_things.script_url, sender, worker_id),
+        ServiceWorker::new(
+            scope_things.script_url,
+            scope_things.is_module,
+            sender,
+            worker_id,
+        ),
         join_handle,
         control_sender,
         context,

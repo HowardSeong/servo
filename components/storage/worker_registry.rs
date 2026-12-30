@@ -10,7 +10,7 @@ use storage_traits::worker_registry::{InstalledScript, Operation, Registry};
 
 fn read(db: &Connection, origin: &ImmutableOrigin) -> rusqlite::Result<Vec<InstalledScript>> {
     let mut query = db.prepare(
-        "SELECT scope,url,source,imports FROM registrations WHERE origin=? ORDER BY rowid",
+        "SELECT scope,url,source,imports,is_module FROM registrations WHERE origin=? ORDER BY rowid",
     )?;
     let mut rows = query.query([origin.ascii_serialization().as_ref()])?;
     let mut scripts = vec![];
@@ -30,6 +30,7 @@ fn read(db: &Connection, origin: &ImmutableOrigin) -> rusqlite::Result<Vec<Insta
                 scope,
                 url,
                 source: row.get(2)?,
+                is_module: row.get(4)?,
                 imports,
             });
         }
@@ -56,6 +57,11 @@ fn open(directory: &DataDirectory) -> Result<Registry, Box<dyn std::error::Error
     {
         db.execute_batch(
             "ALTER TABLE registrations ADD COLUMN imports BLOB NOT NULL DEFAULT X'00'",
+        )?;
+    }
+    if !db.column_exists(None, "registrations", "is_module")? {
+        db.execute_batch(
+            "ALTER TABLE registrations ADD COLUMN is_module INTEGER NOT NULL DEFAULT 0",
         )?;
     }
     let mut origins = std::collections::HashSet::new();
@@ -86,9 +92,9 @@ fn open(directory: &DataDirectory) -> Result<Registry, Box<dyn std::error::Error
                         && origin.is_potentially_trustworthy()
                         && postcard::to_stdvec(&script.imports).is_ok_and(|imports| {
                             db.execute(
-                                "INSERT INTO registrations(origin,scope,url,source,imports) VALUES (?,?,?,?,?)
-                                ON CONFLICT(origin,scope) DO UPDATE SET url=excluded.url,source=excluded.source,imports=excluded.imports",
-                                params![key.as_ref(),script.scope.as_str(),script.url.as_str(),script.source,imports],
+                                "INSERT INTO registrations(origin,scope,url,source,imports,is_module) VALUES (?,?,?,?,?,?)
+                                ON CONFLICT(origin,scope) DO UPDATE SET url=excluded.url,source=excluded.source,imports=excluded.imports,is_module=excluded.is_module",
+                                params![key.as_ref(),script.scope.as_str(),script.url.as_str(),script.source,imports,script.is_module],
                             ).is_ok()
                         });
                     let _ = reply.send(saved);

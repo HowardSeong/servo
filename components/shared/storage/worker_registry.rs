@@ -19,6 +19,7 @@ pub struct ImportedScript {
 
 #[derive(Deserialize, Serialize)]
 pub struct InstalledScript {
+    pub is_module: bool,
     pub scope: ServoUrl,
     pub url: ServoUrl,
     pub source: Vec<u8>,

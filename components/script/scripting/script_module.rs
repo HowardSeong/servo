@@ -226,6 +226,9 @@ impl ModuleTree {
         let mut source = transform_str_to_source_text(&module_source.source);
 
         unsafe {
+            if global.is::<crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope>() {
+                (*compile_options.ptr)._base.topLevelAwait = false;
+            }
             // Step 7. Let result be ParseModule(source, settings's realm, script).
             rooted!(&in(cx) let module_script = CompileModule1(cx, compile_options.ptr, &mut source));
 
@@ -574,38 +577,7 @@ impl FetchResponseListener for ModuleContext {
             _ => {},
         }
 
-        let callbacks = global.with_module_map(|module_map| {
-            match module_map
-                .safe_borrow_mut(cx.no_gc())
-                .entry(self.module_request.clone())
-            {
-                Entry::Occupied(mut entry) => {
-                    // Step 9. If moduleScript is null, then remove moduleMap[(url, moduleType)];
-                    // otherwise set moduleMap[(url, moduleType)] to moduleScript.
-                    let old_value = match module_script.as_ref() {
-                        None => entry.remove(),
-                        Some(module_script) => {
-                            entry.insert(ModuleStatus::Loaded(module_script.clone()))
-                        },
-                    };
-
-                    match old_value {
-                        ModuleStatus::Loaded(_) => None,
-                        ModuleStatus::Fetching(callbacks) => Some(callbacks),
-                    }
-                },
-                Entry::Vacant(_) => None,
-            }
-        });
-
-        if let Some(callbacks) = callbacks {
-            // Step 10. For each callback of callbacks: run callback given moduleScript.
-            for callback in callbacks {
-                (callback)(cx, module_script.clone());
-            }
-        } else {
-            error!("Processing response for a non pending module request");
-        }
+        finish_module_request(cx, global, self.module_request.clone(), module_script);
     }
 
     fn process_csp_violations(
@@ -1089,6 +1061,92 @@ fn fetch_the_descendants_and_link_module_script(
     load_requested_modules(cx, record.handle(), state);
 }
 
+fn finish_module_request(
+    cx: &mut JSContext,
+    global: &GlobalScope,
+    request: ModuleRequest,
+    module_script: Option<Rc<ModuleTree>>,
+) {
+    let callbacks = global.with_module_map(|module_map| {
+        match module_map.safe_borrow_mut(cx.no_gc()).entry(request) {
+            Entry::Occupied(mut entry) => {
+                // Step 9. If moduleScript is null, then remove moduleMap[(url, moduleType)];
+                // otherwise set moduleMap[(url, moduleType)] to moduleScript.
+                let old_value = match module_script.as_ref() {
+                    None => entry.remove(),
+                    Some(module_script) => {
+                        entry.insert(ModuleStatus::Loaded(module_script.clone()))
+                    },
+                };
+
+                match old_value {
+                    ModuleStatus::Loaded(_) => None,
+                    ModuleStatus::Fetching(callbacks) => Some(callbacks),
+                }
+            },
+            Entry::Vacant(_) => None,
+        }
+    });
+
+    if let Some(callbacks) = callbacks {
+        // Step 10. For each callback of callbacks: run callback given moduleScript.
+        for callback in callbacks {
+            (callback)(cx, module_script.clone());
+        }
+    } else {
+        error!("Processing response for a non pending module request");
+    }
+}
+
+// The service worker startup algorithm has already fetched and validated
+// the entry response, or restored its bytes from the installed resource map.
+pub(crate) fn run_service_worker_module(
+    cx: &mut JSContext,
+    global: &GlobalScope,
+    url: ServoUrl,
+    source: &[u8],
+) -> bool {
+    let script = {
+        let mut realm = enter_auto_realm(cx, global);
+        ModuleTree::create_a_javascript_module_script(
+            &mut realm.current_realm(),
+            UTF_8.decode_with_bom_removal(source).0,
+            global,
+            &url,
+            ScriptFetchOptions::default(),
+            true,
+            1,
+            Some(IntroductionType::WORKER),
+        )
+    };
+    global.with_module_map(|map| {
+        map.safe_borrow_mut(cx.no_gc()).insert(
+            (url, ModuleType::JavaScript),
+            ModuleStatus::Loaded(script.clone()),
+        );
+    });
+    let result = Rc::new(std::cell::Cell::new(false));
+    let completion = result.clone();
+    let worker = DomRoot::from_ref(global);
+    fetch_the_descendants_and_link_module_script(
+        cx,
+        global,
+        script,
+        global.request_client(Some(cx.no_gc())),
+        Destination::ServiceWorker,
+        move |cx, module| {
+            if let Some(module) = module {
+                completion.set(worker.run_a_module_script(cx, RootedTraceableBox::new(module)));
+            }
+        },
+    );
+    global
+        .downcast::<WorkerGlobalScope>()
+        .unwrap()
+        .perform_a_microtask_checkpoint(cx);
+    result.get()
+}
+
 /// <https://html.spec.whatwg.org/multipage/#fetch-a-single-module-script>
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn fetch_a_single_module_script(
@@ -1148,6 +1206,36 @@ pub(crate) fn fetch_a_single_module_script(
     });
 
     if occupied {
+        return;
+    }
+
+    // Static service worker imports participate in installation, update
+    // byte comparisons and offline replay, just like importScripts resources.
+    if let Some(worker) =
+        global.downcast::<crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope>()
+    {
+        let script = if matches!(module_type, ModuleType::JavaScript) {
+            worker
+                .upcast::<WorkerGlobalScope>()
+                .load_worker_import(cx, url)
+                .ok()
+                .map(|(url, bytes, _)| {
+                    let mut realm = enter_auto_realm(cx, global);
+                    ModuleTree::create_a_javascript_module_script(
+                        &mut realm.current_realm(),
+                        UTF_8.decode_with_bom_removal(&bytes).0,
+                        global,
+                        &url,
+                        options,
+                        true,
+                        1,
+                        introduction_type,
+                    )
+                })
+        } else {
+            None
+        };
+        finish_module_request(cx, global, module_request, script);
         return;
     }
 
