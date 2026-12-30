@@ -1412,7 +1412,9 @@ where
                         claim: claim.clone(),
                     });
                 }
-                let _ = reply.send(true);
+                if let Some(reply) = reply {
+                    let _ = reply.send(true);
+                }
             },
             ServiceWorkerManagerMsg::UpdateWorkerState {
                 worker_id,

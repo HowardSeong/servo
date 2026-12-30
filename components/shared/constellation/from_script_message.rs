@@ -95,13 +95,15 @@ pub struct ServiceWorkerClaim {
     pub is_private: bool,
     pub controller: net_traits::ServiceWorkerController,
     pub state: ServiceWorkerState,
+    /// During activation only clients of the outgoing controller change hands.
+    pub previous_controller: Option<ServiceWorkerId>,
     pub nested_scopes: Vec<ServoUrl>,
 }
 
 /// Messages sent from the service worker manager to the constellation.
 #[derive(Debug, Deserialize, Serialize)]
 pub enum ServiceWorkerManagerMsg {
-    ClaimClients(ServiceWorkerClaim, GenericCallback<bool>),
+    ClaimClients(ServiceWorkerClaim, Option<GenericCallback<bool>>),
     /// Collect live window clients for a service worker.
     QueryClients(
         ImmutableOrigin,

@@ -1873,7 +1873,9 @@ impl ScriptThread {
                             return;
                         }
                         let container = window.Navigator(cx).ServiceWorker(cx);
-                        if container.controller_id() == Some(controller.id) {
+                        let current = container.controller_id();
+                        if current == Some(controller.id) ||
+                            (claim.previous_controller.is_some() && current != claim.previous_controller) {
                             return;
                         }
                         let worker = global.get_serviceworker(cx, &controller.script_url, &controller.scope_url, controller.id);

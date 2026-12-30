@@ -61,6 +61,26 @@ pub(crate) struct ServiceWorker {
 }
 
 impl ServiceWorker {
+    fn client_claim(
+        &self,
+        scope_url: ServoUrl,
+        previous_controller: Option<ServiceWorkerId>,
+        nested_scopes: Vec<ServoUrl>,
+    ) -> servo_constellation_traits::ServiceWorkerClaim {
+        servo_constellation_traits::ServiceWorkerClaim {
+            is_private: self.is_private,
+            controller: net_traits::ServiceWorkerController {
+                reserved_client: None,
+                id: self.id,
+                scope_url,
+                script_url: self.script_url.clone(),
+            },
+            state: self.state.clone(),
+            previous_controller,
+            nested_scopes,
+        }
+    }
+
     fn is_active(&self) -> bool {
         matches!(self.state, ServiceWorkerState::Activating | ServiceWorkerState::Activated)
     }
@@ -228,12 +248,17 @@ impl ServiceWorkerRegistration {
     }
 
     /// <https://w3c.github.io/ServiceWorker/#activate>
-    fn activate(&mut self, constellation_sender: GenericSender<ServiceWorkerManagerMsg>) {
+    fn activate(
+        &mut self,
+        scope: ServoUrl,
+        constellation_sender: GenericSender<ServiceWorkerManagerMsg>,
+    ) {
         // Step 1: If registration’s waiting worker is null, abort these steps.
         if self.waiting_worker.is_none() {
             return;
         }
 
+        let previous_controller = self.active_worker.as_ref().map(|worker| worker.id);
         // Step 2: If registration’s active worker is not null, then:
         if let Some(active_worker) = self.active_worker.as_mut() {
             // Step 2.1: Terminate registration’s active worker.
@@ -281,8 +306,14 @@ impl ServiceWorkerRegistration {
         // to run the following substeps:
         // TODO.
 
-        // Step 8: For each service worker client client who is using registration:
-        // TODO.
+        // Step 8: Replace the controller of existing clients before the activate
+        // event. Unlike clients.claim(), this never claims uncontrolled windows.
+        if let Some(previous) = previous_controller
+            && let Some(worker) = self.active_worker.as_ref()
+        {
+            let claim = worker.client_claim(scope, Some(previous), Vec::new());
+            let _ = constellation_sender.send(ServiceWorkerManagerMsg::ClaimClients(claim, None));
+        }
 
         // Step 9: Let activeWorker be registration’s active worker.
         // TODO.
@@ -583,25 +614,19 @@ impl ServiceWorkerManager {
                     let _ = reply.send(false);
                     return true;
                 };
-                let claim = servo_constellation_traits::ServiceWorkerClaim {
-                    is_private: self.is_private,
-                    controller: net_traits::ServiceWorkerController {
-                        reserved_client: None,
-                        id,
-                        scope_url: scope.clone(),
-                        script_url: worker.script_url.clone(),
-                    },
-                    state: worker.state.clone(),
-                    nested_scopes: self
-                        .registrations
-                        .keys()
-                        .filter(|key| **key != scope && key.as_str().starts_with(scope.as_str()))
-                        .cloned()
-                        .collect(),
-                };
+                let nested_scopes = self
+                    .registrations
+                    .keys()
+                    .filter(|key| **key != scope && key.as_str().starts_with(scope.as_str()))
+                    .cloned()
+                    .collect();
+                let claim = worker.client_claim(scope, None, nested_scopes);
                 if self
                     .constellation_sender
-                    .send(ServiceWorkerManagerMsg::ClaimClients(claim, reply.clone()))
+                    .send(ServiceWorkerManagerMsg::ClaimClients(
+                        claim,
+                        Some(reply.clone()),
+                    ))
                     .is_err()
                 {
                     let _ = reply.send(false);
@@ -755,7 +780,7 @@ impl ServiceWorkerManager {
                 .and_then(|worker| registration.threads.get(&worker.id))
                 .is_some_and(|thread| thread.skip_waiting);
             if registration.active_worker.is_none() || skip {
-                registration.activate(self.constellation_sender.clone());
+                registration.activate(url, self.constellation_sender.clone());
             }
         }
     }
