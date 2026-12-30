@@ -547,6 +547,16 @@ impl Layout for LayoutThread {
         })
     }
     #[servo_tracing::instrument(skip_all)]
+    fn query_offset_size(&self, node: TrustedNodeAddress) -> Size2D<Au, CSSPixel> {
+        with_layout_state(|| {
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            node.with_fragments(|fragments| {
+                fragments.first().map(|fragment| fragment.offset_size()).unwrap_or_default()
+            })
+        })
+    }
+
+    #[servo_tracing::instrument(skip_all)]
     fn query_offset_parent(&self, node: TrustedNodeAddress) -> OffsetParentResponse {
         with_layout_state(|| {
             let node = unsafe { ServoLayoutNode::new(&node) };
@@ -2484,6 +2494,7 @@ impl ReflowPhases {
                 QueryMsg::OffsetParentQuery |
                 QueryMsg::ScrollingAreaOrOffsetQuery |
                 QueryMsg::TextIndexOrSegmentQuery => Self::StackingContextTreeConstruction,
+                QueryMsg::OffsetSizeQuery |
                 QueryMsg::ClientRectQuery |
                 QueryMsg::CurrentCSSZoomQuery |
                 QueryMsg::EffectiveOverflow |

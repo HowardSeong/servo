@@ -3579,6 +3579,11 @@ impl Window {
             .viewport_details(browsing_context_id)
     }
 
+    pub(crate) fn offset_size_query(&self, cx: &mut JSContext, node: &Node) -> Size2D<Au, CSSPixel> {
+        self.layout_reflow(cx, QueryMsg::OffsetSizeQuery);
+        self.layout.borrow().query_offset_size(node.to_trusted_node_address())
+    }
+
     #[expect(unsafe_code)]
     pub(crate) fn offset_parent_query(
         &self,

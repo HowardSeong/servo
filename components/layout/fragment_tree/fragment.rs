@@ -355,6 +355,20 @@ impl Fragment {
         }
     }
 
+    /// Offset dimensions use the same first border box as offsetParent.
+    /// Ancestor and sticky translations affect only its origin.
+    pub(crate) fn offset_size(&self) -> Size2D<Au, CSSPixel> {
+        match self {
+            Fragment::LayoutRoot(root) => root.inner().offset_size(),
+            Fragment::Box(fragment) | Fragment::Float(fragment) => fragment.border_rect().size,
+            Fragment::Positioning(fragment) => fragment.base.rect().size,
+            Fragment::Text(_) |
+            Fragment::AbsoluteOrFixedPositionedPlaceholder(_) |
+            Fragment::Image(_) |
+            Fragment::IFrame(_) => Size2D::zero(),
+        }
+    }
+
     pub(crate) fn client_rect(&self) -> Rect<i32, CSSPixel> {
         let Some(fragment) = self.retrieve_box_fragment() else {
             return Rect::zero();

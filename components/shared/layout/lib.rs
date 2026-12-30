@@ -37,7 +37,7 @@ pub use container_timing_record::ContainerTimingRecord;
 use embedder_traits::{
     NamedCursor, ScriptToEmbedderChan, Theme, UntrustedNodeAddress, ViewportDetails,
 };
-use euclid::{Point2D, Rect};
+use euclid::{Point2D, Rect, Size2D};
 use fonts::{FontContext, WebFontSetDifference};
 pub use largest_contentful_paint_candidate::LCPCandidate;
 pub use layout_damage::LayoutDamage;
@@ -455,6 +455,7 @@ pub trait Layout {
     fn query_client_rect(&self, node: TrustedNodeAddress) -> Rect<i32, CSSPixel>;
     fn query_current_css_zoom(&self, node: TrustedNodeAddress) -> f32;
     fn query_element_inner_outer_text(&self, node: TrustedNodeAddress) -> String;
+    fn query_offset_size(&self, node: TrustedNodeAddress) -> Size2D<Au, CSSPixel>;
     fn query_offset_parent(&self, node: TrustedNodeAddress) -> OffsetParentResponse;
 
     /// Displacement contributed by sticky boxes through the target's ancestors.
@@ -695,6 +696,7 @@ pub enum QueryMsg {
     InnerWindowDimensionsQuery,
     NodesFromPointQuery,
     OffsetParentQuery,
+    OffsetSizeQuery,
     ScrollParentQuery,
     ResolvedFontStyleQuery,
     /// A style query, with an optional [`PropertyId`], used to limit the phases
