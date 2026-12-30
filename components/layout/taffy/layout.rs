@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::sync::Arc;
 
 use app_units::Au;
@@ -84,6 +84,18 @@ struct ProvisionalGrid {
     block_size: std::cell::Cell<Option<(taffy::LayoutInput, Au)>>,
 }
 
+#[derive(Default)]
+struct CalcResults {
+    entries: [Cell<Option<(taffy::CalcHandle, u32, f32)>>; 4],
+    next_slot: Cell<usize>,
+}
+
+struct ItemSizing {
+    style: servo_arc::Arc<ComputedValues>,
+    parent_size: taffy::Size<Option<f32>>,
+    sizes: ContentBoxSizesAndPBM,
+}
+
 /// Layout parameters and intermediate results about a taffy container,
 /// grouped to avoid passing around many parameters
 struct TaffyContainerContext<'a> {
@@ -111,8 +123,10 @@ struct TaffyContainerContext<'a> {
     // Siblings sharing computed styles often resolve the same opposing
     // margins with the same percentage basis. Keep only the four most recent
     // misses, local to this layout context and its immutable source styles.
-    calc_results: [Cell<Option<(taffy::CalcHandle, u32, f32)>>; 4],
-    next_calc_slot: Cell<usize>,
+    calc_results: OnceCell<Box<CalcResults>>,
+    // Only CSS sizing inputs are shared. Each item still computes its own
+    // intrinsic contributions, baseline, and fragments.
+    last_item_sizing: Option<Box<ItemSizing>>,
 }
 
 impl TaffyContainerContext<'_> {
@@ -141,7 +155,7 @@ impl TaffyContainerContext<'_> {
             source_child_nodes: &grid.children,
             specific_layout_info: None,
             calc_results: Default::default(),
-            next_calc_slot: Cell::new(0),
+            last_item_sizing: None,
             child_specific_layout_infos: Vec::new(),
         };
         taffy::compute_grid_layout(
@@ -716,7 +730,8 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
 
     #[expect(unsafe_code)]
     fn resolve_calc_value(&self, val: taffy::CalcHandle, basis: f32) -> f32 {
-        for entry in &self.calc_results {
+        let cache = self.calc_results.get_or_init(Default::default);
+        for entry in &cache.entries {
             if let Some((handle, bits, result)) = entry.get() &&
                 handle == val && bits == basis.to_bits()
             {
@@ -732,9 +747,9 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
         //   not matter if the pointer is later destroyed.
         let calc = unsafe { &*(val.ptr() as *const CalcLengthPercentage) };
         let result = calc.resolve(CSSPixelLength::new(basis)).px();
-        let slot = self.next_calc_slot.get();
-        self.calc_results[slot].set(Some((val, basis.to_bits(), result)));
-        self.next_calc_slot.set((slot + 1) % self.calc_results.len());
+        let slot = cache.next_slot.get();
+        cache.entries[slot].set(Some((val, basis.to_bits(), result)));
+        cache.next_slot.set((slot + 1) % cache.entries.len());
         result
     }
 
@@ -871,8 +886,36 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                         );
                     (None, edges)
                 } else {
-                    let ContentBoxSizesAndPBM { content_box_sizes, pbm, .. } = layout_style
-                        .content_box_sizes_and_padding_border_margin(&child_containing_block);
+                    // For parallel items the containing writing mode is fixed
+                    // by this context, and the child basis above has no quirk.
+                    // Tables can override edges independently of their style.
+                    let shared = !orthogonal &&
+                        self.source_child_nodes.len() >= 16 &&
+                        matches!(&layout_style, LayoutStyle::Default(values)
+                            if std::ptr::eq(*values, &**style));
+                    let resolved = if !shared {
+                        layout_style.content_box_sizes_and_padding_border_margin(&child_containing_block)
+                    } else if let Some(previous) = &self.last_item_sizing &&
+                        previous.parent_size == inputs.parent_size &&
+                        std::ptr::eq(&*previous.style, &**style)
+                    {
+                        previous.sizes.clone()
+                    } else {
+                        let sizes = layout_style
+                            .content_box_sizes_and_padding_border_margin(&child_containing_block);
+                        let entry = ItemSizing {
+                            style: style.clone(),
+                            parent_size: inputs.parent_size,
+                            sizes: sizes.clone(),
+                        };
+                        if let Some(previous) = &mut self.last_item_sizing {
+                            **previous = entry;
+                        } else {
+                            self.last_item_sizing = Some(Box::new(entry));
+                        }
+                        sizes
+                    };
+                    let ContentBoxSizesAndPBM { content_box_sizes, pbm, .. } = resolved;
                     (Some(content_box_sizes), pbm)
                 };
                 let pb_sum = pbm.padding_border_sums.map(|v| v.to_f32_px());
@@ -1246,7 +1289,7 @@ impl TaffyContainer {
             source_child_nodes: &self.children,
             specific_layout_info: None,
             calc_results: Default::default(),
-            next_calc_slot: Cell::new(0),
+            last_item_sizing: None,
             child_specific_layout_infos: vec![None; self.children.len()],
         }
     }
@@ -1368,7 +1411,7 @@ impl TaffyContainer {
             source_child_nodes: &self.children,
             specific_layout_info: None,
             calc_results: Default::default(),
-            next_calc_slot: Cell::new(0),
+            last_item_sizing: None,
             child_specific_layout_infos: vec![None; self.children.len()],
         };
 
