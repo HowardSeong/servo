@@ -587,6 +587,9 @@ impl WorkletThread {
                 // TODO: configure the JS runtime (e.g. discourage GC, encourage agressive JIT)
                 debug!("Initializing worklet thread.");
                 thread_state::initialize(ThreadState::SCRIPT | ThreadState::IN_WORKER);
+                if init.primary_sender.same_channel(&init.cold_backup_sender) {
+                    servo_base::id::PipelineNamespace::auto_install();
+                }
                 let runtime = Runtime::new(None);
                 let mut cx = unsafe { runtime.cx() };
                 let mut thread = RootedTraceableBox::new(WorkletThread {

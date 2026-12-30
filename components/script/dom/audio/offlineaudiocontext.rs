@@ -19,6 +19,7 @@ use crate::dom::audio::audiobuffer::{AudioBuffer, MAX_SAMPLE_RATE, MIN_SAMPLE_RA
 use crate::dom::audio::audionode::MAX_CHANNEL_COUNT;
 use crate::dom::audio::baseaudiocontext::{BaseAudioContext, BaseAudioContextOptions};
 use crate::dom::audio::offlineaudiocompletionevent::OfflineAudioCompletionEvent;
+use crate::dom::bindings::codegen::Bindings::BaseAudioContextBinding::AudioContextState;
 use crate::dom::bindings::codegen::Bindings::BaseAudioContextBinding::BaseAudioContext_Binding::BaseAudioContextMethods;
 use crate::dom::bindings::codegen::Bindings::OfflineAudioContextBinding::{
     OfflineAudioContextMethods, OfflineAudioContextOptions,
@@ -27,12 +28,13 @@ use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
-use crate::dom::bindings::refcounted::Trusted;
+use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
 use crate::dom::window::Window;
+use servo_media::audio::block::FRAMES_PER_BLOCK;
 
 #[dom_struct]
 pub(crate) struct OfflineAudioContext {
@@ -44,6 +46,10 @@ pub(crate) struct OfflineAudioContext {
 }
 
 impl OfflineAudioContext {
+    pub(crate) fn can_resume_rendering(&self) -> bool {
+        self.rendering_started.get() && self.context.State() != AudioContextState::Closed
+    }
+
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     fn new_inherited(
         channel_count: u32,
@@ -97,6 +103,56 @@ impl OfflineAudioContext {
 }
 
 impl OfflineAudioContextMethods<crate::DomTypeHolder> for OfflineAudioContext {
+    /// <https://webaudio.github.io/web-audio-api/#dom-offlineaudiocontext-suspend>
+    fn Suspend(&self, cx: &mut CurrentRealm, time: Finite<f64>) -> RootedPromise {
+        let promise = Promise::new_in_realm(cx);
+        let samples = *time * *self.context.SampleRate() as f64;
+        let quantum = FRAMES_PER_BLOCK.0;
+        let frame = (samples.ceil() as u64)
+            .div_ceil(quantum)
+            .saturating_mul(quantum);
+        if samples < 0.
+            || frame >= self.length as u64
+            || self.context.State() == AudioContextState::Closed
+        {
+            promise.reject_error(cx, Error::InvalidState(None));
+            return promise;
+        }
+        let task_source = self
+            .global()
+            .task_manager()
+            .dom_manipulation_task_source()
+            .to_sendable();
+        let context = Trusted::new(self);
+        let pending = TrustedPromise::from(&promise);
+        let sent = self
+            .context
+            .audio_context_impl()
+            .lock()
+            .unwrap()
+            .suspend_at(
+                frame,
+                Box::new(move |stopped| {
+                    task_source.queue(task!(offline_suspension: move |cx| {
+                        let context = context.root();
+                        let pending = pending.root(cx);
+                        if !stopped || context.context.State() == AudioContextState::Closed {
+                            pending.reject_error(cx, Error::InvalidState(None));
+                            return;
+                        }
+                        context
+                            .context
+                            .set_state_attribute(AudioContextState::Suspended);
+                        pending.resolve_native(cx, &());
+                    }));
+                }),
+            );
+        if !sent {
+            promise.reject_error(cx, Error::InvalidState(None));
+        }
+        promise
+    }
+
     /// <https://webaudio.github.io/web-audio-api/#dom-offlineaudiocontext-offlineaudiocontext>
     fn Constructor(
         cx: &mut JSContext,
@@ -145,6 +201,7 @@ impl OfflineAudioContextMethods<crate::DomTypeHolder> for OfflineAudioContext {
             return promise;
         }
         self.rendering_started.set(true);
+        self.context.set_state_attribute(AudioContextState::Running);
 
         *self.pending_rendering_promise.safe_borrow_mut(cx.no_gc()) = Some(promise.to_traced());
 
@@ -198,6 +255,7 @@ impl OfflineAudioContextMethods<crate::DomTypeHolder> for OfflineAudioContext {
                             .unwrap()
                             .root(cx)
                     };
+                    this.context.set_state_attribute(AudioContextState::Closed);
                     promise.resolve_native(cx, &buffer);
                     let global = &this.global();
                     let window = global.as_window();

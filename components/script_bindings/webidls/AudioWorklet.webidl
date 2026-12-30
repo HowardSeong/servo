@@ -4,4 +4,6 @@
 
 // https://webaudio.github.io/web-audio-api/#AudioWorklet
 [SecureContext, Pref="dom_worklet_enabled", Exposed=Window]
-interface AudioWorklet : Worklet {};
+interface AudioWorklet : Worklet {
+    readonly attribute MessagePort port;
+};

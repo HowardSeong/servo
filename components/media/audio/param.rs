@@ -29,6 +29,7 @@ pub enum ParamType {
     Attack,
     Release,
     MakeupGain,
+    Worklet(usize),
 }
 
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq, Ord, PartialOrd, MallocSizeOf)]

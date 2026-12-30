@@ -9,4 +9,13 @@ interface AudioWorkletGlobalScope : WorkletGlobalScope {
     readonly attribute unsigned long long currentFrame;
     readonly attribute double currentTime;
     readonly attribute float sampleRate;
+    readonly attribute MessagePort port;
+};
+
+dictionary AudioParamDescriptor {
+    required DOMString name;
+    float defaultValue = 0;
+    float minValue = -3.4028234663852886e38;
+    float maxValue = 3.4028234663852886e38;
+    AutomationRate automationRate = "a-rate";
 };

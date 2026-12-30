@@ -131,6 +131,13 @@ impl WorkletGlobalScope {
         let mut realm = enter_auto_realm(cx, &*scope);
         let mut realm = realm.current_realm();
         define_all_exposed_interfaces(&mut realm, scope.upcast());
+        if let Some(audio) =
+            scope.downcast::<crate::dom::audioworkletglobalscope::AudioWorkletGlobalScope>()
+        {
+            if let Some((id, port)) = init.audio_port.lock().unwrap().take() {
+                audio.attach_port(&mut realm, id, port);
+            }
+        }
 
         scope
     }
@@ -227,6 +234,13 @@ impl WorkletGlobalScope {
     }
 
     pub(crate) fn perform_a_microtask_checkpoint(&self, cx: &mut JSContext) {
+        // Promise jobs must not run between processors in one render quantum.
+        if self
+            .downcast::<crate::dom::audioworkletglobalscope::AudioWorkletGlobalScope>()
+            .is_some_and(|scope| scope.in_quantum())
+        {
+            return;
+        }
         if !self.closing.load(Ordering::SeqCst) {
             job_queue_microtask_checkpoint(cx, vec![DomRoot::from_ref(&self.globalscope)]);
         }
@@ -238,6 +252,9 @@ impl From<&Window> for WorkletGlobalScopeInit {
         let global_scope = window.as_global_scope();
 
         WorkletGlobalScopeInit {
+            processors: Default::default(),
+            audio_port: Default::default(),
+            audio_clock: None,
             to_script_thread_sender: window.main_thread_script_chan().clone(),
             resource_threads: global_scope.resource_threads().clone(),
             storage_threads: global_scope.storage_threads().clone(),
@@ -261,6 +278,9 @@ impl From<&Window> for WorkletGlobalScopeInit {
 /// Resources required by workletglobalscopes
 #[derive(Clone)]
 pub(crate) struct WorkletGlobalScopeInit {
+    pub(crate) audio_clock: Option<Arc<std::sync::atomic::AtomicU64>>,
+    pub(crate) audio_port: Arc<std::sync::Mutex<Option<crate::dom::audioworklet::TransferredPort>>>,
+    pub(crate) processors: crate::dom::audioworklet::ProcessorRegistry,
     /// Channel to the main script thread
     pub(crate) to_script_thread_sender: Sender<MainThreadScriptMsg>,
     /// Channel to a resource thread

@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 
 use malloc_size_of_derive::MallocSizeOf;
@@ -32,6 +34,7 @@ use crate::stereo_panner::StereoPannerNode;
 use crate::wave_shaper_node::WaveShaperNode;
 use crate::{AudioBackend, AudioStreamReader};
 
+pub type SuspensionCallback = Box<dyn FnOnce(bool) + Send>;
 pub type SinkEosCallback = Box<dyn Fn(Box<dyn AsRef<[f32]>>) + Send + Sync + 'static>;
 
 #[derive(MallocSizeOf)]
@@ -41,6 +44,8 @@ pub enum AudioRenderThreadMsg {
     MessageNode(NodeId, AudioNodeMessage),
     Resume(Sender<StateChangeResult>),
     Suspend(Sender<StateChangeResult>),
+    SetQuantumEnd(#[ignore_malloc_size_of = "Closure"] Box<dyn Fn() + Send>),
+    SuspendAt(u64, #[ignore_malloc_size_of = "Closure"] SuspensionCallback),
     Close(Sender<StateChangeResult>),
     SinkNeedData,
     GetCurrentTime(Sender<f64>),
@@ -142,6 +147,8 @@ pub struct AudioRenderThread {
     pub current_time: f64,
     pub current_frame: Tick,
     pub muted: bool,
+    quantum_end: Option<Box<dyn Fn() + Send>>,
+    suspensions: std::collections::BTreeMap<u64, SuspensionCallback>,
 }
 
 impl AudioRenderThread {
@@ -175,6 +182,8 @@ impl AudioRenderThread {
             current_time: 0.,
             current_frame: Tick(0),
             muted: false,
+            quantum_end: None,
+            suspensions: Default::default(),
         })
     }
 
@@ -188,6 +197,7 @@ impl AudioRenderThread {
         graph: AudioGraph,
         options: AudioContextOptions,
         init_sender: Sender<Result<(), AudioSinkError>>,
+        rendered_frames: Arc<AtomicU64>,
     ) {
         let mut thread = match Self::prepare_thread::<B>(sender, sample_rate, graph, options) {
             Ok(thread) => {
@@ -200,7 +210,7 @@ impl AudioRenderThread {
             },
         };
 
-        thread.event_loop(event_queue);
+        thread.event_loop(event_queue, &rendered_frames);
     }
 
     make_render_thread_state_change!(resume, Running, play);
@@ -212,8 +222,12 @@ impl AudioRenderThread {
         let mut is_dest = false;
         let node: Box<dyn AudioNodeEngine> = match node_type {
             AudioNodeInit::AudioWorkletNode(options) => {
-                is_dest = options.output_channels.is_empty();
-                Box::new(crate::audio_worklet_node::AudioWorkletNode::new(options, ch))
+                // An active worklet can produce messages without a connected
+                // output. Graph traversal visits shared dependencies only once.
+                is_dest = true;
+                Box::new(crate::audio_worklet_node::AudioWorkletNode::new(
+                    options, ch,
+                ))
             },
             AudioNodeInit::AnalyserNode(sender) => Box::new(AnalyserNode::new(sender, ch)),
             AudioNodeInit::AudioBufferSourceNode(options) => {
@@ -286,14 +300,22 @@ impl AudioRenderThread {
             frame: self.current_frame,
             time: self.current_time,
         };
-        self.graph.process(&info)
+        let rendered = self.graph.process(&info);
+        if let Some(end) = &self.quantum_end {
+            end();
+        }
+        rendered
     }
 
     fn set_mute(&mut self, val: bool) {
         self.muted = val;
     }
 
-    fn event_loop(&mut self, event_queue: Receiver<AudioRenderThreadMsg>) {
+    fn event_loop(
+        &mut self,
+        event_queue: Receiver<AudioRenderThreadMsg>,
+        rendered_frames: &AtomicU64,
+    ) {
         let sample_rate = self.sample_rate;
         let handle_msg = move |context: &mut Self, msg: AudioRenderThreadMsg| -> bool {
             let mut break_loop = false;
@@ -307,10 +329,23 @@ impl AudioRenderThread {
                 AudioRenderThreadMsg::Resume(tx) => {
                     let _ = tx.send(context.resume());
                 },
+                AudioRenderThreadMsg::SetQuantumEnd(callback) => {
+                    context.quantum_end = Some(callback)
+                },
+                AudioRenderThreadMsg::SuspendAt(frame, callback) => {
+                    if frame < context.current_frame.0 || context.suspensions.contains_key(&frame) {
+                        callback(false);
+                    } else {
+                        context.suspensions.insert(frame, callback);
+                    }
+                },
                 AudioRenderThreadMsg::Suspend(tx) => {
                     let _ = tx.send(context.suspend());
                 },
                 AudioRenderThreadMsg::Close(tx) => {
+                    for callback in std::mem::take(&mut context.suspensions).into_values() {
+                        callback(false);
+                    }
                     let _ = tx.send(context.suspend());
                     break_loop = true;
                 },
@@ -376,12 +411,20 @@ impl AudioRenderThread {
                     continue;
                 }
 
+                // Stop before processing the requested quantum. While suspended
+                // the message loop remains available for graph edits and resume.
+                if let Some(callback) = self.suspensions.remove(&self.current_frame.0) {
+                    callback(self.suspend().is_some());
+                    continue;
+                }
+
                 // push into the audio sink the result of processing a
                 // render quantum.
                 let data = self.process();
                 if self.sink.push_data(data).is_ok() {
                     // increment current frame by the render quantum size.
                     self.current_frame += FRAMES_PER_BLOCK;
+                    rendered_frames.store(self.current_frame.0, Ordering::Relaxed);
                     self.current_time = self.current_frame / self.sample_rate as f64;
                 } else {
                     eprintln!("Could not push data to audio sink");

@@ -7,7 +7,8 @@ use std::any::Any;
 use malloc_size_of_derive::MallocSizeOf;
 
 use crate::audio_node::{AudioNodeEngine, AudioNodeType, BlockInfo, ChannelInfo};
-use crate::block::{Block, Chunk};
+use crate::block::{Block, Chunk, FRAMES_PER_BLOCK_USIZE, Tick};
+use crate::param::{Param, ParamRate, ParamType};
 
 /// The processor lives on its worklet agent. Only audio data and timing
 /// cross this boundary. None of the JS heap is owned by the audio graph.
@@ -19,6 +20,7 @@ pub trait AudioWorkletProcessor: Send {
         info: BlockInfo,
         inputs: Chunk,
         outputs: &mut [Block],
+        parameters: Vec<Vec<f32>>,
     ) -> Result<bool, ProcessorError>;
 }
 
@@ -27,6 +29,7 @@ pub struct ProcessorError;
 #[derive(MallocSizeOf)]
 pub struct AudioWorkletOptions {
     pub inputs: u32,
+    pub parameters: Vec<(f32, f32, f32, ParamRate)>,
     /// None selects the adaptive channel count of a one-in, one-out node.
     pub output_channels: Vec<Option<u8>>,
     #[ignore_malloc_size_of = "Worklet agent owns processor state"]
@@ -37,16 +40,28 @@ pub struct AudioWorkletOptions {
 pub(crate) struct AudioWorkletNode {
     channel_info: ChannelInfo,
     options: AudioWorkletOptions,
+    parameters: Vec<Param>,
     active_source: bool,
     failed: bool,
 }
 
 impl AudioWorkletNode {
     pub(crate) fn new(options: AudioWorkletOptions, channel_info: ChannelInfo) -> Self {
+        let parameters = options
+            .parameters
+            .iter()
+            .map(|&(initial, min, max, rate)| {
+                let mut parameter = Param::new(initial);
+                parameter.set_range((min, max));
+                parameter.set_rate(rate);
+                parameter
+            })
+            .collect();
         Self {
             channel_info,
             options,
             active_source: true,
+            parameters,
             failed: false,
         }
     }
@@ -88,10 +103,25 @@ impl AudioNodeEngine for AudioWorkletNode {
                     input.explicit_silence();
                 }
             }
+            let parameters = self
+                .parameters
+                .iter_mut()
+                .map(|param| {
+                    let mut samples = Vec::with_capacity(FRAMES_PER_BLOCK_USIZE);
+                    for index in 0..FRAMES_PER_BLOCK_USIZE {
+                        param.update(info, Tick(index as u64));
+                        samples.push(param.value());
+                    }
+                    if samples.iter().all(|value| *value == samples[0]) {
+                        samples.truncate(1);
+                    }
+                    samples
+                })
+                .collect();
             match self
                 .options
                 .processor
-                .process(*info, inputs, &mut outputs.blocks)
+                .process(*info, inputs, &mut outputs.blocks, parameters)
             {
                 Ok(active) => self.active_source = active,
                 Err(_) => {
@@ -103,6 +133,13 @@ impl AudioNodeEngine for AudioWorkletNode {
             }
         }
         outputs
+    }
+
+    fn get_param(&mut self, id: ParamType) -> &mut Param {
+        let ParamType::Worklet(index) = id else {
+            unreachable!("Invalid worklet parameter")
+        };
+        &mut self.parameters[index]
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
@@ -122,6 +159,7 @@ mod tests {
             info: BlockInfo,
             inputs: Chunk,
             outputs: &mut [Block],
+            _parameters: Vec<Vec<f32>>,
         ) -> Result<bool, ProcessorError> {
             assert_eq!(outputs[1].chan_count(), 2);
             assert_eq!(outputs[1].data_chan(1), &[0.; FRAMES_PER_BLOCK_USIZE]);
@@ -147,6 +185,7 @@ mod tests {
     fn processor_lifetime_channel_mix_and_failure() {
         let options = AudioWorkletOptions {
             inputs: 1,
+            parameters: vec![],
             output_channels: vec![None, Some(2)],
             processor: Box::new(CopyProcessor),
         };

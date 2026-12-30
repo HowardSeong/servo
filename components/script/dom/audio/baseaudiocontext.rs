@@ -262,7 +262,7 @@ impl BaseAudioContext {
 
     /// <https://webaudio.github.io/web-audio-api/#unloading-a-document>
     pub(crate) fn close_from_document_unload(&self, cx: &mut JSContext) {
-        if self.state.get() == AudioContextState::Closed {
+        if self.control_thread_state() == ProcessingState::Closed {
             return;
         }
 
@@ -359,6 +359,7 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
                 cx,
                 self.global().as_window(),
                 self.sample_rate,
+                self.audio_context_impl.lock().unwrap().rendered_frames(),
             )
         })
     }
@@ -385,7 +386,23 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
         let promise = Promise::new_in_realm(cx);
 
         // Step 2.
-        if self.audio_context_impl.lock().unwrap().state() == ProcessingState::Closed {
+        if let Some(offline) =
+            self.downcast::<crate::dom::offlineaudiocontext::OfflineAudioContext>()
+        {
+            if !offline.can_resume_rendering() {
+                promise.reject_error(cx, Error::InvalidState(None));
+            } else if self.state.get() == AudioContextState::Running {
+                promise.resolve_native(cx, &());
+            } else if self.audio_context_impl.lock().unwrap().resume().is_some() {
+                self.state.set(AudioContextState::Running);
+                promise.resolve_native(cx, &());
+            } else {
+                promise.reject_error(cx, Error::InvalidState(None));
+            }
+            return promise;
+        }
+        let control_state = self.control_thread_state();
+        if control_state == ProcessingState::Closed {
             promise.reject_error(
                 cx,
                 Error::InvalidState(Some("Cannot resume a closed AudioContext".into())),
@@ -394,7 +411,8 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
         }
 
         // Step 3.
-        if self.state.get() == AudioContextState::Running {
+        // A synchronous suspend/resume pair precedes the queued statechange event.
+        if control_state == ProcessingState::Running && self.state.get() == AudioContextState::Running {
             promise.resolve_native(cx, &());
             return promise;
         }

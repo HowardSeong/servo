@@ -166,7 +166,9 @@ impl AudioContextMethods<crate::DomTypeHolder> for AudioContext {
         }
 
         // Step 3.
-        if self.context.State() == AudioContextState::Suspended {
+        // The initial resume may have already started the renderer while
+        // its statechange task is still queued on the script thread.
+        if self.context.control_thread_state() == ProcessingState::Suspended {
             promise.resolve_native(cx, &());
             return promise;
         }

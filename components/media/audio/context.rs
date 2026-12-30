@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
+use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::Builder;
@@ -125,6 +126,9 @@ pub struct AudioContext {
     state: Cell<ProcessingState>,
     /// The last time reported by the rendering thread, returned if that thread has gone away.
     last_current_time: Cell<f64>,
+    /// Rendering thread position for worklet messages outside process().
+    #[ignore_malloc_size_of = "Shared atomic counter"]
+    rendered_frames: Arc<AtomicU64>,
     /// Number of samples that will be played in one second.
     sample_rate: f32,
     /// The identifier of an AudioDestinationNode with a single input
@@ -167,6 +171,8 @@ impl AudioContext {
         let dest_node = graph.dest_id();
         let listener = graph.listener_id();
 
+        let rendered_frames = Arc::new(AtomicU64::new(0));
+        let clock = rendered_frames.clone();
         let (init_sender, init_receiver) = mpsc::channel();
         Builder::new()
             .name("AudioRenderThread".to_owned())
@@ -178,6 +184,7 @@ impl AudioContext {
                     graph,
                     options,
                     init_sender,
+                    clock,
                 )
             })
             .expect("Failed to spawn AudioRenderThread");
@@ -192,6 +199,7 @@ impl AudioContext {
             sender,
             state: Cell::new(ProcessingState::Suspended),
             last_current_time: Cell::new(0.),
+            rendered_frames,
             sample_rate,
             dest_node,
             listener,
@@ -209,6 +217,10 @@ impl AudioContext {
 
     pub fn listener(&self) -> NodeId {
         self.listener
+    }
+
+    pub fn rendered_frames(&self) -> Arc<AtomicU64> {
+        self.rendered_frames.clone()
     }
 
     pub fn current_time(&self) -> f64 {
@@ -232,6 +244,22 @@ impl AudioContext {
 
     // Resume audio processing.
     make_state_change!(resume, Running, Resume);
+
+    pub fn set_quantum_end(&self, callback: Box<dyn Fn() + Send>) {
+        let _ = self
+            .sender
+            .send(AudioRenderThreadMsg::SetQuantumEnd(callback));
+    }
+
+    pub fn suspend_at(
+        &self,
+        frame: u64,
+        callback: crate::render_thread::SuspensionCallback,
+    ) -> bool {
+        self.sender
+            .send(AudioRenderThreadMsg::SuspendAt(frame, callback))
+            .is_ok()
+    }
 
     // Suspend audio processing.
     make_state_change!(suspend, Suspended, Suspend);
