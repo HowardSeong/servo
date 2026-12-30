@@ -47,6 +47,7 @@ pub mod panner_node;
 pub mod param;
 pub mod periodic_wave;
 pub mod render_thread;
+mod startup_clock;
 pub mod sink;
 pub mod stereo_panner;
 pub mod wave_shaper_node;

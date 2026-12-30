@@ -386,15 +386,36 @@ impl AudioRenderThread {
             break_loop
         };
 
+        // A cold WASAPI device can hold the first appsrc buffer for hundreds
+        // of milliseconds. Keep the graph (including MediaStream destinations)
+        // on its sample clock until the device begins pulling audio.
+        let mut startup = (cfg!(target_os = "windows") && matches!(self.sink, Sink::RealTime(_)))
+            .then(crate::startup_clock::StartupClock::default);
         loop {
-            if self.sink.has_enough_data() || self.state == ProcessingState::Suspended {
-                // If we are not processing audio or
-                // if we have already pushed enough data into the audio sink
-                // we wait for messages coming from the control thread or
-                // the audio sink. The audio sink will notify whenever it
-                // needs more data.
-                if event_queue.recv().is_ok_and(|msg| handle_msg(self, msg)) {
-                    break;
+            let suspended = self.state == ProcessingState::Suspended;
+            let full = self.sink.has_enough_data();
+            let deadline = startup.as_mut().and_then(|clock| {
+                clock.next_deadline(self.current_frame.0, sample_rate, suspended, full)
+            });
+            if suspended || full {
+                let message = match deadline {
+                    Some(at) => match event_queue
+                        .recv_timeout(at.saturating_duration_since(std::time::Instant::now()))
+                    {
+                        Ok(message) => Some(message),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    },
+                    None => match event_queue.recv() {
+                        Ok(message) => Some(message),
+                        Err(_) => break,
+                    },
+                };
+                if let Some(message) = message {
+                    if handle_msg(self, message) {
+                        break;
+                    }
+                    continue;
                 }
             } else {
                 // If we have not pushed enough data into the audio sink yet,
@@ -405,30 +426,29 @@ impl AudioRenderThread {
                 {
                     break;
                 }
+            }
+            if self.state == ProcessingState::Suspended {
+                // Bail out if we just suspended processing.
+                continue;
+            }
 
-                if self.state == ProcessingState::Suspended {
-                    // Bail out if we just suspended processing.
-                    continue;
-                }
+            // Stop before processing the requested quantum. While suspended
+            // the message loop remains available for graph edits and resume.
+            if let Some(callback) = self.suspensions.remove(&self.current_frame.0) {
+                callback(self.suspend().is_some());
+                continue;
+            }
 
-                // Stop before processing the requested quantum. While suspended
-                // the message loop remains available for graph edits and resume.
-                if let Some(callback) = self.suspensions.remove(&self.current_frame.0) {
-                    callback(self.suspend().is_some());
-                    continue;
-                }
-
-                // push into the audio sink the result of processing a
-                // render quantum.
-                let data = self.process();
-                if self.sink.push_data(data).is_ok() {
-                    // increment current frame by the render quantum size.
-                    self.current_frame += FRAMES_PER_BLOCK;
-                    rendered_frames.store(self.current_frame.0, Ordering::Relaxed);
-                    self.current_time = self.current_frame / self.sample_rate as f64;
-                } else {
-                    eprintln!("Could not push data to audio sink");
-                }
+            // push into the audio sink the result of processing a
+            // render quantum.
+            let data = self.process();
+            if self.sink.push_data(data).is_ok() {
+                // increment current frame by the render quantum size.
+                self.current_frame += FRAMES_PER_BLOCK;
+                rendered_frames.store(self.current_frame.0, Ordering::Relaxed);
+                self.current_time = self.current_frame / self.sample_rate as f64;
+            } else {
+                eprintln!("Could not push data to audio sink");
             }
         }
     }
