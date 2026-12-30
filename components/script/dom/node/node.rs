@@ -43,7 +43,7 @@ use script_bindings::reflector::{
     reflect_weak_referenceable_dom_object_with_proto,
 };
 use script_bindings::trace::{RootedTraceableBox, TraceableSmallVec};
-use script_traits::{DocumentActivity, MouseButtons};
+use script_traits::MouseButtons;
 use servo_base::id::PipelineId;
 use smallvec::SmallVec;
 use style::Atom;
@@ -89,7 +89,7 @@ use crate::dom::css::stylesheetlist::StyleSheetListOwner;
 use crate::dom::customelementregistry::{
     CallbackReaction, CustomElementRegistry, try_upgrade_element,
 };
-use crate::dom::document::{Document, HasBrowsingContext, IsHTMLDocument};
+use crate::dom::document::Document;
 use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::documenttype::DocumentType;
 use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
@@ -129,7 +129,6 @@ use crate::dom::types::{
     CDATASection, HTMLOptionElement, HTMLSelectElement, KeyboardEvent, ProcessingInstruction,
 };
 use crate::dom::window::Window;
-use crate::event_loop::document_loader::DocumentLoader;
 use crate::event_loop::script_thread::ScriptThread;
 use crate::layout_dom::{ServoDangerousStyleElement, ServoDangerousStyleNode};
 
@@ -3509,38 +3508,7 @@ impl Node {
                 // Step 1. Set copy’s encoding, content type, URL, origin, type, mode,
                 // and allow declarative shadow roots, to those of node.
                 let document = node.downcast::<Document>().unwrap();
-                let is_html_doc = if document.is_html_document() {
-                    IsHTMLDocument::HTMLDocument
-                } else {
-                    IsHTMLDocument::NonHTMLDocument
-                };
-                let window = document.window();
-                let loader = DocumentLoader::new(&document.loader());
-                let document = Document::new(
-                    cx,
-                    window,
-                    HasBrowsingContext::No,
-                    Some(document.url()),
-                    None,
-                    // https://github.com/whatwg/dom/issues/378
-                    document.origin().clone(),
-                    None,
-                    is_html_doc,
-                    None,
-                    None,
-                    DocumentActivity::Inactive,
-                    loader,
-                    None,
-                    document.status_code(),
-                    false,
-                    document.allow_declarative_shadow_roots(),
-                    Some(document.insecure_requests_policy()),
-                    document.has_trustworthy_ancestor_or_current_origin(),
-                    document.custom_element_reaction_stack(),
-                    document.creation_sandboxing_flag_set(),
-                    document.pipeline_id(),
-                    document.image_cache(),
-                );
+                let document = document.clone_for_node(cx, clone_children);
                 // Step 2. If node’s custom element registry’s is scoped is true,
                 // then set copy’s custom element registry to node’s custom element registry.
                 // TODO

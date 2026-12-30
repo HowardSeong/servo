@@ -204,7 +204,7 @@ use crate::dom::mouseevent::MouseEvent;
 use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::treewalker::TreeWalker;
 use crate::dom::node::virtualmethods::vtable_for;
-use crate::dom::node::{Node, NodeDamage, NodeFlags, NodeTraits};
+use crate::dom::node::{CloneChildrenFlag, Node, NodeDamage, NodeFlags, NodeTraits};
 use crate::dom::nodeiterator::NodeIterator;
 use crate::dom::nodelist::NodeList;
 use crate::dom::pagetransitionevent::PageTransitionEvent;
@@ -231,6 +231,7 @@ use crate::dom::uievent::UIEvent;
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollingBox};
 use crate::dom::window::{PerformReflow, Window};
 use crate::dom::windowproxy::WindowProxy;
+use crate::dom::xmldocument::XMLDocument;
 use crate::dom::xpathevaluator::XPathEvaluator;
 use crate::dom::xpathexpression::XPathExpression;
 use crate::dom::{FlatTreeParent, RootedPromise, WeakRangeVec};
@@ -488,6 +489,10 @@ pub(crate) struct Document {
     /// <https://html.spec.whatwg.org/multipage/#concept-document-about-base-url>
     #[no_trace]
     about_base_url: DomRefCell<Option<ServoUrl>>,
+    /// A shallow clone has no base element. Its copied URL must not be
+    /// used to resolve a relative href on a subsequently inserted base.
+    #[no_trace]
+    cloned_base_url: DomRefCell<Option<ServoUrl>>,
     #[ignore_malloc_size_of = "defined in selectors"]
     #[no_trace]
     quirks_mode: Cell<QuirksMode>,
@@ -1382,7 +1387,11 @@ impl Document {
     pub(crate) fn base_url(&self) -> ServoUrl {
         match self.base_element() {
             // Step 1.
-            None => self.fallback_base_url(),
+            None => self
+                .cloned_base_url
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| self.fallback_base_url()),
             // Step 2.
             Some(base) => base.frozen_base_url(),
         }
@@ -1447,6 +1456,7 @@ impl Document {
                     .has_attribute(&local_name!("href"))
             });
         if let Some(ref new_base_element) = new_base_element {
+            self.cloned_base_url.borrow_mut().take();
             new_base_element.set_frozen_base_url(cx);
         }
         self.base_element.set(new_base_element.as_deref());
@@ -4649,6 +4659,7 @@ impl Document {
             last_modified,
             url: AtomicRefCell::new(url),
             about_base_url: DomRefCell::new(about_base_url),
+            cloned_base_url: Default::default(),
             quirks_mode: Cell::new(quirks_mode),
             event_handler: DocumentEventHandler::new(window),
             focus_handler: DocumentFocusHandler::new(window, has_focus),
@@ -5128,6 +5139,56 @@ impl Document {
             let node = document.upcast::<Node>();
             node.set_owner_doc(&document);
         }
+        document
+    }
+
+    /// <https://dom.spec.whatwg.org/#concept-node-clone>
+    pub(crate) fn clone_for_node(
+        &self,
+        cx: &mut JSContext,
+        children: CloneChildrenFlag,
+    ) -> DomRoot<Document> {
+        let window = self.window();
+        let timeline = DocumentTimeline::new(cx, window);
+        let copy = Document::new_inherited(
+            window,
+            HasBrowsingContext::No,
+            Some(self.url()),
+            self.about_base_url(),
+            self.origin().clone(),
+            None,
+            if self.is_html_document() {
+                IsHTMLDocument::HTMLDocument
+            } else {
+                IsHTMLDocument::NonHTMLDocument
+            },
+            Some(self.content_type.clone()),
+            None,
+            DocumentActivity::Inactive,
+            DocumentLoader::new(&self.loader()),
+            None,
+            self.status_code(),
+            false,
+            self.allow_declarative_shadow_roots(),
+            Some(self.insecure_requests_policy()),
+            self.has_trustworthy_ancestor_or_current_origin(),
+            self.custom_element_reaction_stack(),
+            self.creation_sandboxing_flag_set(),
+            &timeline,
+            self.pipeline_id(),
+            self.image_cache(),
+        );
+        if children == CloneChildrenFlag::DoNotCloneChildren
+            || self.cloned_base_url.borrow().is_some()
+        {
+            *copy.cloned_base_url.borrow_mut() = Some(self.base_url());
+        }
+        let document = if self.is::<XMLDocument>() {
+            DomRoot::upcast::<Document>(XMLDocument::reflect_document(cx, window, copy))
+        } else {
+            reflect_dom_object_with_proto(cx, Box::new(copy), window, None)
+        };
+        document.upcast::<Node>().set_owner_doc(&document);
         document
     }
 

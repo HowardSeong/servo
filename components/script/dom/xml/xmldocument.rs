@@ -37,6 +37,14 @@ pub(crate) struct XMLDocument {
 }
 
 impl XMLDocument {
+    pub(crate) fn reflect_document(
+        cx: &mut JSContext,
+        window: &Window,
+        document: Document,
+    ) -> DomRoot<Self> {
+        reflect_dom_object(cx, Box::new(Self { document }), window)
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn new_inherited(
         window: &Window,
