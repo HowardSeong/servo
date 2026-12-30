@@ -980,8 +980,20 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
 
                 // Compute inline size
                 let inline_size = content_box_known_dimensions.width.unwrap_or_else(|| {
+                    // An indefinite block size still has bounds. Replaced items
+                    // transfer these through their preferred ratio when computing
+                    // intrinsic inline sizes. Preserve definite track constraints.
+                    let block_constraint = if preferred_aspect_ratio.is_some() &&
+                        independent_context.is_replaced() &&
+                        content_box_known_dimensions.height.is_none()
+                    {
+                        sizes.as_ref().expect("indefinite inline size").block
+                            .resolve_extrinsic(Size::FitContent, Au::zero(), None)
+                    } else {
+                        tentative_block_size
+                    };
                     let constraint_space = ConstraintSpace::new(
-                        tentative_block_size,
+                        block_constraint,
                         style,
                         preferred_aspect_ratio,
                         containing_block_writing_mode,
