@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::ops::Range;
 
 use icu_locale_core::LanguageIdentifier;
+use icu_properties::props::{EnumeratedProperty, LineBreak as BreakClass};
 use icu_segmenter::options::{LineBreakOptions, LineBreakStrictness, LineBreakWordOption};
 use icu_segmenter::{LineSegmenter, LineSegmenterBorrowed};
 use servo_base::text::Utf8CodeUnits;
@@ -70,6 +71,52 @@ impl LineBreaker {
                 .collect(),
             current_linebreak_offset: 0,
         }
+    }
+
+    /// ICU break-all changes the class on the left of a candidate boundary.
+    /// Also allow a word or number to start after punctuation, e.g. the
+    /// digits after a decimal separator. Preserve ICU's grapheme boundaries.
+    fn tailor_break_all(&mut self, text: &str) {
+        if text.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+            return;
+        }
+        let mut existing = self.linebreaks.iter().copied().peekable();
+        let mut merged = SmallVec::new();
+        let mut start = 0;
+        for offset in icu_segmenter::GraphemeClusterSegmenter::new().segment_str(text).skip(1) {
+            let index = Utf8CodeUnits(offset as u32);
+            while existing.peek().is_some_and(|position| *position < index) {
+                existing.next();
+            }
+            let Some(current) = text[offset..].chars().next() else {
+                merged.push(index);
+                break;
+            };
+            let previous = text[start..offset].chars().next().unwrap();
+            let left = BreakClass::for_char(previous);
+            let right = BreakClass::for_char(current);
+            let break_before = matches!(current, '-' | '|') &&
+                matches!(left, BreakClass::Alphabetic | BreakClass::Numeric | BreakClass::ComplexContext);
+            let break_after = matches!(right, BreakClass::Alphabetic | BreakClass::Numeric) &&
+                (matches!(left, BreakClass::InfixNumeric | BreakClass::PostfixNumeric |
+                    BreakClass::CloseParenthesis | BreakClass::BreakSymbols |
+                    BreakClass::Ambiguous) || previous == '+');
+            // A hyphen that begins a word stays with its following letter
+            // (UAX #14 LB20a). Blink permits a separate break for ASCII
+            // alphanumerics, but not across combining marks on the hyphen.
+            let can_start_line = start == 0 || merged.last() == Some(&Utf8CodeUnits(start as u32));
+            let hyphen = previous == '-';
+            let separate_hyphen = hyphen && ((current.is_ascii_alphanumeric() &&
+                offset == start + 1) || right == BreakClass::Ideographic);
+            let keep_hyphen = hyphen && can_start_line && !separate_hyphen &&
+                matches!(right, BreakClass::Alphabetic | BreakClass::HebrewLetter);
+            let original = existing.next_if_eq(&index).is_some();
+            if !keep_hyphen && (original || break_before || break_after || separate_hyphen) {
+                merged.push(index);
+            }
+            start = offset;
+        }
+        self.linebreaks = merged;
     }
 
     pub(crate) fn advance_to_linebreaks_in_range(
@@ -153,7 +200,13 @@ impl InlineBreaks {
         options.strictness = Some(rules.strictness);
         options.word_option = Some(rules.word);
         options.content_locale = locale.as_ref();
-        self.cursors.push((rules, LineBreaker::new(text, options)));
+        let mut breaker = LineBreaker::new(text, options);
+        if rules.word == LineBreakWordOption::BreakAll &&
+            rules.strictness != LineBreakStrictness::Anywhere
+        {
+            breaker.tailor_break_all(text);
+        }
+        self.cursors.push((rules, breaker));
         &mut self.cursors.last_mut().unwrap().1
     }
 
