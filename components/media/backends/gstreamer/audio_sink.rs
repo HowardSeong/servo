@@ -58,6 +58,22 @@ impl GStreamerAudioSink {
 }
 
 impl GStreamerAudioSink {
+    fn output_device() -> Result<gstreamer::Element, AudioSinkError> {
+        // Opening WASAPI2 can block each AudioContext constructor for over a
+        // second. Prefer shared WASAPI for Web Audio only, leaving the registry
+        // and other playback pipelines untouched. Fall back if no device opens.
+        #[cfg(target_os = "windows")]
+        if let Ok(sink) = gstreamer::ElementFactory::make("wasapisink").build() {
+            if sink.set_state(gstreamer::State::Ready).is_ok() {
+                return Ok(sink);
+            }
+            let _ = sink.set_state(gstreamer::State::Null);
+        }
+        gstreamer::ElementFactory::make("autoaudiosink")
+            .build()
+            .map_err(|error| AudioSinkError::Backend(format!("autoaudiosink creation failed: {error:?}")))
+    }
+
     fn set_audio_info(&self, sample_rate: f32, channels: u8) -> Result<(), AudioSinkError> {
         let audio_info = gstreamer_audio::AudioInfo::builder(
             gstreamer_audio::AUDIO_FORMAT_F32,
@@ -122,11 +138,7 @@ impl AudioSink for GStreamerAudioSink {
             .map_err(|error| {
                 AudioSinkError::Backend(format!("audioconvert creation failed: {error:?}"))
             })?;
-        let sink = gstreamer::ElementFactory::make("autoaudiosink")
-            .build()
-            .map_err(|error| {
-                AudioSinkError::Backend(format!("autoaudiosink creation failed: {error:?}"))
-            })?;
+        let sink = Self::output_device()?;
         self.pipeline
             .add_many([&appsrc, &resample, &convert, &sink])
             .map_err(|error| AudioSinkError::Backend(error.to_string()))?;
