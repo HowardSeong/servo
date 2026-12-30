@@ -3147,7 +3147,7 @@ where
                                 webgl_chan: self
                                     .webgl_threads
                                     .as_ref()
-                                    .map(|threads| threads.pipeline()),
+                                    .map(|threads| threads.pipeline().channel()),
                                 online: self.online,
                             },
                         })
