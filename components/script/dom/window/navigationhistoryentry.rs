@@ -53,6 +53,12 @@ impl NavigationHistoryEntry {
             .as_ref()
             .map(StructuredSerializedData::clone_for_broadcast);
     }
+    pub(crate) fn cloned_state(&self) -> Option<StructuredSerializedData> {
+        self.state
+            .borrow()
+            .as_ref()
+            .map(StructuredSerializedData::clone_for_broadcast)
+    }
     pub(crate) fn set_state(&self, state: StructuredSerializedData) {
         *self.state.borrow_mut() = Some(state);
     }

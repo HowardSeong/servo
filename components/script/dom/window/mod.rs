@@ -17,3 +17,6 @@ pub(crate) mod windowproxy;
 pub(crate) mod navigation;
 pub(crate) mod navigationhistoryentry;
 pub(crate) mod navigationcurrententrychangeevent;
+pub(crate) mod navigateevent;
+pub(crate) mod navigationdestination;
+pub(crate) mod navigationtransition;

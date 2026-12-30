@@ -2,11 +2,33 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use crate::dom::bindings::codegen::Bindings::HistoryBinding::HistoryMethods;
+use crate::dom::bindings::codegen::Bindings::NavigateEventBinding::NavigateEventMethods;
+use crate::dom::bindings::codegen::Bindings::NavigationBinding::{
+    NavigationHistoryBehavior, NavigationNavigateOptions, NavigationOptions, NavigationResult,
+};
+use crate::dom::bindings::codegen::Bindings::NavigationHistoryEntryBinding::NavigationHistoryEntryMethods;
+use crate::dom::bindings::codegen::Bindings::NavigationTransitionBinding::NavigationTransitionMethods;
+use crate::dom::bindings::error::ErrorToJsval;
+use crate::dom::bindings::str::{DOMString, USVString};
+use crate::dom::promise::{Promise, TracedPromise};
+use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
+use crate::dom::types::{ErrorEvent, History, NavigationTransition};
+use crate::dom::types::{NavigateEvent, NavigationDestination};
 use dom_struct::dom_struct;
 use js::context::JSContext;
+use js::jsval::UndefinedValue;
+use js::realm::CurrentRealm;
+use js::rust::HandleValue;
 use script_bindings::cell::DomRefCell;
+use script_bindings::dom::MutNullableDom;
 use script_bindings::reflector::reflect_dom_object;
+use script_bindings::trace::RootedTraceableBox;
 use servo_base::id::HistoryStateId;
+use servo_constellation_traits::{
+    NavigationHistoryBehavior as HistoryBehavior, StructuredSerializedData,
+};
+use servo_url::ServoUrl;
 use std::cell::Cell;
 use stylo_atoms::Atom;
 
@@ -32,6 +54,17 @@ pub(crate) struct Navigation {
     target: EventTarget,
     entries: DomRefCell<Vec<Dom<NavigationHistoryEntry>>>,
     current: Cell<usize>,
+    transition: MutNullableDom<NavigationTransition>,
+    pending: DomRefCell<
+        Vec<(
+            Dom<NavigationHistoryEntry>,
+            TracedPromise,
+            TracedPromise,
+            Dom<NavigateEvent>,
+        )>,
+    >,
+    #[no_trace]
+    fragment_state: DomRefCell<Option<StructuredSerializedData>>,
 }
 
 impl Navigation {
@@ -43,6 +76,9 @@ impl Navigation {
                 target: EventTarget::new_inherited(),
                 entries: DomRefCell::new(vec![Dom::from_ref(&*first)]),
                 current: Cell::new(0),
+                transition: MutNullableDom::new(None),
+                pending: DomRefCell::new(Vec::new()),
+                fragment_state: DomRefCell::new(None),
             }),
             window,
         )
@@ -85,7 +121,11 @@ impl Navigation {
             Some(state_id),
         );
         if inherit_state {
-            entry.copy_state_from(&from);
+            if let Some(state) = self.fragment_state.borrow_mut().take() {
+                entry.set_state(state);
+            } else {
+                entry.copy_state_from(&from);
+            }
         }
         let removed: Vec<_> = {
             let mut entries = self.entries.borrow_mut();
@@ -128,12 +168,148 @@ impl Navigation {
         if let Some(index) = index
             && self.current.replace(index) != index
         {
+            let committed = self
+                .pending
+                .borrow()
+                .iter()
+                .find(|(target, _, _, _)| target.state_id() == state_id)
+                .map(|(_, committed, _, _)| committed.root(cx));
+            if let Some(committed) = committed
+                && let Some(entry) = self.GetCurrentEntry()
+            {
+                committed.resolve_native(cx, &entry);
+            }
             self.notify(cx, &from, Some(NavigationType::Traverse));
         }
     }
 }
 
 impl NavigationMethods<crate::DomTypeHolder> for Navigation {
+    fn GetTransition(&self) -> Option<DomRoot<NavigationTransition>> {
+        self.transition.get()
+    }
+    event_handler!(navigateerror, GetOnnavigateerror, SetOnnavigateerror);
+    fn Back(&self, cx: &mut JSContext, options: &NavigationOptions) -> ResultPair {
+        self.request_traversal(cx, self.current.get().checked_sub(1), options)
+    }
+    fn Forward(&self, cx: &mut JSContext, options: &NavigationOptions) -> ResultPair {
+        self.request_traversal(cx, self.current.get().checked_add(1), options)
+    }
+    fn TraverseTo(
+        &self,
+        cx: &mut JSContext,
+        key: DOMString,
+        options: &NavigationOptions,
+    ) -> ResultPair {
+        let index = self
+            .entries
+            .borrow()
+            .iter()
+            .position(|entry| entry.Key() == key);
+        self.request_traversal(cx, index, options)
+    }
+    fn Navigate(
+        &self,
+        cx: &mut JSContext,
+        url: USVString,
+        options: &NavigationNavigateOptions,
+    ) -> ResultPair {
+        let global = self.global();
+        let window = global.as_window();
+        let document = window.Document();
+        let Ok(url) = ServoUrl::parse_with_base(Some(&document.base_url()), &url.0) else {
+            return self.failure(cx, Error::Syntax(None));
+        };
+        let push = options.history == NavigationHistoryBehavior::Push;
+        if push && (document.is_initial_about_blank() || url.scheme() == "javascript") {
+            return self.failure(cx, Error::NotSupported(None));
+        }
+        let state = match structuredclone::write(cx, options.state.as_handle_value(), None) {
+            Ok(state) => state,
+            Err(error) => return self.failure(cx, error),
+        };
+        if !document.is_fully_active() {
+            return self.failure(cx, Error::InvalidState(None));
+        }
+        let same = url.fragment().is_some() && url.is_equal_excluding_fragments(&document.url());
+        let replace = options.history == NavigationHistoryBehavior::Replace
+            || (!push
+                && (document.is_initial_about_blank()
+                    || url == document.url()
+                    || !document.completely_loaded()));
+        let kind = if replace {
+            NavigationType::Replace
+        } else {
+            NavigationType::Push
+        };
+        let pair = self.result_pair(cx);
+        if self.enabled() {
+            let destination = NavigationDestination::new(
+                cx,
+                window,
+                url.to_string(),
+                same,
+                None,
+                Some(state.clone_for_broadcast()),
+            );
+            let event = NavigateEvent::new(
+                cx,
+                window,
+                &destination,
+                kind,
+                same && url != document.url(),
+                History::can_have_url_rewritten(&document.url(), &url),
+                options.parent.info.as_handle_value(),
+            );
+            if !event.upcast::<Event>().fire(cx, &self.target) {
+                self.reject(cx, &pair, Error::Abort(None));
+                return pair;
+            }
+            if event.intercepted() {
+                let Some(from) = self.GetCurrentEntry() else {
+                    self.reject(cx, &pair, Error::InvalidState(None));
+                    return pair;
+                };
+                let transition = NavigationTransition::new(cx, window, &from, &destination, kind);
+                self.transition.set(Some(&transition));
+                *self.fragment_state.borrow_mut() = Some(state);
+                window
+                    .History(cx)
+                    .commit_same_document(cx, &url, replace, false);
+                if let Some(entry) = self.GetCurrentEntry() {
+                    pair.committed.resolve_native(cx, &entry);
+                    transition.Committed(cx).resolve_native(cx, &());
+                    self.run_intercept_handlers(cx, &event, &entry, &transition, &pair.finished);
+                } else {
+                    self.transition.set(None);
+                    self.reject(cx, &pair, Error::Abort(None));
+                }
+                return pair;
+            }
+        }
+        let handling = if replace {
+            HistoryBehavior::Replace
+        } else {
+            HistoryBehavior::Push
+        };
+        let load = window.load_data_for_document(url, global.pipeline_id());
+        if same {
+            *self.fragment_state.borrow_mut() = Some(state);
+        }
+        let result =
+            crate::navigation::navigate(cx, window, Some(&document), handling, false, load);
+        self.fragment_state.borrow_mut().take();
+        if let Err(error) = result {
+            self.reject(cx, &pair, error);
+        } else if same && let Some(entry) = self.GetCurrentEntry() {
+            pair.committed.resolve_native(cx, &entry);
+            self.target.fire_event(cx, Atom::from("navigatesuccess"));
+            pair.finished.resolve_native(cx, &entry);
+        }
+        pair
+    }
+    event_handler!(navigate, GetOnnavigate, SetOnnavigate);
+    event_handler!(navigatesuccess, GetOnnavigatesuccess, SetOnnavigatesuccess);
     fn Entries(&self) -> Vec<DomRoot<NavigationHistoryEntry>> {
         if !self.enabled() {
             return vec![];
@@ -172,4 +348,289 @@ impl NavigationMethods<crate::DomTypeHolder> for Navigation {
         GetOncurrententrychange,
         SetOncurrententrychange
     );
+}
+type ResultPair = RootedTraceableBox<NavigationResult>;
+
+impl Navigation {
+    fn result_pair(&self, cx: &mut JSContext) -> ResultPair {
+        let committed = Promise::new(cx, &self.global());
+        let finished = Promise::new(cx, &self.global());
+        finished.set_promise_is_handled(cx);
+        RootedTraceableBox::new(NavigationResult {
+            committed: committed.to_traced(),
+            finished: finished.to_traced(),
+        })
+    }
+
+    fn reject(&self, cx: &mut JSContext, pair: &NavigationResult, error: Error) {
+        rooted!(&in(cx) let mut reason=UndefinedValue());
+        error.to_jsval(cx, &self.global(), reason.handle_mut());
+        pair.committed.reject(cx, reason.handle());
+        pair.finished.reject(cx, reason.handle());
+    }
+
+    fn failure(&self, cx: &mut JSContext, error: Error) -> ResultPair {
+        let result = self.result_pair(cx);
+        self.reject(cx, &result, error);
+        result
+    }
+
+    fn request_traversal(
+        &self,
+        cx: &mut JSContext,
+        index: Option<usize>,
+        options: &NavigationOptions,
+    ) -> ResultPair {
+        let Some(index) = index.filter(|i| self.enabled() && *i < self.entries.borrow().len())
+        else {
+            return self.failure(cx, Error::InvalidState(None));
+        };
+        let entry = DomRoot::from_ref(&*self.entries.borrow()[index]);
+        if let Some((_, committed, finished, _)) = self
+            .pending
+            .borrow()
+            .iter()
+            .find(|(target, _, _, _)| **target == *entry)
+        {
+            return RootedTraceableBox::new(NavigationResult {
+                committed: committed.clone(),
+                finished: finished.clone(),
+            });
+        }
+        let pair = self.result_pair(cx);
+        if index == self.current.get() {
+            pair.committed.resolve_native(cx, &entry);
+            pair.finished.resolve_native(cx, &entry);
+            return pair;
+        }
+        let global = self.global();
+        let window = global.as_window();
+        let url = entry.GetUrl().unwrap().0;
+        let destination = NavigationDestination::new(
+            cx,
+            window,
+            url.clone(),
+            true,
+            Some(&entry),
+            entry.cloned_state(),
+        );
+        let hash_change = ServoUrl::parse(&url).is_ok_and(|target| {
+            target != window.Document().url()
+                && target.is_equal_excluding_fragments(&window.Document().url())
+        });
+        let event = NavigateEvent::new(
+            cx,
+            window,
+            &destination,
+            NavigationType::Traverse,
+            hash_change,
+            true,
+            options.info.as_handle_value(),
+        );
+        let delta = index as i32 - self.current.get() as i32;
+        if let Err(error) = window.History(cx).Go(cx, delta) {
+            self.reject(cx, &pair, error);
+        } else {
+            self.pending.borrow_mut().push((
+                Dom::from_ref(&*entry),
+                pair.committed.clone(),
+                pair.finished.clone(),
+                Dom::from_ref(&*event),
+            ));
+        }
+        pair
+    }
+
+    pub(crate) fn before_traversal(&self, cx: &mut JSContext, id: Option<HistoryStateId>) {
+        let event = self
+            .pending
+            .borrow()
+            .iter()
+            .find(|(entry, _, _, _)| entry.state_id() == id)
+            .map(|(_, _, _, event)| DomRoot::from_ref(&**event));
+        if let Some(event) = event {
+            event.upcast::<Event>().fire(cx, &self.target);
+            if event.intercepted()
+                && let Some(from) = self.GetCurrentEntry()
+            {
+                let transition = NavigationTransition::new(
+                    cx,
+                    self.global().as_window(),
+                    &from,
+                    &event.Destination(),
+                    NavigationType::Traverse,
+                );
+                self.transition.set(Some(&transition));
+            }
+        }
+    }
+
+    pub(crate) fn finish_traversal(&self, cx: &mut JSContext, id: Option<HistoryStateId>) {
+        let index = self
+            .pending
+            .borrow()
+            .iter()
+            .position(|(entry, _, _, _)| entry.state_id() == id);
+        if let Some(index) = index {
+            let (entry, _, finished, event) = self.pending.borrow_mut().remove(index);
+            let entry = DomRoot::from_ref(&*entry);
+            let event = DomRoot::from_ref(&*event);
+            let finished = finished.root(cx);
+            if event.intercepted()
+                && let Some(transition) = self.GetTransition()
+            {
+                transition.Committed(cx).resolve_native(cx, &());
+                self.run_intercept_handlers(cx, &event, &entry, &transition, &finished.to_traced());
+            } else {
+                self.target.fire_event(cx, Atom::from("navigatesuccess"));
+                finished.resolve_native(cx, &entry);
+            }
+        }
+    }
+}
+
+#[derive(JSTraceable, MallocSizeOf)]
+struct NavigationSettlement {
+    navigation: Dom<Navigation>,
+    transition: Dom<NavigationTransition>,
+    entry: Dom<NavigationHistoryEntry>,
+    finished: TracedPromise,
+    rejected: bool,
+}
+
+impl Callback for NavigationSettlement {
+    fn callback(&self, cx: &mut CurrentRealm, value: HandleValue) {
+        let navigation = &self.navigation;
+        if navigation.GetTransition().as_deref() != Some(&*self.transition) {
+            self.finished.reject_error(cx, Error::Abort(None));
+            self.transition
+                .Finished(cx)
+                .reject_error(cx, Error::Abort(None));
+            return;
+        }
+        if self.rejected {
+            let event = ErrorEvent::new(
+                cx,
+                &navigation.global(),
+                Atom::from("navigateerror"),
+                false.into(),
+                false.into(),
+                DOMString::new(),
+                DOMString::new(),
+                0,
+                0,
+                value,
+            );
+            event.upcast::<Event>().fire(cx, &navigation.target);
+            self.finished.reject(cx, value);
+            self.transition.Finished(cx).reject(cx, value);
+        } else {
+            navigation
+                .target
+                .fire_event(cx, Atom::from("navigatesuccess"));
+            self.finished.resolve_native(cx, &*self.entry);
+            self.transition.Finished(cx).resolve_native(cx, &());
+        }
+        if navigation.GetTransition().as_deref() == Some(&*self.transition) {
+            navigation.transition.set(None);
+        }
+    }
+}
+
+impl Navigation {
+    fn run_intercept_handlers(
+        &self,
+        cx: &mut JSContext,
+        event: &NavigateEvent,
+        entry: &NavigationHistoryEntry,
+        transition: &NavigationTransition,
+        finished: &TracedPromise,
+    ) {
+        let global = self.global();
+        let mut realm = crate::realms::enter_auto_realm(cx, &*global);
+        let cx = &mut realm.current_realm();
+        let promises = match event.run_handlers(cx) {
+            Ok(promises) => promises,
+            Err(error) => {
+                let rejected = Promise::new(cx, &global);
+                rejected.reject_error(cx, error);
+                vec![rejected]
+            },
+        };
+        let all = crate::dom::wait_for_all_promise(cx, &global, promises);
+        let settle = |rejected| {
+            Box::new(NavigationSettlement {
+                navigation: Dom::from_ref(self),
+                transition: Dom::from_ref(transition),
+                entry: Dom::from_ref(entry),
+                finished: finished.clone(),
+                rejected,
+            })
+        };
+        let handler =
+            PromiseNativeHandler::new(cx, &global, Some(settle(false)), Some(settle(true)));
+        all.append_native_handler(cx, &handler);
+    }
+}
+
+impl Navigation {
+    /// History.pushState/replaceState and Location fragment navigations also
+    /// dispatch navigate. An explicit Navigation.navigate already dispatched it.
+    pub(crate) fn begin_history_change(
+        &self,
+        cx: &mut JSContext,
+        url: &ServoUrl,
+        replace: bool,
+        location: bool,
+    ) -> Result<Option<DomRoot<NavigateEvent>>, ()> {
+        if self.fragment_state.borrow().is_some() {
+            return Ok(None);
+        }
+        let Some(from) = self.GetCurrentEntry() else {
+            return Ok(None);
+        };
+        let global = self.global();
+        let window = global.as_window();
+        let kind = if replace {
+            NavigationType::Replace
+        } else {
+            NavigationType::Push
+        };
+        let state = if location { from.cloned_state() } else { None };
+        let destination =
+            NavigationDestination::new(cx, window, url.to_string(), true, None, state);
+        rooted!(&in(cx) let info=UndefinedValue());
+        let event = NavigateEvent::new(
+            cx,
+            window,
+            &destination,
+            kind,
+            location && url != &window.Document().url(),
+            true,
+            info.handle(),
+        );
+        if !event.upcast::<Event>().fire(cx, &self.target) || !self.enabled() {
+            return Err(());
+        }
+        if event.intercepted() {
+            let transition = NavigationTransition::new(cx, window, &from, &destination, kind);
+            self.transition.set(Some(&transition));
+        }
+        Ok(Some(event))
+    }
+
+    pub(crate) fn finish_history_change(&self, cx: &mut JSContext, event: Option<&NavigateEvent>) {
+        let Some(event) = event else { return };
+        if event.intercepted() {
+            if let (Some(transition), Some(entry)) = (self.GetTransition(), self.GetCurrentEntry())
+            {
+                transition.Committed(cx).resolve_native(cx, &());
+                let finished = Promise::new(cx, &self.global());
+                finished.set_promise_is_handled(cx);
+                self.run_intercept_handlers(cx, event, &entry, &transition, &finished.to_traced());
+            }
+        } else {
+            self.target.fire_event(cx, Atom::from("navigatesuccess"));
+        }
+    }
 }

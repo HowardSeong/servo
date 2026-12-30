@@ -7,12 +7,36 @@
 interface Navigation : EventTarget {
   sequence<NavigationHistoryEntry> entries();
   readonly attribute NavigationHistoryEntry? currentEntry;
+  readonly attribute NavigationTransition? transition;
   readonly attribute boolean canGoBack;
   readonly attribute boolean canGoForward;
   [Throws] undefined updateCurrentEntry(NavigationUpdateCurrentEntryOptions options);
+  NavigationResult navigate(USVString url, optional NavigationNavigateOptions options = {});
+  NavigationResult traverseTo(DOMString key, optional NavigationOptions options = {});
+  NavigationResult back(optional NavigationOptions options = {});
+  NavigationResult forward(optional NavigationOptions options = {});
+  attribute EventHandler onnavigate;
+  attribute EventHandler onnavigatesuccess;
+  attribute EventHandler onnavigateerror;
   attribute EventHandler oncurrententrychange;
 };
 
 dictionary NavigationUpdateCurrentEntryOptions {
   required any state;
+};
+
+dictionary NavigationResult {
+  required Promise<NavigationHistoryEntry> committed;
+  required Promise<NavigationHistoryEntry> finished;
+};
+
+dictionary NavigationOptions {
+  any info;
+};
+
+enum NavigationHistoryBehavior { "auto", "push", "replace" };
+
+dictionary NavigationNavigateOptions : NavigationOptions {
+  any state;
+  NavigationHistoryBehavior history = "auto";
 };

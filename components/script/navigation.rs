@@ -302,17 +302,17 @@ fn navigate_to_fragment(
     // Steps 1-3. History owns the Navigation object and its per-entry state.
     let history = doc.history(cx);
 
-    // Step 4. Let continue be the result of firing a push/replace/reload navigate event
-    // at navigation with navigationType set to historyHandling, isSameDocument set to true,
-    // userInvolvement set to userInvolvement, sourceElement set to sourceElement,
-    // destinationURL set to url, and navigationAPIState set to destinationNavigationAPIState.
-    // TODO
-    // Step 5. If continue is false, then return.
-    // TODO
+    // Steps 4-5. Honor cancellation before updating the URL or history.
+    let navigation = history.navigation();
+    let replace = history_handling == NavigationHistoryBehavior::Replace;
+    let Ok(event) = navigation.begin_history_change(cx, url, replace, true) else {
+        return;
+    };
 
     // Steps 6-13. Commit before dispatching currententrychange and popstate.
     let old_url = doc.url();
-    history.commit_fragment(cx, url, history_handling == NavigationHistoryBehavior::Replace);
+    history.commit_same_document(cx, url, replace, true);
+    navigation.finish_history_change(cx, event.as_deref());
     // Step 14. Update document for history step application given navigable's active document,
     // historyEntry, true, scriptHistoryIndex, scriptHistoryLength, and historyHandling.
     doc.update_document_for_history_step_application(&old_url, url);

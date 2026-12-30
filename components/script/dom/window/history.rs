@@ -84,7 +84,13 @@ impl History {
 
     /// Give each fragment entry its own traversal identity, even when two URLs
     /// are identical. Location changes inherit only the Navigation API state.
-    pub(crate) fn commit_fragment(&self, cx: &mut JSContext, url: &ServoUrl, replace: bool) {
+    pub(crate) fn commit_same_document(
+        &self,
+        cx: &mut JSContext,
+        url: &ServoUrl,
+        replace: bool,
+        fire_popstate: bool,
+    ) {
         let id = HistoryStateId::new();
         let message = if replace {
             ScriptToConstellationMessage::ReplaceHistoryState(id, url.clone())
@@ -96,6 +102,9 @@ impl History {
         self.state.set(NullValue());
         self.window.Document().set_url(url.clone());
         self.navigation.commit(cx, id, replace, true);
+        if !fire_popstate {
+            return;
+        }
         PopStateEvent::dispatch_jsval(
             cx,
             self.window.upcast::<EventTarget>(),
@@ -130,6 +139,7 @@ impl History {
         state_id: Option<HistoryStateId>,
         url: ServoUrl,
     ) {
+        self.navigation.before_traversal(cx, state_id);
         // Steps 5
         let document = self.window.Document();
         let old_url = document.url();
@@ -196,6 +206,8 @@ impl History {
                 self.state.as_handle_value(),
             );
         }
+
+        self.navigation.finish_traversal(cx, state_id);
 
         // Step 16.3
         if hash_changed {
@@ -272,6 +284,11 @@ impl History {
             None => document.url(),
         };
 
+        let replace = matches!(push_or_replace, PushOrReplace::Replace);
+        let Ok(event) = self.navigation.begin_history_change(cx, &new_url, replace, false) else {
+            return Ok(());
+        };
+
         // Step 8
         let state_id = match push_or_replace {
             PushOrReplace::Push => {
@@ -331,19 +348,15 @@ impl History {
         // Step 12
         self.state.set(state.get());
 
-        self.navigation.commit(
-            cx,
-            state_id,
-            matches!(push_or_replace, PushOrReplace::Replace),
-            false,
-        );
+        self.navigation.commit(cx, state_id, replace, false);
+        self.navigation.finish_history_change(cx, event.as_deref());
 
         Ok(())
     }
 
     /// <https://html.spec.whatwg.org/multipage/#can-have-its-url-rewritten>
     /// Step 2-6
-    fn can_have_url_rewritten(document_url: &ServoUrl, target_url: &ServoUrl) -> bool {
+    pub(crate) fn can_have_url_rewritten(document_url: &ServoUrl, target_url: &ServoUrl) -> bool {
         // Step 2. If targetURL and documentURL differ in their scheme, username,
         // password, host, or port components, then return false.
         if target_url.scheme() != document_url.scheme() ||
