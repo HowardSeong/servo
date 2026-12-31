@@ -45,6 +45,8 @@ pub(crate) mod cssskewx;
 pub(crate) mod cssskewy;
 pub(crate) mod cssstyledeclaration;
 pub(crate) mod cssstyleproperties;
+pub(crate) mod cssscoperule;
+pub(crate) mod cssstartingstylerule;
 pub(crate) mod cssstylerule;
 pub(crate) mod cssstylesheet;
 pub(crate) mod cssstylevalue;

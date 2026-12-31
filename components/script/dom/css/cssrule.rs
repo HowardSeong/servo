@@ -23,6 +23,8 @@ use super::cssnamespacerule::CSSNamespaceRule;
 use super::cssnesteddeclarations::CSSNestedDeclarations;
 use super::csspositiontryrule::CSSPositionTryRule;
 use super::csspropertyrule::CSSPropertyRule;
+use super::cssscoperule::CSSScopeRule;
+use super::cssstartingstylerule::CSSStartingStyleRule;
 use super::cssstylerule::CSSStyleRule;
 use super::cssstylesheet::CSSStyleSheet;
 use super::csssupportsrule::CSSSupportsRule;
@@ -78,6 +80,10 @@ impl CSSRule {
         } else if let Some(rule) = self.downcast::<CSSSupportsRule>() {
             rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSLayerBlockRule>() {
+            rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSScopeRule>() {
+            rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSStartingStyleRule>() {
             rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSLayerStatementRule>() {
             rule as &dyn SpecificCSSRule
@@ -190,8 +196,20 @@ impl CSSRule {
                 s,
             )),
             StyleCssRule::Margin(_) => unimplemented!(), // TODO
-            StyleCssRule::Scope(_) => unimplemented!(),  // TODO
-            StyleCssRule::StartingStyle(_) => unimplemented!(), // TODO
+            StyleCssRule::Scope(s) => DomRoot::upcast(CSSScopeRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                s,
+            )),
+            StyleCssRule::StartingStyle(s) => DomRoot::upcast(CSSStartingStyleRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                s,
+            )),
             StyleCssRule::PositionTry(s) => DomRoot::upcast(CSSPositionTryRule::new(
                 cx,
                 window,
@@ -306,8 +324,16 @@ impl CSSRule {
                 }
             },
             StyleCssRule::Margin(_) => unimplemented!(), // TODO
-            StyleCssRule::Scope(_) => unimplemented!(),  // TODO
-            StyleCssRule::StartingStyle(_) => unimplemented!(), // TODO
+            StyleCssRule::Scope(s) => {
+                if let Some(rule) = self.downcast::<CSSScopeRule>() {
+                    rule.update_rule(s.clone(), guard);
+                }
+            },
+            StyleCssRule::StartingStyle(s) => {
+                if let Some(rule) = self.downcast::<CSSStartingStyleRule>() {
+                    rule.update_rule(s.clone(), guard);
+                }
+            },
             StyleCssRule::PositionTry(s) => {
                 if let Some(rule) = self.downcast::<CSSPositionTryRule>() {
                     rule.update_rule(s.clone());
