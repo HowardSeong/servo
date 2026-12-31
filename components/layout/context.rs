@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use embedder_traits::UntrustedNodeAddress;
 use euclid::Size2D;
@@ -32,6 +33,59 @@ use webrender_api::units::{DeviceIntSize, DeviceSize};
 
 pub(crate) type CachedImageOrError = Result<CachedImage, ResolveImageError>;
 
+/// Whether the reflow of some document is using the style thread pool.
+static STYLE_THREAD_POOL_IS_IN_USE: AtomicBool = AtomicBool::new(false);
+
+/// Access to the style thread pool, which all documents in the process share.
+///
+/// A worker that waits for its own jobs can run any other job of the pool in the meantime. The
+/// jobs of two reflows must never be mixed in this way, because both use the thread-local
+/// storage of the worker. See <https://github.com/servo/servo/pull/29792>.
+///
+/// Only one reflow at a time may use the pool for that reason. A reflow that never splits its
+/// work does not have to wait for others, and if the pool is taken, working on the current
+/// thread is better than waiting for a document that may be in the background.
+pub(crate) struct LayoutWorkers<'a> {
+    pool: Option<&'a rayon::ThreadPool>,
+    is_acquired: AtomicBool,
+}
+
+impl<'a> LayoutWorkers<'a> {
+    /// Without a pool, this layout is always serial.
+    pub(crate) fn new(pool: Option<&'a rayon::ThreadPool>) -> Self {
+        Self {
+            pool,
+            is_acquired: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn exists(&self) -> bool {
+        self.pool.is_some()
+    }
+
+    /// Get the pool and keep it until this is dropped, or return `None` if another reflow is
+    /// using it. Once this has returned the pool, it always does.
+    pub(crate) fn try_acquire(&self) -> Option<&'a rayon::ThreadPool> {
+        let pool = self.pool?;
+        // Workers only see this after the pool was acquired, so there is no race between them.
+        if !self.is_acquired.load(Ordering::Relaxed) {
+            STYLE_THREAD_POOL_IS_IN_USE
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .ok()?;
+            self.is_acquired.store(true, Ordering::Relaxed);
+        }
+        Some(pool)
+    }
+}
+
+impl Drop for LayoutWorkers<'_> {
+    fn drop(&mut self) {
+        if *self.is_acquired.get_mut() {
+            STYLE_THREAD_POOL_IS_IN_USE.store(false, Ordering::Release);
+        }
+    }
+}
+
 pub(crate) struct LayoutContext<'a> {
     /// Candidate widths and forward progress last only for this reflow.
     pub query_placements: crate::container_queries::QueryPlacements,
@@ -52,8 +106,8 @@ pub(crate) struct LayoutContext<'a> {
     /// The [`PainterId`] that identifies which `RenderingContext` that this layout targets.
     pub painter_id: PainterId,
 
-    /// The workers to use for parallel layout, or `None` if this layout must be serial.
-    pub thread_pool: Option<&'a rayon::ThreadPool>,
+    /// The workers to use for parallel layout.
+    pub thread_pool: LayoutWorkers<'a>,
 
     /// The minimum number of jobs that need to be larger than
     /// [`Self::parallelism_job_size_minimum`] in order to enable parallelism.
@@ -69,21 +123,23 @@ pub(crate) struct LayoutContext<'a> {
 
 impl LayoutContext<'_> {
     pub(crate) fn should_parallelize(&self, number_of_jobs: usize) -> bool {
-        self.thread_pool.is_some() && number_of_jobs >= self.parallelism_job_count_minimum
+        number_of_jobs >= self.parallelism_job_count_minimum &&
+            self.thread_pool.try_acquire().is_some()
     }
 
     pub(crate) fn should_parallelize_layout(&self, jobs: impl Iterator<Item = usize>) -> bool {
-        self.thread_pool.is_some() &&
+        self.thread_pool.exists() &&
             jobs.filter(|job| *job >= self.parallelism_job_size_minimum)
                 .count() >=
-                self.parallelism_job_count_minimum
+                self.parallelism_job_count_minimum &&
+            self.thread_pool.try_acquire().is_some()
     }
 
     /// Run a parallel iterator on the layout workers. Layout starts on the script thread and
     /// only moves to a worker here, so that a reflow with nothing to split does not wait for
     /// one to wake up. Nested calls run directly on the current worker.
     pub(crate) fn run_in_parallel<R: Send>(&self, operation: impl FnOnce() -> R + Send) -> R {
-        match self.thread_pool {
+        match self.thread_pool.try_acquire() {
             Some(pool) => pool.install(operation),
             None => operation(),
         }

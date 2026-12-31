@@ -8,7 +8,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::rc::Rc;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use accesskit::{ActionRequest, Node};
 use app_units::Au;
@@ -62,7 +62,7 @@ use style::device::Device;
 use style::device::servo::{FontMetricsProvider, MediaData};
 use style::dom::{OpaqueNode, ShowSubtreeDataAndPrimaryValues, TDocument, TElement, TNode};
 use style::font_metrics::FontMetrics;
-use style::global_style_data::GLOBAL_STYLE_DATA;
+use style::global_style_data::{GLOBAL_STYLE_DATA, STYLE_THREAD_POOL};
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::invalidation::stylesheets::StylesheetInvalidationSet;
 use style::media_queries::{MediaList, MediaType};
@@ -89,7 +89,7 @@ use webrender_api::ExternalScrollId;
 use webrender_api::units::{DevicePixel, LayoutRect, LayoutVector2D};
 
 use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
-use crate::context::{CachedImageOrError, ImageResolver, LayoutContext};
+use crate::context::{CachedImageOrError, ImageResolver, LayoutContext, LayoutWorkers};
 use crate::display_list::{
     DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree, TopLayerContents,
 };
@@ -106,14 +106,6 @@ use crate::query::{
 use crate::selection::PositionInInlineFormattingContext;
 use crate::traversal::{RecalcStyle, compute_damage_and_rebuild_box_tree};
 use crate::{BoxTree, FragmentTree};
-
-// This mutex is necessary due to syncronisation issues between two different types of thread-local storage
-// which manifest themselves when the layout thread tries to layout iframes in parallel with the main page
-//
-// See: https://github.com/servo/servo/pull/29792
-// And: https://gist.github.com/mukilan/ed57eb61b83237a05fbf6360ec5e33b0
-static STYLE_THREAD_POOL: Mutex<&LazyLock<style::global_style_data::StyleThreadPool>> =
-    Mutex::new(&style::global_style_data::STYLE_THREAD_POOL);
 
 /// Bound the preflight walk in both depth and total visits. The scheduling
 /// decision must not require a complete walk of a large document.
@@ -1627,8 +1619,7 @@ impl LayoutThread {
             ua_or_user: &shared_locks.ua_or_user.read(),
         };
 
-        let rayon_pool = STYLE_THREAD_POOL.lock();
-        let rayon_pool = rayon_pool.pool();
+        let rayon_pool = STYLE_THREAD_POOL.pool();
         let dangerous_root_element = unsafe { root_element.dangerous_style_element() };
         // For a small flat tree the traversal and damage phases can each
         // enqueue a worker just to wait for it, with no parallel work. Use
@@ -1690,7 +1681,7 @@ impl LayoutThread {
             ),
             font_context: self.font_context.clone(),
             iframe_sizes: Mutex::default(),
-            thread_pool: rayon_pool,
+            thread_pool: LayoutWorkers::new(rayon_pool),
             image_resolver: image_resolver.clone(),
             painter_id: self.webview_id.into(),
             parallelism_job_count_minimum: pref!(layout_parallelism_job_count_minimum) as usize,
@@ -1734,11 +1725,14 @@ impl LayoutThread {
                 // A local style change need not dispatch a worker just because
                 // the rest of the page is large. Stylo still owns the traversal
                 // token and can expand its root for sibling invalidation.
-                let style_pool = rayon_pool.filter(|_| {
-                    let mut remaining = 16;
-                    original_dirty_root == dangerous_root_element ||
-                        !fits_serial_layout_budget(original_dirty_root.as_node(), &mut remaining)
-                });
+                let mut remaining = 16;
+                let may_use_pool = original_dirty_root == dangerous_root_element ||
+                    !fits_serial_layout_budget(original_dirty_root.as_node(), &mut remaining);
+                let style_pool = if may_use_pool {
+                    layout_context.thread_pool.try_acquire()
+                } else {
+                    None
+                };
                 dirty_root =
                     driver::traverse_dom(&recalc_style_traversal, token, style_pool).as_node();
             }
