@@ -120,6 +120,7 @@ postcard = { workspace = true }
 precis-profiles = { workspace = true }
 profile_traits = { workspace = true }
 rand = { workspace = true }
+rayon = { workspace = true }
 regex = { workspace = true }
 resvg = { workspace = true }
 rustc-hash = { workspace = true }

@@ -22,16 +22,18 @@ use js::conversions::{ToJSValConvertible, jsstr_to_string};
 use js::gc::{HandleObject, MutableHandleValue};
 use js::jsapi::{
     CallArgs, ColumnNumberOneOrigin, GetFunctionNativeReserved, GetModuleLoadHook,
-    Handle as RawHandle, HandleValue as RawHandleValue, Heap, JS_GetFunctionObject,
+    HadFrontendErrors, Handle as RawHandle, HandleValue as RawHandleValue, Heap, JS_GetFunctionObject,
     JSContext as RawJSContext, JSObject, JSPROP_ENUMERATE, JSRuntime, JSScript, ModuleType,
     SetFunctionNativeReserved, SetModuleLoadHook, SetModuleMetadataHook, SetModulePrivate,
     SetScriptPrivateReferenceHooks, Value,
 };
 use js::jsval::{JSVal, ObjectValue, PrivateValue, UndefinedValue};
+use js::offthread::CompilationResult;
 use js::realm::CurrentRealm;
 use js::rust::wrappers2::{
-    CompileJsonModule1, CompileModule1, CreateDefaultExportSyntheticModule,
-    DefineFunctionWithReserved, GetModuleRequestSpecifier, JS_ClearPendingException,
+    CompileJsonModule1, CompileModule1, ConvertFrontendErrorsToRuntimeErrors,
+    CreateDefaultExportSyntheticModule, DefineFunctionWithReserved, GetModuleRequestSpecifier,
+    InstantiateModuleStencil, JS_ClearPendingException,
     JS_DefineProperty4, JS_GetModulePrivate, JS_GetPendingException, JS_NewStringCopyN,
 };
 use js::rust::{Handle, HandleValue, ToString, transform_str_to_source_text};
@@ -55,6 +57,7 @@ use crate::dom::bindings::codegen::Bindings::CSSStyleSheetBinding::{
 use crate::dom::bindings::codegen::UnionTypes::MediaListOrString;
 use crate::dom::bindings::error::{ErrorToJsval, throw_dom_exception};
 use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::bindings::trace::RootedTraceableBox;
@@ -75,6 +78,9 @@ use crate::scripting::fetching_options::{BaseScript, ScriptFetchOptions};
 use crate::scripting::import_map::{ImportMap, ReferringScript};
 use crate::scripting::module_loading::{
     LoadState, host_load_imported_module, load_requested_modules,
+};
+use crate::scripting::offthread_compilation::{
+    MINIMUM_OFF_THREAD_SOURCE_LENGTH, compile_module_off_thread,
 };
 use crate::scripting::script_execution::{ScriptOptions, fill_compile_options};
 use crate::tasks::task::NonSendTaskBox;
@@ -231,37 +237,97 @@ impl ModuleTree {
             }
             // Step 7. Let result be ParseModule(source, settings's realm, script).
             rooted!(&in(cx) let module_script = CompileModule1(cx, compile_options.ptr, &mut source));
-
-            // Step 8. If result is a list of errors, then:
-            if module_script.is_null() {
-                warn!("fail to compile module script of {}", url);
-
-                // Step 8.1. Set script's parse error to result[0].
-                let exception = RethrowError::from_pending_exception(cx);
-                module.set_parse_error(cx.no_gc(), exception.handle());
-
-                // Step 8.2. Return script.
-                return module;
-            }
-
-            // Step 3. Set script's settings object to settings.
-            // Note: In order to avoid a cyclic root, the settings object is not stored. It is
-            // fetched when necessary via the SpiderMonkey API.
-            // Step 4. Set script's base URL to baseURL.
-            // Step 5. Set script's fetch options to options.
-            let module_script_data = Rc::new(BaseScript::new(url.clone(), options));
-
-            SetModulePrivate(
-                module_script.get(),
-                &PrivateValue(Rc::into_raw(module_script_data) as *const _),
+            module.finish_creating_a_javascript_module_script(
+                cx,
+                module_script.handle(),
+                url,
+                options,
             );
-
-            // Step 9. Set script's record to result.
-            module.set_record(cx.no_gc(), module_script.handle());
         }
 
         // Step 10. Return script.
         module
+    }
+
+    /// Step 7 of <https://html.spec.whatwg.org/multipage/#creating-a-javascript-module-script>
+    /// for a source that has been compiled by [`compile_module_off_thread`].
+    #[expect(unsafe_code)]
+    fn create_a_javascript_module_script_from_stencil(
+        cx: &mut CurrentRealm,
+        compilation_result: CompilationResult,
+        url: &ServoUrl,
+        options: ScriptFetchOptions,
+    ) -> Rc<ModuleTree> {
+        let module = Rc::new(ModuleTree::default());
+        let CompilationResult {
+            stencil,
+            mut storage,
+            fc,
+            compile_options,
+        } = compilation_result;
+
+        rooted!(&in(cx) let mut module_script = std::ptr::null_mut::<JSObject>());
+        match stencil {
+            Some(stencil) => module_script.set(unsafe {
+                InstantiateModuleStencil(
+                    cx,
+                    &(&compile_options).into(),
+                    *stencil,
+                    storage.as_mut_ptr(),
+                )
+            }),
+            None => unsafe {
+                debug_assert!(HadFrontendErrors(*fc));
+                ConvertFrontendErrorsToRuntimeErrors(cx, *fc, compile_options.read_only());
+            },
+        }
+        module.finish_creating_a_javascript_module_script(
+            cx,
+            module_script.handle(),
+            url,
+            options,
+        );
+        module
+    }
+
+    /// Steps 3 to 9 of
+    /// <https://html.spec.whatwg.org/multipage/#creating-a-javascript-module-script>
+    #[expect(unsafe_code)]
+    fn finish_creating_a_javascript_module_script(
+        &self,
+        cx: &mut CurrentRealm,
+        module_script: HandleObject,
+        url: &ServoUrl,
+        options: ScriptFetchOptions,
+    ) {
+        // Step 8. If result is a list of errors, then:
+        if module_script.is_null() {
+            warn!("fail to compile module script of {}", url);
+
+            // Step 8.1. Set script's parse error to result[0].
+            let exception = RethrowError::from_pending_exception(cx);
+            self.set_parse_error(cx.no_gc(), exception.handle());
+
+            // Step 8.2. Return script.
+            return;
+        }
+
+        // Step 3. Set script's settings object to settings.
+        // Note: In order to avoid a cyclic root, the settings object is not stored. It is
+        // fetched when necessary via the SpiderMonkey API.
+        // Step 4. Set script's base URL to baseURL.
+        // Step 5. Set script's fetch options to options.
+        let module_script_data = Rc::new(BaseScript::new(url.clone(), options));
+
+        unsafe {
+            SetModulePrivate(
+                module_script.get(),
+                &PrivateValue(Rc::into_raw(module_script_data) as *const _),
+            );
+        }
+
+        // Step 9. Set script's record to result.
+        self.set_record(cx.no_gc(), module_script);
     }
 
     #[expect(unsafe_code)]
@@ -540,6 +606,47 @@ impl FetchResponseListener for ModuleContext {
                     let Some(script_souce) = window.local_script_source()
                 {
                     substitute_with_local_script(script_souce, &mut source_text, &final_url);
+                }
+
+                if global.is::<Window>() &&
+                    source_text.len() >= MINIMUM_OFF_THREAD_SOURCE_LENGTH &&
+                    !global.unminify_javascript()
+                {
+                    let compile_options = fill_compile_options(
+                        cx,
+                        final_url.as_str(),
+                        ScriptOptions::empty(),
+                        self.introduction_type,
+                        1,
+                    );
+                    let task_source = global
+                        .task_manager()
+                        .networking_task_source()
+                        .to_sendable();
+                    let trusted_global = Trusted::new(global);
+                    let (module_request, options) = (self.module_request, self.options);
+                    compile_module_off_thread(
+                        compile_options.ptr,
+                        source_text.into_owned(),
+                        move |result| {
+                            task_source.queue(task!(finish_compiling_module: move |cx| {
+                                let global = trusted_global.root();
+                                let mut realm = enter_auto_realm(cx, &*global);
+                                let cx = &mut realm.current_realm();
+                                let module_script =
+                                    ModuleTree::create_a_javascript_module_script_from_stencil(
+                                        cx, result, &final_url, options,
+                                    );
+                                finish_module_request(
+                                    cx,
+                                    &global,
+                                    module_request,
+                                    Some(module_script),
+                                );
+                            }));
+                        },
+                    );
+                    return;
                 }
 
                 module_script = Some(ModuleTree::create_a_javascript_module_script(
