@@ -1414,6 +1414,11 @@ impl Painter {
                         &DirtyRect::All,
                     );
                 },
+                ImageUpdate::UpdateStreamedAnimation(image_key, desc, data) => {
+                    if self.animation_image_cache.contains_key(&image_key) {
+                        txn.update_image(image_key, desc, data.into(), &DirtyRect::All);
+                    }
+                },
             }
         }
 

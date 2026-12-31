@@ -789,6 +789,9 @@ pub enum ImageUpdate {
     /// Update an [`ImageDescriptor`] for an existing image. This is used primarily
     /// to modify the data offset for image animations.
     UpdateImageForAnimation(ImageKey, ImageDescriptor),
+    /// Show another frame of an animated image whose frames are decoded during playback. This
+    /// can arrive after the image was deleted, and is ignored then.
+    UpdateStreamedAnimation(ImageKey, ImageDescriptor, SerializableImageData),
 }
 
 impl Debug for ImageUpdate {
@@ -809,6 +812,11 @@ impl Debug for ImageUpdate {
                 .finish(),
             Self::UpdateImageForAnimation(image_key, image_desc) => f
                 .debug_tuple("UpdateAnimation")
+                .field(image_key)
+                .field(image_desc)
+                .finish(),
+            Self::UpdateStreamedAnimation(image_key, image_desc, _) => f
+                .debug_tuple("UpdateStreamedAnimation")
                 .field(image_key)
                 .field(image_desc)
                 .finish(),

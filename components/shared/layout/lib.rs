@@ -1025,10 +1025,10 @@ impl ImageAnimationState {
             .frames
             .get(self.active_frame)
             .expect("Image frame should always be valid")
-            .delay
+            .delay()
             .unwrap_or_default();
 
-        let time_since_frame_start = (now - self.frame_start_time).max(0.0) * 1000.0;
+        let time_since_frame_start = (now - self.frame_start_time).max(0.0);
         let time_since_frame_start = Duration::from_secs_f64(time_since_frame_start);
         Some(frame_delay - time_since_frame_start.min(frame_delay))
     }
@@ -1257,9 +1257,14 @@ mod test {
             load_time: None,
             loop_count: Some(Repeat::Infinite),
             is_opaque: false,
+            streamed_animation: None,
         };
         let mut image_animation_state = ImageAnimationState::new(Arc::new(image), 0.0);
 
+        assert_eq!(
+            image_animation_state.duration_to_next_frame(0.075),
+            Some(Duration::from_millis(25))
+        );
         assert_eq!(image_animation_state.active_frame, 0);
         assert_eq!(image_animation_state.frame_start_time, 0.0);
         assert_eq!(
@@ -1299,6 +1304,7 @@ mod test {
             load_time: None,
             loop_count: Some(Repeat::Finite(NonZeroU32::new(1).unwrap())),
             is_opaque: false,
+            streamed_animation: None,
         };
         let mut image_animation_state = ImageAnimationState::new(Arc::new(image), 0.0);
 

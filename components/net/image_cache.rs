@@ -1191,6 +1191,7 @@ impl ImageCache for ImageCacheImpl {
                     load_time: None,
                     is_opaque: false,
                     loop_count: None,
+                    streamed_animation: None,
                 }
             }));
             SUPPRESS_ABORT_IN_PANIC_HOOK.set(false);

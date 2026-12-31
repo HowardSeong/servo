@@ -15,7 +15,7 @@ use embedder_traits::{AnimationState as AnimationsPresentState, UntrustedNodeAdd
 use js::context::NoGC;
 use layout_api::AnimatingImages;
 use libc::c_void;
-use paint_api::ImageUpdate;
+use paint_api::{ImageUpdate, SerializableImageData};
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
@@ -23,6 +23,7 @@ use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::refcounted::Trusted;
 use serde::{Deserialize, Serialize};
+use servo_base::generic_channel::GenericSharedMemory;
 use servo_base::id::PipelineId;
 use servo_constellation_traits::ScriptToConstellationMessage;
 use style::animation::{
@@ -416,17 +417,53 @@ impl AnimationManager {
             return;
         }
 
-        let updates = self
-            .animating_images
-            .write()
+        let mut animating_images = self.animating_images.write();
+
+        // Going back in a streamed animation is expensive, so when several nodes show the same one,
+        // only one of them decides about its frame.
+        let mut streamed_image_nodes: FxHashMap<_, OpaqueNode> = FxHashMap::default();
+        for (node, state) in &animating_images.node_to_state_map {
+            if state.image.streamed_animation.is_some() {
+                streamed_image_nodes
+                    .entry(state.image_key())
+                    .and_modify(|chosen| {
+                        if node.0 < chosen.0 {
+                            *chosen = *node;
+                        }
+                    })
+                    .or_insert(*node);
+            }
+        }
+
+        let updates = animating_images
             .node_to_state_map
-            .values_mut()
-            .filter_map(|state| {
+            .iter_mut()
+            .filter_map(|(node, state)| {
                 if !state.update_frame_for_animation_timeline_value(now) {
                     return None;
                 }
 
                 let image = &state.image;
+                if let Some(streamed_animation) = &image.streamed_animation {
+                    let image_key = image.id?;
+                    if streamed_image_nodes.get(&image.id) == Some(node) {
+                        let descriptor = image.webrender_image_descriptor_and_offset_for_frame()?;
+                        let paint_api = window.paint_api().clone();
+                        streamed_animation.request_frame(state.active_frame, move |data| {
+                            paint_api.update_images(
+                                image_key.into(),
+                                [ImageUpdate::UpdateStreamedAnimation(
+                                    image_key,
+                                    descriptor,
+                                    SerializableImageData::Raw(GenericSharedMemory::from_vec(data)),
+                                )]
+                                .into(),
+                            );
+                        });
+                    }
+                    return None;
+                }
+
                 let frame = image
                     .frame_data(state.active_frame)
                     .expect("No frame found")
@@ -445,6 +482,7 @@ impl AnimationManager {
                 }
             })
             .collect();
+        drop(animating_images);
         window
             .paint_api()
             .update_images(window.webview_id().into(), updates);

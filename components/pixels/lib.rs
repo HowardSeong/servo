@@ -5,6 +5,7 @@
 mod cur_decoder;
 mod default_image_codec;
 mod snapshot;
+mod streamed_animation;
 mod traits;
 
 use std::borrow::Cow;
@@ -23,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::GenericSharedMemory;
 pub use snapshot::*;
+pub use streamed_animation::StreamedAnimation;
 use webrender_api::units::DeviceIntSize;
 use webrender_api::{
     ImageDescriptor, ImageDescriptorFlags, ImageFormat as WebRenderImageFormat, ImageKey,
@@ -361,6 +363,10 @@ pub struct RasterImage {
     /// has a default value of `Repeat::Infinite` (if no loop count is specified in
     /// the image).  For images that do not animate, this will be `None`.
     pub loop_count: Option<Repeat>,
+    /// For animations that are too large to keep decoded, the source of their frames. In this
+    /// case `bytes` only holds the first frame, and every item of `frames` refers to it.
+    #[ignore_malloc_size_of = "Mostly encoded data"]
+    pub streamed_animation: Option<Arc<StreamedAnimation>>,
 }
 
 impl RasterImage {
@@ -375,6 +381,7 @@ impl RasterImage {
             frames: decoded_image.frames,
             is_opaque: decoded_image.is_opaque,
             loop_count: decoded_image.loop_count,
+            streamed_animation: decoded_image.streamed_animation,
         }
     }
 }
@@ -768,6 +775,9 @@ pub struct DecodedRasterImage {
     /// has a default value of `Repeat::Infinite` (if no loop count is specified in
     /// the image). For images that do not animate, this will be `None`.
     pub loop_count: Option<Repeat>,
+    /// For animations that are too large to keep decoded, the source of their frames. In this
+    /// case `bytes` only holds the first frame, and every item of `frames` refers to it.
+    pub streamed_animation: Option<Arc<StreamedAnimation>>,
 }
 
 pub struct PixelFormatNotSupported;

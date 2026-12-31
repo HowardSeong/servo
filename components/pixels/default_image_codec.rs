@@ -3,6 +3,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::io::Cursor;
+use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::Duration;
 use std::{cmp, fmt};
 
@@ -12,6 +14,7 @@ use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageResult, Limits};
 use log::debug;
 
 use crate::cur_decoder::RustIcoDecoder;
+use crate::streamed_animation::{MAXIMUM_DECODED_ANIMATION_SIZE, StreamedAnimation};
 use crate::{
     DecodedRasterImage, ImageCodec, ImageFrame, ImageMetadata, PixelFormat, Repeat,
     detect_image_format, rgba8_premultiply_inplace,
@@ -260,10 +263,40 @@ fn decode_static_image(mut image_decoder: impl ImageDecoder) -> Option<DecodedRa
         bytes: rgba.into_vec(),
         is_opaque,
         loop_count: None,
+        streamed_animation: None,
     })
 }
 
-fn decode_animated_image<'a, T>(animated_image_decoder: T) -> Option<DecodedRasterImage>
+/// Whether this is a GIF without a loop count, which is played a single time. The decoder reports
+/// such an image as repeating forever.
+fn plays_once(encoded: &[u8]) -> bool {
+    const LOOP_EXTENSIONS: [&[u8]; 2] = [b"\x21\xff\x0bNETSCAPE2.0", b"\x21\xff\x0bANIMEXTS1.0"];
+    matches!(detect_image_format(encoded), Ok(ImageFormat::Gif)) &&
+        !encoded
+            .windows(LOOP_EXTENSIONS[0].len())
+            .any(|bytes| LOOP_EXTENSIONS.contains(&bytes))
+}
+
+/// The frames of an animated image that own its encoded data.
+pub(crate) fn owned_animation_frames(encoded: Arc<[u8]>) -> Option<image::Frames<'static>> {
+    let format = detect_image_format(&encoded).ok()?;
+    let reader = Cursor::new(encoded);
+    Some(match format {
+        ImageFormat::Png => png::PngDecoder::with_limits(reader, Limits::default())
+            .ok()?
+            .apng()
+            .ok()?
+            .into_frames(),
+        ImageFormat::Gif => gif::GifDecoder::new(reader).ok()?.into_frames(),
+        ImageFormat::WebP => webp::WebPDecoder::new(reader).ok()?.into_frames(),
+        _ => return None,
+    })
+}
+
+fn decode_animated_image<'a, T>(
+    animated_image_decoder: T,
+    encoded: &[u8],
+) -> Option<DecodedRasterImage>
 where
     T: AnimationDecoder<'a>,
 {
@@ -278,9 +311,10 @@ where
     let mut is_opaque = true;
     let loop_count = match animated_image_decoder.loop_count() {
         LoopCount::Finite(repeat_time) => Repeat::Finite(repeat_time),
+        LoopCount::Infinite if plays_once(encoded) => Repeat::Finite(NonZeroU32::MIN),
         LoopCount::Infinite => Repeat::Infinite,
     };
-    let frames: Vec<ImageFrame> = animated_image_decoder
+    let mut frames: Vec<ImageFrame> = animated_image_decoder
         .into_frames()
         .map_while(|decoded_frame| {
             let mut animated_frame = match decoded_frame {
@@ -312,7 +346,14 @@ where
                 height: frame_height,
             };
 
-            frame_data.push(animated_frame);
+            // Large animations are decoded again during playback. Going through all of the frames
+            // here still tells how many of them are valid, how long they last and their opacity.
+            if total_number_of_bytes > MAXIMUM_DECODED_ANIMATION_SIZE {
+                frame_data.truncate(1);
+            }
+            if frame_data.is_empty() || total_number_of_bytes <= MAXIMUM_DECODED_ANIMATION_SIZE {
+                frame_data.push(animated_frame);
+            }
 
             Some(frame)
         })
@@ -321,6 +362,20 @@ where
     if frames.is_empty() {
         debug!("Animated Image decoding error");
         return None;
+    }
+
+    let mut streamed_animation = None;
+    if frame_data.len() < frames.len() {
+        let first_range = frames[0].byte_range.clone();
+        total_number_of_bytes = first_range.len();
+        streamed_animation = Some(Arc::new(StreamedAnimation::new(
+            encoded,
+            frames.len(),
+            total_number_of_bytes,
+        )));
+        for frame in &mut frames {
+            frame.byte_range = first_range.clone();
+        }
     }
 
     // Coalesce the frame data into one single shared memory region.
@@ -336,6 +391,7 @@ where
         bytes,
         is_opaque,
         loop_count: Some(loop_count),
+        streamed_animation,
     })
 }
 
@@ -388,7 +444,7 @@ impl ImageCodec for DefaultImageCodec {
                 };
 
                 if image_decoder.is_animated() {
-                    decode_animated_image(image_decoder)
+                    decode_animated_image(image_decoder, buffer)
                 } else {
                     decode_static_image(image_decoder)
                 }
