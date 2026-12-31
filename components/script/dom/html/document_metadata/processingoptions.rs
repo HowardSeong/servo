@@ -299,6 +299,10 @@ impl LinkProcessingOptions {
                     .0,
             );
         }
+        // There is nothing to load if the source set is empty.
+        if self.href.is_empty() {
+            return;
+        }
         // Step 3. Let request be the result of creating a link request given options.
         let Some(request) =
             self.create_link_request(webview_id, &document.owner_global(), document)

@@ -1900,6 +1900,10 @@ fn insert(
         },
         NodeOrText::AppendText(t) => {
             // https://html.spec.whatwg.org/multipage/#insert-a-character
+            // Step 3. If the adjusted insertion location is in a Document node, then return.
+            if parent.is::<Document>() {
+                return;
+            }
             let text = reference_child
                 .and_then(Node::GetPreviousSibling)
                 .or_else(|| parent.GetLastChild())
@@ -2181,9 +2185,8 @@ impl TreeSink for Sink {
             Some(DOMString::from(String::from(system_id))),
             doc,
         );
-        doc.upcast::<Node>()
-            .AppendChild(cx, doctype.upcast())
-            .expect("Appending failed");
+        // This fails if a script has already inserted a doctype or an element.
+        let _ = doc.upcast::<Node>().AppendChild(cx, doctype.upcast());
     }
 
     #[expect(unsafe_code)]

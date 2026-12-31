@@ -348,6 +348,10 @@ impl SourceSet {
         &self,
         document: &Document,
     ) -> Option<(USVString, f64)> {
+        if self.image_sources.is_empty() {
+            return None;
+        }
+
         // Step 1. If an entry b in sourceSet has the same associated pixel density descriptor as an
         // earlier entry a in sourceSet, then remove entry b. Repeat this step until none of the
         // entries in sourceSet have the same associated pixel density descriptor as an earlier
