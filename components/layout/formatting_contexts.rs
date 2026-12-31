@@ -148,6 +148,10 @@ impl IndependentFormattingContext {
         // current layout and not the set that was calculated during previous layouts.
         self.base.base_fragment_info = node_and_style_info.into();
 
+        let was_table_cell = matches!(
+            &self.contents,
+            IndependentFormattingContextContents::Flow(contents) if contents.is_table_cell()
+        );
         self.contents = Self::construct_contents(
             layout_context,
             node_and_style_info,
@@ -156,6 +160,13 @@ impl IndependentFormattingContext {
             contents,
             self.propagated_data,
         );
+        // Table cells are not built by `construct_contents()`, which would otherwise turn them into
+        // plain blocks that ignore `vertical-align` and collapse margins differently.
+        if was_table_cell &&
+            let IndependentFormattingContextContents::Flow(contents) = &mut self.contents
+        {
+            contents.kind = BlockFormattingContextKind::table_cell();
+        }
 
         self.base.set_subtree_size(self.contents.subtree_size() + 1);
         self.base.clear_fragments_and_dirty_fragment_cache();
