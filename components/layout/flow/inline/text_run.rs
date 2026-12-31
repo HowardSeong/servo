@@ -276,15 +276,28 @@ impl TextRunSegment {
 
         let mut graphemes = None;
         let mut character_range_start = self.character_range.start;
-        for (run_index, run) in self.runs.iter().enumerate() {
-            let new_character_range_end = character_range_start + run.character_count();
-
+        let mut run_index = 0;
+        while run_index < self.runs.len() {
             // Break before each unbreakable run in this TextRun, except the first unless the
             // linebreaker was set to break before the first run.
             if run_index != 0 || soft_wrap_policy == SegmentStartSoftWrapPolicy::Force {
                 ifc.process_soft_wrap_opportunity();
             }
 
+            // The last run is not followed by a soft wrap opportunity yet.
+            if run_index != 0 {
+                let committed = ifc.commit_fitting_text_slices(
+                    text_run,
+                    &self.runs[run_index..self.runs.len() - 1],
+                );
+                for run in &self.runs[run_index..run_index + committed] {
+                    character_range_start += run.character_count();
+                }
+                run_index += committed;
+            }
+
+            let run = &self.runs[run_index];
+            let new_character_range_end = character_range_start + run.character_count();
             let run_start = text_run.run_data.character_range_in_ifc_text.start;
             let width = ifc.containing_block().inline_size();
             let text_style = ifc
@@ -350,6 +363,7 @@ impl TextRunSegment {
             ifc.current_line_segment.emergency_wrap_at =
                 (can_break && wrap && !continues_cluster).then_some(self.byte_range.end);
             debug_assert_eq!(character_range_start, new_character_range_end);
+            run_index += 1;
         }
     }
 

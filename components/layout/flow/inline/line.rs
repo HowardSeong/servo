@@ -966,6 +966,19 @@ impl LineItem {
     }
 }
 
+impl LineItem {
+    /// Combine this item with the next one on the line if both are contiguous parts of the same
+    /// text, so that there is only one fragment for them.
+    pub(super) fn try_append(&mut self, next: &Self) -> bool {
+        match (self, next) {
+            (LineItem::TextRun(identifier, text), LineItem::TextRun(next_identifier, next)) => {
+                identifier == next_identifier && text.try_append(next)
+            },
+            _ => false,
+        }
+    }
+}
+
 pub(super) struct TextRunLineItem {
     pub text_fragment_run_data: Arc<SharedTextRunData>,
     /// The font used when shaping a [`TextRunSegment`].
@@ -985,6 +998,27 @@ pub(super) struct TextRunLineItem {
 }
 
 impl TextRunLineItem {
+    /// Combine this item with the one that follows it on the line, if they are contiguous parts
+    /// of the same text. Returns false without any changes otherwise.
+    fn try_append(&mut self, next: &Self) -> bool {
+        let (Some(slice), Some(next_slice)) =
+            (&mut self.shaped_text_slice, &next.shaped_text_slice)
+        else {
+            return false;
+        };
+        if !Arc::ptr_eq(&self.text_fragment_run_data, &next.text_fragment_run_data) ||
+            self.bidi_level != next.bidi_level ||
+            self.orientation != next.orientation ||
+            self.character_range_in_dom_node.end != next.character_range_in_dom_node.start ||
+            !next_slice.continues(slice)
+        {
+            return false;
+        }
+        Arc::make_mut(slice).append(std::slice::from_ref(next_slice));
+        self.character_range_in_dom_node.end = next.character_range_in_dom_node.end;
+        true
+    }
+
     /// Trim the removable white space at the end of this [`TextRunLineItem`].
     pub(crate) fn trim_removable_white_space_at_end(&mut self) {
         if let Some(shaped_text_slice) = self.shaped_text_slice.as_mut() {

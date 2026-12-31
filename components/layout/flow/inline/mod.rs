@@ -2282,12 +2282,85 @@ impl InlineFormattingContextLayout<'_> {
             self.current_line_segment.line_items.is_empty(),
             "Committing a segment should not add items to it"
         );
+        if let (Some(last_item), Some(first_item)) =
+            (self.current_line.line_items.last_mut(), segment_items.first()) &&
+            last_item.try_append(first_item)
+        {
+            segment_items.remove(0);
+        }
         // Return the emptied buffer to the segment so that its allocation is reused.
         self.current_line.line_items.append(&mut segment_items);
         self.current_line_segment.line_items = segment_items;
         self.current_line.has_content |= self.current_line_segment.has_content;
 
         self.current_line_segment.reset();
+    }
+
+    /// Add as many of the given slices to the current line as fit, without going through the
+    /// segment under construction, and return their number. There must be a soft wrap opportunity
+    /// before and after each of them. This only handles text that continues the last item of the
+    /// line; everything else is left to [`Self::process_soft_wrap_opportunity`].
+    fn commit_fitting_text_slices(
+        &mut self,
+        text_run: &TextRun,
+        slices: &[Arc<ShapedTextSlice>],
+    ) -> usize {
+        if slices.is_empty() ||
+            self.sequential_layout_state.is_some() ||
+            self.text_wrap_mode == TextWrapMode::Nowrap ||
+            !self.current_line.has_content ||
+            self.current_line_segment.has_content ||
+            !self.current_line_segment.line_items.is_empty()
+        {
+            return 0;
+        }
+        let current_inline_box = self.current_inline_box_identifier();
+        let Some(LineItem::TextRun(inline_box, item)) = self.current_line.line_items.last() else {
+            return 0;
+        };
+        let Some(mut previous) = item.shaped_text_slice.clone() else {
+            return 0;
+        };
+        if *inline_box != current_inline_box ||
+            !Arc::ptr_eq(&item.text_fragment_run_data, &text_run.run_data)
+        {
+            return 0;
+        }
+
+        let mut inline_position = self.current_line.inline_position;
+        let mut character_count = Utf32CodeUnits(0);
+        let mut count = 0;
+        for slice in slices {
+            if !slice.continues(&previous) {
+                break;
+            }
+            let new_position = inline_position + slice.total_advance();
+            let trailing_white_space = slice.hangable_advance() + slice.removable_advance();
+            if self.exceeds_inline_size(
+                new_position - trailing_white_space + self.cloneable_inline_box_pbm_size.end,
+            ) {
+                break;
+            }
+            inline_position = new_position;
+            character_count += slice.character_count();
+            count += 1;
+            previous = slice.clone();
+        }
+        if count == 0 {
+            return 0;
+        }
+
+        self.current_line.inline_position = inline_position;
+        self.current_line.trailing_hangable_white_space = previous.hangable_advance();
+        self.current_line.trailing_removable_white_space = previous.removable_advance();
+        drop(previous);
+        if let Some(LineItem::TextRun(_, item)) = self.current_line.line_items.last_mut() &&
+            let Some(slice) = &mut item.shaped_text_slice
+        {
+            Arc::make_mut(slice).append(&slices[..count]);
+            item.character_range_in_dom_node.end += character_count;
+        }
+        count
     }
 
     #[inline]

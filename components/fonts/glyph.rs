@@ -845,6 +845,32 @@ impl ShapedTextSlice {
         })
     }
 
+    /// Whether this [`ShapedTextSlice`] has some content and starts right where `previous` ends,
+    /// so that both can be combined with [`Self::append`]. Only left-to-right text is supported.
+    #[inline]
+    pub fn continues(&self, previous: &Self) -> bool {
+        self.glyph_range.start == previous.glyph_range.end &&
+            Arc::ptr_eq(&self.shaped_text, &previous.shaped_text) &&
+            !self.is_rtl() &&
+            self.has_non_hangable_non_removable_content()
+    }
+
+    /// Extend this [`ShapedTextSlice`] with the ones that directly follow it. See
+    /// [`Self::continues`].
+    pub fn append(&mut self, following: &[Arc<Self>]) {
+        for slice in following {
+            debug_assert!(slice.continues(self));
+            self.glyph_range.end = slice.glyph_range.end;
+            self.total_advance += slice.total_advance;
+            self.character_count += slice.character_count;
+            self.total_word_separators += slice.total_word_separators;
+        }
+        if let Some(last) = following.last() {
+            self.trailing_white_space = last.trailing_white_space.clone();
+            self.all_white_space = false;
+        }
+    }
+
     /// Produce a new [`ShapedTextSlice`] that includes all of the glyphs that `self`
     /// does except for the removable portion of the slice.
     pub fn without_removable_white_space(&self) -> Arc<Self> {
