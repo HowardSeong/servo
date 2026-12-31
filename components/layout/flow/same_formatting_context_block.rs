@@ -318,7 +318,9 @@ impl SameFormattingContextBlock {
             sequential_layout_state.as_deref_mut(),
             CollapsibleWithParentStartMargin(start_margin_can_collapse_with_children),
             ignore_block_margins_for_stretch,
+            !self.base.contents_changed(),
         );
+        self.base.set_contents_laid_out();
         let mut content_block_size = flow_layout.content_block_size;
 
         // Update margins.

@@ -84,6 +84,24 @@ impl PositioningFragment {
         )
     }
 
+    /// Create a line box with the same contents as this one in a container of another size.
+    /// The contents must not depend on that size.
+    pub(crate) fn line_with_content_size(
+        &self,
+        style: ServoArc<ComputedValues>,
+        content_size: LogicalVec2<Au>,
+    ) -> Arc<Self> {
+        debug_assert!(self.is_line_box);
+        let content_size = content_size.to_physical_size(style.writing_mode);
+        Self::new_with_base_fragment_info(
+            BaseFragmentInfo::anonymous(),
+            style,
+            content_size,
+            self.children.clone(),
+            true, /* is_line_box */
+        )
+    }
+
     pub fn new_empty(
         base_fragment_info: BaseFragmentInfo,
         content_size: PhysicalSize<Au>,

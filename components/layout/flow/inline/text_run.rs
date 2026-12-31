@@ -318,7 +318,7 @@ impl TextRunSegment {
                 !can_break &&
                 wrap &&
                 ifc.current_line_segment.emergency_wrap_at == Some(self.byte_range.start) &&
-                preceding + content > width
+                ifc.exceeds_inline_size(preceding + content)
             {
                 ifc.process_soft_wrap_opportunity();
             }
@@ -327,7 +327,8 @@ impl TextRunSegment {
             let continues_cluster = can_break && wrap &&
                 run_index + 1 == self.runs.len() &&
                 !ifc.is_grapheme_boundary(self.byte_range.end);
-            if can_break && wrap && (preceding + content > width || continues_cluster) {
+            if can_break && wrap && (ifc.exceeds_inline_size(preceding + content) || continues_cluster) {
+                ifc.lines_with_same_breaks = None;
                 let starts = graphemes.get_or_insert_with(|| {
                     self.grapheme_starts(text_run.run_data.text_content.get().unwrap())
                 });

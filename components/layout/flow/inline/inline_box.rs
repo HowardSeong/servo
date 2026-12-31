@@ -15,9 +15,10 @@ use style::Zero;
 use style::computed_values::alignment_baseline::T as AlignmentBaseline;
 use style::computed_values::baseline_source::T as BaselineSource;
 use style::computed_values::box_decoration_break::T as BoxDecorationBreak;
+use style::computed_values::position::T as Position;
 use style::context::SharedStyleContext;
 use style::properties::ComputedValues;
-use style::values::computed::{BaselineShift, LengthPercentage};
+use style::values::computed::{BaselineShift, LengthPercentage, Margin};
 use unicode_bidi::Level;
 
 use super::{
@@ -52,6 +53,34 @@ pub(crate) struct InlineBox {
 }
 
 impl InlineBox {
+    /// Whether the size or position of this box can depend on the size of the containing block.
+    pub(super) fn depends_on_containing_block_size(&self) -> bool {
+        let style = &self.base.style;
+        let padding = style.get_padding();
+        let margin = style.get_margin();
+        style.get_box().position != Position::Static ||
+            [
+                &padding.padding_top,
+                &padding.padding_right,
+                &padding.padding_bottom,
+                &padding.padding_left,
+            ]
+            .iter()
+            .any(|padding| padding.0.to_length().is_none()) ||
+            [
+                &margin.margin_top,
+                &margin.margin_right,
+                &margin.margin_bottom,
+                &margin.margin_left,
+            ]
+            .iter()
+            .any(|margin| match margin {
+                Margin::Auto => false,
+                Margin::LengthPercentage(margin) => margin.to_length().is_none(),
+                _ => true,
+            })
+    }
+
     pub(crate) fn new(info: &NodeAndStyleInfo, context: &LayoutContext) -> Self {
         let (breaks_shaping_at_start, breaks_shaping_at_end) =
             inline_box_style_breaks_shaping(&info.style);

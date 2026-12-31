@@ -87,7 +87,7 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 use app_units::{Au, MAX_AU};
-use atomic_refcell::AtomicRef;
+use atomic_refcell::{AtomicRef, AtomicRefCell};
 use bitflags::bitflags;
 use construct::InlineFormattingContextBuilder;
 use fonts::{BaselineSet, FontMetrics, FontRef, ShapedTextSlice, TypographicMode};
@@ -195,6 +195,31 @@ pub(crate) struct InlineFormattingContext {
     /// > the advance width of the space character (U+0020) of the nearest block container ancestor
     /// > of the preserved tab, including its associated `letter-spacing` and `word-spacing`.
     tab_size_multiplier: OnceLock<Au>,
+
+    /// The last layout, if its lines can be reused for some other inline sizes.
+    reusable_lines: AtomicRefCell<Option<Box<ReusableLines>>>,
+}
+
+/// The result of laying out an [`InlineFormattingContext`] whose lines only depend on the inline
+/// size of the containing block for deciding where to break.
+#[derive(MallocSizeOf)]
+struct ReusableLines {
+    /// The inline sizes that lead to the same line breaks.
+    #[ignore_malloc_size_of = "Contains no allocations"]
+    inline_sizes: Range<Au>,
+    collapsible_with_parent_start_margin: bool,
+    result: IndependentFormattingContextLayoutResult,
+    /// The fragments of each inline box. These are cleared from the inline boxes when an
+    /// ancestor changes.
+    inline_box_fragments: Vec<Vec<Fragment>>,
+}
+
+impl std::fmt::Debug for ReusableLines {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReusableLines")
+            .field("inline_sizes", &self.inline_sizes)
+            .finish()
+    }
 }
 
 /// [`TextRun`] and `TextFragment`s need a handle on their parent inline box (or inline
@@ -1068,6 +1093,10 @@ struct InlineFormattingContextLayout<'layout_data> {
     /// of its container for the purposes of flexbox layout.
     depends_on_block_constraints: bool,
 
+    /// The inline sizes of the containing block for which all decisions made so far would be the
+    /// same, or `None` if the contents of the lines depend on that size in some other way.
+    lines_with_same_breaks: Option<Range<Au>>,
+
     /// The currently white-space-collapse setting of this line. This is stored on the
     /// [`InlineFormattingContextLayout`] because when a soft wrap opportunity is defined
     /// by the boundary between two characters, the white-space-collapse property of their
@@ -1086,6 +1115,20 @@ struct InlineFormattingContextLayout<'layout_data> {
 }
 
 impl InlineFormattingContextLayout<'_> {
+    /// Whether the given size is larger than the inline size of the containing block. This
+    /// records for which other inline sizes the answer is the same.
+    fn exceeds_inline_size(&mut self, size: Au) -> bool {
+        let exceeds = size > self.containing_block().inline_size();
+        if let Some(inline_sizes) = &mut self.lines_with_same_breaks {
+            if exceeds {
+                inline_sizes.end.min_assign(size);
+            } else {
+                inline_sizes.start.max_assign(size);
+            }
+        }
+        exceeds
+    }
+
     fn is_grapheme_boundary(&self, offset: Utf8CodeUnits) -> bool {
         let text = self.ifc.text_content();
         let index = usize::from(offset);
@@ -1207,13 +1250,18 @@ impl InlineFormattingContextLayout<'_> {
             if self.current_line.has_content
                 && self.current_line.trailing_removable_white_space > Au::zero()
                 && self.text_wrap_mode == TextWrapMode::Wrap
-                && Self::nowrap_text_overflows(
+            {
+                self.lines_with_same_breaks = None;
+                if Self::nowrap_text_overflows(
                     remaining,
                     self.containing_block().inline_size() - self.current_line.inline_position,
-                )
-            {
-                self.process_line_break(false, false);
+                ) {
+                    self.process_line_break(false, false);
+                }
             }
+        }
+        if self.lines_with_same_breaks.is_some() && inline_box.depends_on_containing_block_size() {
+            self.lines_with_same_breaks = None;
         }
         let containing_block = self.containing_block();
         let inline_box_state = InlineBoxContainerState::new(
@@ -1528,7 +1576,7 @@ impl InlineFormattingContextLayout<'_> {
     /// the inline axis as well as the adjustment needed for every justification opportunity
     /// to account for `text-align: justify`.
     fn calculate_current_line_inline_start_and_justification_adjustment(
-        &self,
+        &mut self,
         hanging_white_space: Au,
         last_line_or_forced_line_break: bool,
     ) -> (Au, Au) {
@@ -1537,7 +1585,7 @@ impl InlineFormattingContextLayout<'_> {
             Center,
             End,
         }
-        let containing_block = self.containing_block();
+        let containing_block = self.placement_state.containing_block;
         let style = containing_block.style;
         let mut text_align_keyword = style.get_text_align();
 
@@ -1576,6 +1624,12 @@ impl InlineFormattingContextLayout<'_> {
             },
             TextAlignKeyword::Justify => TextAlign::Start,
         };
+
+        if !matches!(text_align, TextAlign::Start) ||
+            text_align_keyword == &TextAlignKeyword::Justify
+        {
+            self.lines_with_same_breaks = None;
+        }
 
         let available_space = self.available_line_space();
         let line_start = match self.current_line.placement_among_floats.get() {
@@ -1791,7 +1845,7 @@ impl InlineFormattingContextLayout<'_> {
 
         // If the potential line is larger than the containing block we do not even need to consider
         // floats. We definitely have to do a linebreak.
-        if potential_line_size.inline > containing_block.inline_size() {
+        if self.exceeds_inline_size(potential_line_size.inline) {
             return true;
         }
 
@@ -2350,6 +2404,7 @@ impl InlineFormattingContext {
             is_single_line_text_input,
             has_right_to_left_content,
             tab_size_multiplier: Default::default(),
+            reusable_lines: Default::default(),
         }
     }
 
@@ -2387,7 +2442,16 @@ impl InlineFormattingContext {
         sequential_layout_state: Option<&mut SequentialLayoutState>,
         collapsible_with_parent_start_margin: CollapsibleWithParentStartMargin,
         ignore_block_margins_for_stretch: LogicalSides1D<bool>,
+        contents_are_unchanged: bool,
     ) -> IndependentFormattingContextLayoutResult {
+        if contents_are_unchanged &&
+            sequential_layout_state.is_none() &&
+            let Some(result) =
+                self.reuse_lines(containing_block, collapsible_with_parent_start_margin)
+        {
+            return result;
+        }
+
         // Clear any cached inline fragments from previous layouts.
         for inline_box in self.inline_boxes.iter() {
             inline_box.borrow().base.clear_fragments();
@@ -2406,6 +2470,17 @@ impl InlineFormattingContext {
         }
         let placement_state =
             PlacementState::new(collapsible_with_parent_start_margin, containing_block);
+        let lines_can_be_reused = sequential_layout_state.is_none() &&
+            style.writing_mode.is_bidi_ltr() &&
+            (!self.has_first_formatted_line || style_text.text_indent.length.to_length().is_some()) &&
+            self.inline_items.iter().all(|item| {
+                matches!(
+                    item,
+                    InlineItem::StartInlineBox(..) |
+                        InlineItem::EndInlineBox(..) |
+                        InlineItem::TextRun(..)
+                )
+            });
 
         let mut layout = InlineFormattingContextLayout {
             positioning_context,
@@ -2434,6 +2509,7 @@ impl InlineFormattingContext {
             deferred_br_clear: Clear::None,
             have_deferred_soft_wrap_opportunity: false,
             depends_on_block_constraints: false,
+            lines_with_same_breaks: lines_can_be_reused.then_some(Au::zero()..MAX_AU),
             white_space_collapse: style_text.white_space_collapse,
             text_wrap_mode: style_text.text_wrap_mode,
             ignore_block_margins_for_stretch,
@@ -2483,7 +2559,8 @@ impl InlineFormattingContext {
         let (content_block_size, collapsible_margins_in_children, baselines) =
             layout.placement_state.finish();
 
-        IndependentFormattingContextLayoutResult {
+        let inline_sizes = layout.lines_with_same_breaks;
+        let result = IndependentFormattingContextLayoutResult {
             fragments: FragmentChildren(layout.fragments),
             content_block_size,
             collapsible_margins_in_children,
@@ -2491,7 +2568,56 @@ impl InlineFormattingContext {
             depends_on_block_constraints: layout.depends_on_block_constraints,
             content_inline_size_for_table: None,
             specific_layout_info: None,
+        };
+        *self.reusable_lines.borrow_mut() = inline_sizes.map(|inline_sizes| {
+            Box::new(ReusableLines {
+                inline_sizes,
+                collapsible_with_parent_start_margin: collapsible_with_parent_start_margin.0,
+                result: result.clone(),
+                inline_box_fragments: self
+                    .inline_boxes
+                    .iter()
+                    .map(|inline_box| inline_box.borrow().base.fragments().clone())
+                    .collect(),
+            })
+        });
+        result
+    }
+
+    /// Get the result of the last layout for a containing block with a different inline size,
+    /// if every line would break at the same place. The contents must not have changed.
+    fn reuse_lines(
+        &self,
+        containing_block: &ContainingBlock,
+        collapsible_with_parent_start_margin: CollapsibleWithParentStartMargin,
+    ) -> Option<IndependentFormattingContextLayoutResult> {
+        let reusable_lines = self.reusable_lines.borrow();
+        let reusable_lines = reusable_lines.as_ref()?;
+        let inline_size = containing_block.inline_size();
+        if !reusable_lines.inline_sizes.contains(&inline_size) ||
+            reusable_lines.collapsible_with_parent_start_margin !=
+                collapsible_with_parent_start_margin.0
+        {
+            return None;
         }
+        // The old lines may still belong to another cached layout, so leave them alone.
+        let mut result = reusable_lines.result.clone();
+        for line in &mut result.fragments.0 {
+            let Fragment::Positioning(fragment) = &line.fragment else {
+                return None;
+            };
+            line.logical_rect.size.inline = inline_size;
+            line.fragment = Fragment::Positioning(fragment.line_with_content_size(
+                containing_block.style.to_arc(),
+                line.logical_rect.size,
+            ));
+        }
+        for (inline_box, fragments) in
+            self.inline_boxes.iter().zip(&reusable_lines.inline_box_fragments)
+        {
+            *inline_box.borrow().base.fragments.borrow_mut() = fragments.clone();
+        }
+        Some(result)
     }
 
     pub(crate) fn subtree_size(&self) -> usize {

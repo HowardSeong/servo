@@ -58,6 +58,10 @@ pub(crate) struct LayoutBoxBase {
     /// layout, but cannot be reused directly.
     cached_layout_result_dirty: AtomicBool,
 
+    /// Whether the contents of this box may have changed since they were last laid out. Unlike
+    /// [`Self::cached_layout_result_dirty`], this is not set if only an ancestor has changed.
+    contents_changed: AtomicBool,
+
     /// A count of the number of boxes are in this box's subtree (including itself).
     /// This is used as a heuristic to know when to perform parallel layout.
     subtree_size: AtomicU32,
@@ -83,6 +87,7 @@ impl LayoutBoxBase {
             outer_inline_content_sizes_depend_on_content: AtomicBool::new(true),
             cached_layout_result: AtomicRefCell::default(),
             cached_layout_result_dirty: AtomicBool::default(),
+            contents_changed: AtomicBool::default(),
             subtree_size: AtomicU32::default(),
             last_containing_inline_size: AtomicI32::new(i32::MIN),
             fragments: AtomicRefCell::default(),
@@ -186,8 +191,16 @@ impl LayoutBoxBase {
     /// used for layout queries and fragment caches are used for incremental layout.
     pub(crate) fn clear_fragments_and_dirty_fragment_cache(&self) {
         self.clear_fragments();
-        self.cached_layout_result_dirty
-            .store(true, Ordering::Relaxed);
+        self.mark_layout_result_dirty();
+    }
+
+    pub(crate) fn contents_changed(&self) -> bool {
+        self.contents_changed.load(Ordering::Relaxed)
+    }
+
+    /// Note that the current contents of this box have been laid out.
+    pub(crate) fn set_contents_laid_out(&self) {
+        self.contents_changed.store(false, Ordering::Relaxed);
     }
 
     pub(crate) fn repair_style(&mut self, new_style: &ServoArc<ComputedValues>) {
@@ -216,6 +229,9 @@ impl LayoutBoxBase {
     /// Returns true is this [`LayoutBoxBase`] propagates `RecomputeInlineContentSizes`
     /// and false otherwise.
     pub(crate) fn invalidate_caches(&self, damage_set: &ElementDamageSet) -> bool {
+        if damage_set.subtree_changed {
+            self.contents_changed.store(true, Ordering::Relaxed);
+        }
         self.cached_layout_result_dirty
             .store(true, Ordering::Relaxed);
         if !damage_set.on_element.is_empty() ||
@@ -367,6 +383,7 @@ impl LayoutBoxBase {
     }
 
     pub(crate) fn mark_layout_result_dirty(&self) {
+        self.contents_changed.store(true, Ordering::Relaxed);
         self.cached_layout_result_dirty
             .store(true, Ordering::Relaxed);
     }

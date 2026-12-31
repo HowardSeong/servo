@@ -215,6 +215,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_above_dirty_root<'dom>(
             // any existing layout roots, but they may isolate upward flowing fragment
             // tree damage.
             incoming_layout_root_count: layout_roots.len(),
+            subtree_changed: true,
         };
 
         damage_for_parent = damage_set.apply_damage(layout_context, layout_roots);
@@ -263,6 +264,7 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
         on_element: element_damage,
         from_children: LayoutDamage::empty(),
         incoming_layout_root_count: layout_roots.len(),
+        subtree_changed: has_dirty_descendants || !element_damage.is_empty(),
     };
 
     // Depending on the incoming damage, it can be isolated, meaning that some damage
@@ -304,6 +306,9 @@ pub(crate) struct ElementDamageSet<'a> {
     pub on_element: LayoutDamage,
     pub from_children: LayoutDamage,
     pub incoming_layout_root_count: usize,
+    /// Whether this element or any of its descendants may have changed. If not, all damage
+    /// comes from ancestors.
+    pub subtree_changed: bool,
 }
 
 impl<'a> ElementDamageSet<'a> {

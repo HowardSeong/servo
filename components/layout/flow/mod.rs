@@ -576,7 +576,11 @@ impl BlockFormattingContext {
             sequential_layout_state.as_mut(),
             CollapsibleWithParentStartMargin(false),
             ignore_block_margins_for_stretch,
+            base.is_some_and(|base| !base.contents_changed()),
         );
+        if let Some(base) = base {
+            base.set_contents_laid_out();
+        }
         debug_assert!(
             !flow_layout
                 .collapsible_margins_in_children
@@ -1054,6 +1058,7 @@ impl BlockContainer {
         sequential_layout_state: Option<&mut SequentialLayoutState>,
         collapsible_with_parent_start_margin: CollapsibleWithParentStartMargin,
         ignore_block_margins_for_stretch: LogicalSides1D<bool>,
+        contents_are_unchanged: bool,
     ) -> IndependentFormattingContextLayoutResult {
         match self {
             BlockContainer::BlockLevelBoxes(child_boxes) => layout_block_level_children(
@@ -1072,6 +1077,7 @@ impl BlockContainer {
                 sequential_layout_state,
                 collapsible_with_parent_start_margin,
                 ignore_block_margins_for_stretch,
+                contents_are_unchanged,
             ),
         }
     }
