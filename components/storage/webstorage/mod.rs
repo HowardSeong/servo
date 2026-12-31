@@ -10,6 +10,7 @@ use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use log::warn;
 use malloc_size_of::MallocSizeOf;
@@ -21,8 +22,9 @@ use profile_traits::mem::{
 use profile_traits::path;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use servo_base::generic_channel::{self, GenericReceiver, GenericSender};
+use servo_base::generic_channel::{self, GenericReceiver, GenericSender, TryReceiveError};
 use servo_base::id::WebViewId;
+use servo_base::threadboost::{BoostAffinity, ThreadPriority, boost_thread};
 use servo_base::threadpool::ThreadPool;
 use servo_base::{read_json_from_file, write_json_to_file};
 use servo_url::{ImmutableOrigin, ServoUrl};
@@ -53,6 +55,8 @@ impl WebStorageThreadFactory for GenericSender<WebStorageThreadMsg> {
         thread::Builder::new()
             .name("WebStorageManager".to_owned())
             .spawn(move || {
+                // Scripts wait for the replies of this thread.
+                boost_thread(ThreadPriority::Critical, BoostAffinity::No);
                 mem_profiler_chan.run_with_memory_reporting(
                     || WebStorageManager::new(port, storage_directory).start(),
                     reporter_name,
@@ -166,9 +170,25 @@ impl OriginEntry {
     }
 }
 
+/// Changes to the data of one origin that are not on the disk yet.
+#[derive(Default)]
+pub struct PendingChanges {
+    /// Whether to remove everything that was stored before.
+    pub cleared: bool,
+    /// The new values, or `None` for removed keys.
+    pub values: BTreeMap<String, Option<String>>,
+}
+
+impl PendingChanges {
+    fn is_empty(&self) -> bool {
+        !self.cleared && self.values.is_empty()
+    }
+}
+
 struct WebStorageEnvironment<E: WebStorageEngine> {
     engine: E,
     data: OriginEntry,
+    pending: PendingChanges,
 }
 
 impl<E: WebStorageEngine> MallocSizeOf for WebStorageEnvironment<E> {
@@ -182,20 +202,31 @@ impl<E: WebStorageEngine> WebStorageEnvironment<E> {
         WebStorageEnvironment {
             data: engine.load().unwrap_or_default(),
             engine,
+            pending: Default::default(),
         }
     }
 
     fn clear(&mut self) {
         self.data.clear();
-        let _ = self.engine.clear();
+        self.pending = PendingChanges {
+            cleared: true,
+            values: Default::default(),
+        };
     }
 
-    fn delete(&mut self, key: &str) {
-        let _ = self.engine.delete(key);
+    fn delete(&mut self, key: String) {
+        self.pending.values.insert(key, None);
     }
 
-    fn set(&mut self, key: &str, value: &str) {
-        let _ = self.engine.set(key, value);
+    fn set(&mut self, key: String, value: String) {
+        self.pending.values.insert(key, Some(value));
+    }
+
+    fn write_pending_changes(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        if !pending.is_empty() {
+            let _ = self.engine.write(&pending);
+        }
     }
 }
 
@@ -213,7 +244,16 @@ struct WebStorageManager {
     storage_directory: Option<PathBuf>,
     thread_pool: Arc<ThreadPool>,
     environments: FxHashMap<ImmutableOrigin, WebStorageEnvironment<SqliteEngine>>,
+    /// Since when some environments have changes that are not on the disk yet.
+    pending_since: Option<Instant>,
 }
+
+/// Scripts often use the storage many times in a row, and wait for each reply. Do not write to
+/// the disk in between, but wait until there was no message for this long.
+const WRITE_DELAY: Duration = Duration::from_millis(100);
+
+/// Do not keep changes in memory for longer than this, no matter how many messages there are.
+const MAXIMUM_WRITE_DELAY: Duration = Duration::from_secs(1);
 
 impl WebStorageManager {
     fn new(
@@ -235,14 +275,39 @@ impl WebStorageManager {
             storage_directory,
             thread_pool: ThreadPool::global(),
             environments: FxHashMap::default(),
+            pending_since: None,
         }
     }
 }
 
 impl WebStorageManager {
+    fn next_message(&mut self) -> WebStorageThreadMsg {
+        while let Some(since) = self.pending_since {
+            let remaining = MAXIMUM_WRITE_DELAY.saturating_sub(since.elapsed());
+            if !remaining.is_zero() {
+                match self.port.try_recv_timeout(WRITE_DELAY.min(remaining)) {
+                    Ok(message) => return message,
+                    Err(TryReceiveError::Empty) => {},
+                    // The code below handles this.
+                    Err(TryReceiveError::ReceiveError(_)) => {},
+                }
+            }
+            self.write_pending_changes();
+        }
+        self.port.recv().unwrap()
+    }
+
+    fn write_pending_changes(&mut self) {
+        if self.pending_since.take().is_some() {
+            for environment in self.environments.values_mut() {
+                environment.write_pending_changes();
+            }
+        }
+    }
+
     fn start(&mut self) {
         loop {
-            match self.port.recv().unwrap() {
+            match self.next_message() {
                 WebStorageThreadMsg::Length(sender, storage_type, webview_id, url) => {
                     self.length(sender, storage_type, webview_id, url)
                 },
@@ -291,7 +356,7 @@ impl WebStorageManager {
                     sender.send(ProcessReports::new(reports));
                 },
                 WebStorageThreadMsg::Exit(sender) => {
-                    // Nothing to do since we save localstorage set eagerly.
+                    self.write_pending_changes();
                     let _ = sender.send(());
                     break;
                 },
@@ -564,7 +629,8 @@ impl WebStorageManager {
         } else if storage_type == WebStorageType::Local {
             let old_value = entry.insert(name.clone(), value.clone());
             if let Ok(env) = self.get_environment_mut(&origin) {
-                env.set(&name, &value);
+                env.set(name, value);
+                self.pending_since.get_or_insert_with(Instant::now);
             }
             Ok((true, old_value))
         } else {
@@ -602,7 +668,8 @@ impl WebStorageManager {
         if storage_type == WebStorageType::Local &&
             let Ok(env) = self.get_environment_mut(&origin)
         {
-            env.delete(&name);
+            env.delete(name);
+            self.pending_since.get_or_insert_with(Instant::now);
         }
     }
 
@@ -628,6 +695,7 @@ impl WebStorageManager {
             let Ok(env) = self.get_environment_mut(&origin)
         {
             env.clear();
+            self.pending_since.get_or_insert_with(Instant::now);
         }
     }
 

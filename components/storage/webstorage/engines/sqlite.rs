@@ -10,8 +10,8 @@ use rusqlite::Connection;
 use servo_base::threadpool::ThreadPool;
 
 use crate::shared::{DB_IN_MEMORY_INIT_PRAGMAS, DB_IN_MEMORY_PRAGMAS, DB_INIT_PRAGMAS, DB_PRAGMAS};
-use crate::webstorage::OriginEntry;
 use crate::webstorage::engines::WebStorageEngine;
+use crate::webstorage::{OriginEntry, PendingChanges};
 
 pub struct SqliteEngine {
     connection: Connection,
@@ -79,29 +79,26 @@ impl WebStorageEngine for SqliteEngine {
         Ok(map)
     }
 
-    fn clear(&mut self) -> Result<(), Self::Error> {
-        self.connection.execute("DELETE FROM data;", [])?;
-        Ok(())
-    }
-
-    fn delete(&mut self, key: &str) -> Result<(), Self::Error> {
-        self.connection
-            .execute("DELETE FROM data WHERE key = ?;", [key])?;
-        Ok(())
-    }
-
-    fn set(&mut self, key: &str, value: &str) -> Result<(), Self::Error> {
-        // update or insert
-        //
-        // TODO: Replace this with an UPSERT once the schema guarantees a
-        // UNIQUE/PRIMARY KEY constraint on `key`.
+    fn write(&mut self, changes: &PendingChanges) -> Result<(), Self::Error> {
         let tx = self.connection.transaction()?;
-        let rows = tx.execute("UPDATE data SET value = ? WHERE key = ?", [value, key])?;
-        if rows == 0 {
-            tx.execute("INSERT INTO data (key, value) VALUES (?, ?)", [key, value])?;
+        if changes.cleared {
+            tx.execute("DELETE FROM data;", [])?;
         }
-        tx.commit()?;
-        Ok(())
+        for (key, value) in &changes.values {
+            let Some(value) = value else {
+                tx.execute("DELETE FROM data WHERE key = ?;", [key])?;
+                continue;
+            };
+            // update or insert
+            //
+            // TODO: Replace this with an UPSERT once the schema guarantees a
+            // UNIQUE/PRIMARY KEY constraint on `key`.
+            let rows = tx.execute("UPDATE data SET value = ? WHERE key = ?", [value, key])?;
+            if rows == 0 {
+                tx.execute("INSERT INTO data (key, value) VALUES (?, ?)", [key, value])?;
+            }
+        }
+        tx.commit()
     }
 
     fn save(&mut self, data: &OriginEntry) {
