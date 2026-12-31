@@ -624,14 +624,30 @@ impl IndependentFormattingContext {
             required = ?containing_block_for_children.size,
         );
         let mut child_positioning_context = PositioningContext::default();
-        let mut result = self.layout_without_caching(
-            layout_context,
-            &mut child_positioning_context,
-            containing_block_for_children,
-            containing_block,
-            preferred_aspect_ratio,
-            lazy_block_size,
-        );
+        let reused = match &self.contents {
+            IndependentFormattingContextContents::Grid(grid) if grid.may_reuse_layout() => self
+                .base
+                .take_dirty_layout_result(containing_block_for_children)
+                .and_then(|previous| {
+                    grid.layout_changed_items(
+                        layout_context,
+                        previous,
+                        containing_block_for_children,
+                        containing_block,
+                    )
+                }),
+            _ => None,
+        };
+        let mut result = reused.unwrap_or_else(|| {
+            self.layout_without_caching(
+                layout_context,
+                &mut child_positioning_context,
+                containing_block_for_children,
+                containing_block,
+                preferred_aspect_ratio,
+                lazy_block_size,
+            )
+        });
         // Descendants still paint and overflow, but cannot enlarge the auto
         // block size of a two-axis size container.
         if !self.is_replaced() &&

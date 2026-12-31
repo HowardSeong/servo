@@ -101,6 +101,8 @@ struct ItemSizing {
 /// Layout parameters and intermediate results about a taffy container,
 /// grouped to avoid passing around many parameters
 struct TaffyContainerContext<'a> {
+    /// Whether this is the layout whose item measurements may be reused later.
+    recording: bool,
     measuring_inline: bool,
     subgrid: Option<&'a Subgrid>,
     placement_only: bool,
@@ -141,6 +143,7 @@ impl TaffyContainerContext<'_> {
         input: taffy::LayoutInput,
     ) -> Option<taffy::DetailedGridInfo<Atom>> {
         let mut pass = TaffyContainerContext {
+            recording: false,
             measuring_inline: self.measuring_inline,
             subgrid: inherited,
             layout_context: self.layout_context,
@@ -861,6 +864,11 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
             child.taffy_baselines = taffy::Baselines::NONE;
             return taffy::LayoutOutput::from_outer_size(size);
         }
+        let recording = self.recording;
+        let measured = &mut child.measured;
+        if !recording && child.taffy_level_box.is_dirty() {
+            measured.changed_since_layout = true;
+        }
         let output = with_independent_formatting_context(
             &mut child.taffy_level_box,
             |independent_context| -> taffy::LayoutOutput {
@@ -1012,6 +1020,9 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                         independent_context
                             .inline_content_sizes(self.layout_context, &constraint_space)
                     };
+                    if recording {
+                        measured.record_inline(&result, inputs.available_space.width);
+                    }
                     let adjusted_available_space = inputs
                         .available_space
                         .width
@@ -1126,6 +1137,9 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                             &lazy_block_size,
                         )
                     };
+                    if recording {
+                        measured.record_block(Au::from_f32_px(inline_size), content_block_size);
+                    }
                     let block_size = lazy_block_size.resolve(|| content_block_size).to_f32_px();
                     return taffy::LayoutOutput::from_outer_size(taffy::Size {
                         width: inline_size + pb_sum.inline,
@@ -1150,6 +1164,14 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                     preferred_aspect_ratio,
                     &lazy_block_size,
                 );
+
+                if recording {
+                    if content_box_known_dimensions.height.is_none() {
+                        measured
+                            .record_block(Au::from_f32_px(inline_size), layout.content_block_size);
+                    }
+                    measured.record_layout(&content_box_size_override.size);
+                }
 
                 if !self.measuring_baselines {
                     child.positioning_context = positioning_context;
@@ -1352,6 +1374,7 @@ impl TaffyContainer {
         measuring_inline: bool,
     ) -> TaffyContainerContext<'a> {
         TaffyContainerContext {
+            recording: false,
             measuring_inline,
             subgrid,
             layout_context,
@@ -1484,7 +1507,13 @@ impl TaffyContainer {
         containing_block: &IndefiniteContainingBlock,
         subgrid: Option<&Subgrid>,
     ) -> IndependentFormattingContextLayoutResult {
+        for child in &self.children {
+            child.borrow_mut().measured = Default::default();
+        }
+        *self.reuse.borrow_mut() = None;
+
         let mut container_ctx = TaffyContainerContext {
+            recording: true,
             measuring_inline: false,
             subgrid,
             layout_context,
@@ -1864,6 +1893,19 @@ impl TaffyContainer {
             if let Some(rows) = &grid.rows {
                 rows.restore_edges(&mut details.info.rows, false);
             }
+        }
+
+        if subgrid.is_none() &&
+            !orthogonal_flow &&
+            container_ctx.contributions.is_empty() &&
+            container_ctx.provisional_tracks.is_empty() &&
+            container_ctx.baseline_shifts.is_none()
+        {
+            self.record_layout_for_reuse(
+                content_box_size_override,
+                containing_block,
+                &container_ctx.specific_layout_info,
+            );
         }
 
         IndependentFormattingContextLayoutResult {

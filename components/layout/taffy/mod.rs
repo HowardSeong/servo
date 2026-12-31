@@ -2,12 +2,14 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 mod layout;
+mod reuse;
 mod contributions;
 mod stylo_taffy;
 pub(crate) mod subgrid;
 use std::fmt;
 
 use app_units::Au;
+use atomic_refcell::AtomicRefCell;
 use malloc_size_of_derive::MallocSizeOf;
 use script::layout_dom::ServoLayoutNode;
 use servo_arc::Arc;
@@ -34,6 +36,8 @@ pub(crate) struct TaffyContainer {
     children: Vec<ArcRefCell<TaffyItemBox>>,
     style: Arc<ComputedValues>,
     fragment_flags: FragmentFlags,
+    /// What the last layout depended on, when a later layout may keep its tracks.
+    reuse: AtomicRefCell<Option<Box<reuse::GridReuse>>>,
 }
 
 impl TaffyContainer {
@@ -80,6 +84,7 @@ impl TaffyContainer {
             children,
             style: info.style.clone(),
             fragment_flags,
+            reuse: Default::default(),
         }
     }
 
@@ -96,6 +101,8 @@ pub(crate) struct TaffyItemBox {
     pub(crate) positioning_context: PositioningContext,
     pub(crate) style: Arc<ComputedValues>,
     pub(crate) taffy_level_box: TaffyItemBoxInner,
+    /// The answers this item gave while its container was last laid out.
+    measured: reuse::ItemMeasurements,
 }
 
 #[expect(clippy::large_enum_variant)]
@@ -133,6 +140,7 @@ impl TaffyItemBox {
             positioning_context: PositioningContext::default(),
             style,
             taffy_level_box: inner,
+            measured: Default::default(),
         }
     }
 

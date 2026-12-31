@@ -324,6 +324,37 @@ impl LayoutBoxBase {
         Ok(cache.result.clone())
     }
 
+    pub(crate) fn has_dirty_layout_result(&self) -> bool {
+        self.cached_layout_result_dirty.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn mark_layout_result_dirty(&self) {
+        self.cached_layout_result_dirty
+            .store(true, Ordering::Relaxed);
+    }
+
+    /// Take the outdated result of a layout that had the same containing block and hoisted
+    /// no positioned descendants. The caller must know which parts of it are still valid.
+    pub(crate) fn take_dirty_layout_result(
+        &self,
+        containing_block_for_children: &ContainingBlock<'_>,
+    ) -> Option<IndependentFormattingContextLayoutResult> {
+        if !self.has_dirty_layout_result() {
+            return None;
+        }
+        let mut cache = self.cached_layout_result.borrow_mut();
+        if !matches!(&*cache, Some(LayoutResultAndInputs::IndependentFormattingContext(cache))
+            if cache.containing_block_for_children_size == containing_block_for_children.size &&
+                cache.positioning_context.is_empty())
+        {
+            return None;
+        }
+        match cache.take() {
+            Some(LayoutResultAndInputs::IndependentFormattingContext(cache)) => Some(cache.result),
+            _ => None,
+        }
+    }
+
     pub(crate) fn cache_independent_formatting_context_layout(
         &self,
         containing_block_for_children: &ContainingBlock<'_>,
