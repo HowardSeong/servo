@@ -17,9 +17,10 @@ use net_traits::image_cache::{
     ImageCacheResult, ImageOrMetadataAvailable, ImageResponse, PendingImageId,
 };
 use net_traits::request::{Destination, Initiator, ParserMetadata, RequestBuilder};
-use net_traits::{NetworkError, ReferrerPolicy};
+use net_traits::{CoreResourceMsg, NetworkError, ReferrerPolicy};
 use script_bindings::cell::DomRefCell;
 use script_bindings::root::Dom;
+use servo_base::generic_channel::GenericSend;
 use servo_arc::Arc;
 use style::attr::AttrValue;
 use style::media_queries::MediaList as StyleMediaList;
@@ -336,6 +337,10 @@ impl VirtualMethods for HTMLLinkElement {
                     self.fetch_and_process_prefetch_link(&attr.value());
                 }
 
+                if self.relations.get().contains(LinkRelations::PRECONNECT) {
+                    self.preconnect(&attr.value());
+                }
+
                 // https://html.spec.whatwg.org/multipage/#link-type-preload
                 // When the href attribute of the link element of an external resource link
                 // that is already browsing-context connected is changed.
@@ -493,6 +498,10 @@ impl VirtualMethods for HTMLLinkElement {
 
                 if relations.contains(LinkRelations::PREFETCH) {
                     self.fetch_and_process_prefetch_link(&href);
+                }
+
+                if relations.contains(LinkRelations::PRECONNECT) {
+                    self.preconnect(&href);
                 }
 
                 // https://html.spec.whatwg.org/multipage/#link-type-modulepreload
@@ -702,6 +711,20 @@ impl HTMLLinkElement {
         };
 
         document.fetch_background(request, fetch_context);
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#link-type-preconnect>
+    fn preconnect(&self, href: &str) {
+        let document = self.owner_document();
+        if href.is_empty() || document.browsing_context().is_none() {
+            return;
+        }
+        if let Ok(url) = document.encoding_parse_a_url(href) {
+            let _ = self
+                .owner_global()
+                .resource_threads()
+                .send(CoreResourceMsg::Preconnect(url));
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-link-obtain>

@@ -213,6 +213,14 @@ impl TokenSink for PrefetchSink {
             },
             (TagKind::StartTag, &local_name!("link")) if self.can_prefetch() => {
                 if let Some(rel) = self.get_attr(tag, local_name!("rel")) &&
+                    rel.value
+                        .split(HTML_SPACE_CHARACTERS)
+                        .any(|keyword| keyword.eq_ignore_ascii_case("preconnect")) &&
+                    let Some(url) = self.get_url(tag, local_name!("href"))
+                {
+                    let _ = self.resource_threads.send(CoreResourceMsg::Preconnect(url));
+                }
+                if let Some(rel) = self.get_attr(tag, local_name!("rel")) &&
                     rel.value.eq_ignore_ascii_case("stylesheet") &&
                     let Some(url) = self.get_url(tag, local_name!("href"))
                 {

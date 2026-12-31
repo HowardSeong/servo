@@ -6,9 +6,10 @@ use std::cell::RefCell;
 use std::collections::hash_map::HashMap;
 use std::convert::TryFrom;
 use std::error::Error;
+use std::ops::Deref;
 use std::sync::{Arc, LazyLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{fmt, io};
 
 use futures::task::{Context, Poll};
@@ -34,7 +35,9 @@ use rustls::{CipherSuite, ClientConfig, NamedGroup, ProtocolVersion};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_config::pref;
+use servo_url::ServoUrl;
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 use tower::Service;
 
 use crate::async_runtime::spawn_task;
@@ -108,15 +111,142 @@ impl Service<Destination> for ServoHttpConnector {
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+/// How long a connection that was opened ahead of time waits for its first request.
+const PRECONNECTION_LIFETIME: Duration = Duration::from_secs(10);
+
+/// For how long to assume that there still is a connection to a server. This is less than the
+/// time after which the client closes idle connections.
+const RECENT_CONNECTION: Duration = Duration::from_secs(60);
+
+/// The maximum number of connections that are opened ahead of time at once.
+const MAXIMUM_PRECONNECTIONS: usize = 16;
+
+/// Scheme, host and port.
+type ServerKey = (String, String);
+
+struct Preconnection {
+    start: Instant,
+    /// The connection once it is established, unless a request has already taken it.
+    stream: Option<oneshot::Receiver<InstrumentedStream<TokioIo<TcpStream>>>>,
+}
+
+#[derive(Default)]
+struct Connections {
+    preconnections: HashMap<ServerKey, Preconnection>,
+    /// When requests have last connected to a server.
+    recent: HashMap<ServerKey, Instant>,
+}
+
+fn server_key(destination: &Destination) -> Option<ServerKey> {
+    Some((
+        destination.scheme_str()?.to_owned(),
+        destination.authority()?.as_str().to_ascii_lowercase(),
+    ))
+}
+
 #[derive(Clone)]
 pub struct InstrumentedConnector<T> {
     inner: HyperRustlsHttpsConnector<T>,
+    connections: Arc<Mutex<Connections>>,
 }
 
 impl<T> InstrumentedConnector<T> {
     fn new(inner: HyperRustlsHttpsConnector<T>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            connections: Default::default(),
+        }
     }
+}
+
+impl<T> InstrumentedConnector<T>
+where
+    T: Service<Destination, Response = TokioIo<TcpStream>> + Clone + Send + 'static,
+    T::Future: Send + 'static,
+    T::Error: Into<BoxError>,
+{
+    /// Connect to a server without sending a request, so that the next request to it does not
+    /// have to wait for that.
+    fn preconnect(&self, destination: Destination) {
+        let Some(key) = server_key(&destination) else {
+            return;
+        };
+        let start = Instant::now();
+        let (sender, receiver) = oneshot::channel();
+        {
+            let mut connections = self.connections.lock();
+            if connections.preconnections.len() >= MAXIMUM_PRECONNECTIONS ||
+                connections.preconnections.contains_key(&key) ||
+                connections
+                    .recent
+                    .get(&key)
+                    .is_some_and(|time| time.elapsed() < RECENT_CONNECTION)
+            {
+                return;
+            }
+            connections.preconnections.insert(
+                key.clone(),
+                Preconnection {
+                    start,
+                    stream: Some(receiver),
+                },
+            );
+        }
+
+        let connecting = connect(self.inner.clone(), destination);
+        let connections = self.connections.clone();
+        spawn_task(async move {
+            // Requests connect themselves if this fails, and then report the error.
+            match connecting.await {
+                Ok(stream) => {
+                    let _ = sender.send(stream);
+                },
+                Err(_) => drop(sender),
+            }
+            tokio::time::sleep(PRECONNECTION_LIFETIME).await;
+            let mut connections = connections.lock();
+            if connections
+                .preconnections
+                .get(&key)
+                .is_some_and(|preconnection| preconnection.start == start)
+            {
+                connections.preconnections.remove(&key);
+            }
+        });
+    }
+}
+
+async fn connect<T>(
+    mut connector: HyperRustlsHttpsConnector<T>,
+    destination: Destination,
+) -> Result<InstrumentedStream<TokioIo<TcpStream>>, BoxError>
+where
+    T: Service<Destination, Response = TokioIo<TcpStream>> + Send + 'static,
+    T::Future: Send + 'static,
+    T::Error: Into<BoxError>,
+{
+    // From: <https://fetch.spec.whatwg.org/#concept-connection-obtain>
+    // Step 3. Let timingInfo be a new connection timing info.
+
+    // From: <https://fetch.spec.whatwg.org/#create-a-connection>
+    // Step 1. Set timingInfo's connection start time to the unsafe shared current time.
+    //
+    // TODO: Revisit when domain lookup start and end are implemented. Fetch
+    // performs domain lookup before setting the connection start time, but the
+    // inner connector performs DNS here, so this timestamp currently includes it.
+    let connection_timing_info = ConnectionTimingInfo {
+        // Fetch defaults these to 0 until their steps run.
+        domain_lookup_start_time: None,
+        connection_start_time: Some(CrossProcessInstant::now()),
+        connection_end_time: None,
+        secure_connection_start_time: None,
+    };
+    std::future::poll_fn(|cx| connector.poll_ready(cx)).await?;
+    let stream = connector.call(destination).await?;
+    Ok(InstrumentedStream::from_maybe_https_stream(
+        stream,
+        connection_timing_info,
+    ))
 }
 
 impl<T> From<HyperRustlsHttpsConnector<T>> for InstrumentedConnector<T> {
@@ -287,45 +417,39 @@ where
 
 impl<T> Service<Destination> for InstrumentedConnector<T>
 where
-    T: Service<Destination>,
-    T::Response: Connection + hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
+    T: Service<Destination, Response = TokioIo<TcpStream>> + Clone + Send + 'static,
     T::Future: Send + 'static,
     T::Error: Into<BoxError>,
 {
-    type Response = InstrumentedStream<T::Response>;
+    type Response = InstrumentedStream<TokioIo<TcpStream>>;
     type Error = BoxError;
-    type Future = std::pin::Pin<
-        Box<dyn Future<Output = Result<InstrumentedStream<T::Response>, BoxError>> + Send>,
-    >;
+    type Future =
+        std::pin::Pin<Box<dyn Future<Output = Result<Self::Response, BoxError>> + Send>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx).map_err(Into::into)
     }
 
     fn call(&mut self, dst: Destination) -> Self::Future {
-        // From: <https://fetch.spec.whatwg.org/#concept-connection-obtain>
-        // Step 3. Let timingInfo be a new connection timing info.
-
-        // From: <https://fetch.spec.whatwg.org/#create-a-connection>
-        // Step 1. Set timingInfo's connection start time to the unsafe shared current time.
-        //
-        // TODO: Revisit when domain lookup start and end are implemented. Fetch
-        // performs domain lookup before setting the connection start time, but the
-        // inner connector performs DNS here, so this timestamp currently includes it.
-        let connection_timing_info = ConnectionTimingInfo {
-            // Fetch defaults these to 0 until their steps run.
-            domain_lookup_start_time: None,
-            connection_start_time: Some(CrossProcessInstant::now()),
-            connection_end_time: None,
-            secure_connection_start_time: None,
-        };
-        let future = self.inner.call(dst);
+        let preconnection = server_key(&dst).and_then(|key| {
+            let mut connections = self.connections.lock();
+            connections
+                .recent
+                .retain(|_, time| time.elapsed() < RECENT_CONNECTION);
+            connections.recent.insert(key.clone(), Instant::now());
+            connections.preconnections.get_mut(&key)?.stream.take()
+        });
+        let connector = self.inner.clone();
         Box::pin(async move {
-            let stream = future.await.map_err(|error| -> BoxError { error })?;
-            Ok(InstrumentedStream::from_maybe_https_stream(
-                stream,
-                connection_timing_info,
-            ))
+            if let Some(preconnection) = preconnection {
+                let start = CrossProcessInstant::now();
+                if let Ok(mut stream) = preconnection.await {
+                    // Nothing that happened before the request is part of its timing.
+                    stream.connection_timing_info.connection_start_time = Some(start);
+                    return Ok(stream);
+                }
+            }
+            connect(connector, dst).await
         })
     }
 }
@@ -703,7 +827,36 @@ impl Service<Destination> for ProxyConnector {
     }
 }
 
-pub type ServoClient = Client<InstrumentedConnector<ProxyConnector>, BoxedBody>;
+type HyperClient = Client<InstrumentedConnector<ProxyConnector>, BoxedBody>;
+
+#[derive(Clone)]
+pub struct ServoClient {
+    client: HyperClient,
+    connector: InstrumentedConnector<ProxyConnector>,
+}
+
+impl ServoClient {
+    /// Connect to the server of a URL ahead of time.
+    pub(crate) fn preconnect(&self, url: &ServoUrl) {
+        if !matches!(url.scheme(), "http" | "https") {
+            return;
+        }
+        // This has to be the same as what the client passes for requests.
+        let origin = url.origin();
+        let origin = origin.ascii_serialization();
+        if let Ok(destination) = format!("{origin}/").parse() {
+            self.connector.preconnect(destination);
+        }
+    }
+}
+
+impl Deref for ServoClient {
+    type Target = HyperClient;
+
+    fn deref(&self) -> &HyperClient {
+        &self.client
+    }
+}
 
 pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
@@ -713,7 +866,8 @@ pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
         .enable_http2()
         .wrap_connector(ProxyConnector::new());
 
-    Client::builder(TokioExecutor {})
+    let connector = InstrumentedConnector::from(connector);
+    let client = Client::builder(TokioExecutor {})
         .http1_title_case_headers(true)
         // The default 16 KiB size is insufficient for certain sites like YouTube
         .http2_max_header_list_size(HTTP2_MAX_HEADER_LIST_SIZE)
@@ -726,5 +880,6 @@ pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
         // limit controls the maximum idle connections per host, which we still don't want to grow
         // without bound.
         .pool_max_idle_per_host(6)
-        .build(InstrumentedConnector::from(connector))
+        .build(connector.clone());
+    ServoClient { client, connector }
 }

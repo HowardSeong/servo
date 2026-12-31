@@ -486,6 +486,7 @@ impl ResourceChannelManager {
                     )
                 },
             },
+            CoreResourceMsg::Preconnect(url) => http_state.client.preconnect(&url),
             CoreResourceMsg::Cancel(request_ids) => {
                 for cancellation_listener in request_ids
                     .into_iter()
