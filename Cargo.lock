@@ -9499,6 +9499,7 @@ dependencies = [
  "postcard",
  "precis-profiles",
  "rand 0.10.5",
+ "rayon",
  "regex",
  "resvg",
  "rustc-hash 2.1.5",
