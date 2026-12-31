@@ -622,13 +622,30 @@ impl TextFragment {
             return Some(self.character_range_in_dom_node.start);
         };
 
+        // Glyphs are stored from line-left to line-right, whatever the direction of the text and of
+        // the style is.
+        let line_left = self
+            .orientation
+            .line_left_and_line_over_corner(&Rect::from_size(self.base.rect().size));
+        let line_left_offset = if self.orientation == TypesetOrientation::Horizontal {
+            point_in_fragment.x - line_left.x
+        } else {
+            (point_in_fragment.y - line_left.y).scale_by(
+                if self.orientation == TypesetOrientation::VerticalSidewaysLeft {
+                    -1.
+                } else {
+                    1.
+                },
+            )
+        };
+
         let is_rtl = shaped_text_slice.is_rtl();
         let mut current_offset = Au::zero();
         for (character_range, advance) in shaped_text_slice.glyph_character_range_and_offsets(
             self.character_range_in_dom_node.start,
             self.justification_adjustment,
         ) {
-            if current_offset + advance.scale_by(0.5) >= logical_point.i {
+            if current_offset + advance.scale_by(0.5) >= line_left_offset {
                 return if is_rtl {
                     Some(character_range.end)
                 } else {
