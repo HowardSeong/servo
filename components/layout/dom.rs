@@ -1126,7 +1126,25 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                 },
                 _ => false,
             },
-            LayoutBox::TaffyItemBox(..) => false,
+            LayoutBox::TaffyItemBox(item) => {
+                // As with flex items, the container's list of items only depends on
+                // whether the item is in flow and on its `order`. Editing text always
+                // recomputes the item's style, so comparing style objects by identity
+                // would reject every content change. Parent track sizing and placement
+                // still run normally and read the style stored on the item.
+                let mut item = item.borrow_mut();
+                if box_style.position.is_absolutely_positioned() ||
+                    !item.style.order_equals(&info.style)
+                {
+                    return false;
+                }
+                let TaffyItemBoxInner::InFlowBox(context) = &mut item.taffy_level_box else {
+                    return false;
+                };
+                context.rebuild(layout_context, &info);
+                item.style = info.style.clone();
+                true
+            },
             LayoutBox::Text(..) => unreachable!("An element should never be a text node"),
             LayoutBox::Widget(..) => unreachable!("Widgets are always pseudo-elements."),
         };
