@@ -9,6 +9,7 @@ use std::cell::Cell;
 use std::mem;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose;
@@ -115,6 +116,12 @@ pub(crate) mod xml_serialization;
 use encoding::{NetworkDecoderState, NetworkSink};
 pub(crate) use html::serialize_html_fragment;
 
+/// How much text to parse before checking for how long the parser has been running.
+const BATCH_LENGTH: usize = 32 * 1024;
+
+/// How long a parser can run before it lets other tasks run for the first time.
+const INITIAL_TIME_SLICE: Duration = Duration::from_millis(50);
+
 #[dom_struct]
 /// The parser maintains two input streams: one for input from script through
 /// document.write(), and one for input from network.
@@ -148,6 +155,14 @@ pub(crate) struct ServoParser {
     last_chunk_received: Cell<bool>,
     /// Whether this parser should avoid passing any further data to the tokenizer.
     suspended: Cell<bool>,
+    /// Whether this parser can let other tasks run before it has consumed its network input.
+    may_yield: Cell<bool>,
+    /// Whether a task has been queued that is going to continue parsing.
+    has_yielded: Cell<bool>,
+    /// For how long this parser has been running since it last let other tasks run.
+    running_time: Cell<Duration>,
+    /// For how long this parser can run before it lets other tasks run again.
+    time_slice: Cell<Duration>,
     /// <https://html.spec.whatwg.org/multipage/#script-nesting-level>
     script_nesting_level: Cell<usize>,
     /// <https://html.spec.whatwg.org/multipage/#abort-a-parser>
@@ -569,6 +584,10 @@ impl ServoParser {
             tokenizer,
             last_chunk_received: Cell::new(false),
             suspended: Default::default(),
+            may_yield: Default::default(),
+            has_yielded: Default::default(),
+            running_time: Default::default(),
+            time_slice: Cell::new(INITIAL_TIME_SLICE),
             script_nesting_level: Default::default(),
             aborted: Default::default(),
             stopped: Default::default(),
@@ -670,6 +689,10 @@ impl ServoParser {
     }
 
     fn parse_sync(&self, cx: &mut JSContext) {
+        if self.has_yielded.get() {
+            return;
+        }
+
         assert!(self.script_input.is_empty());
 
         // This parser will continue to parse while there is either pending input or
@@ -700,25 +723,88 @@ impl ServoParser {
             iframe: TimerMetadataFrameType::RootWindow,
             incremental: TimerMetadataReflowType::FirstReflow,
         };
-        self.tokenize(cx, |cx, tokenizer| {
-            tokenizer.feed(
-                cx,
-                &self.network_input,
-                profiler_chan.clone(),
-                profiler_metadata.clone(),
-            )
-        });
+        loop {
+            let start = Instant::now();
+            let batch = BufferQueue::default();
+            let input = if self.may_yield.get() {
+                let mut length = 0;
+                while length < BATCH_LENGTH &&
+                    let Some(mut chunk) = self.network_input.pop_front()
+                {
+                    if chunk.len() > BATCH_LENGTH {
+                        let split = chunk.floor_char_boundary(BATCH_LENGTH);
+                        let rest = chunk.subtendril(split as u32, chunk.len32() - split as u32);
+                        self.network_input.push_front(rest);
+                        chunk = chunk.subtendril(0, split as u32);
+                    }
+                    length += chunk.len();
+                    batch.push_back(chunk);
+                }
+                &batch
+            } else {
+                &self.network_input
+            };
+            self.tokenize(cx, |cx, tokenizer| {
+                tokenizer.feed(cx, input, profiler_chan.clone(), profiler_metadata.clone())
+            });
 
-        // Tokenizing can cause parsing to be suspended or aborted.
-        if self.suspended.get() || self.aborted.get() {
-            return;
+            // Tokenizing can cause parsing to be suspended or aborted.
+            if self.aborted.get() {
+                return;
+            }
+            if !batch.is_empty() {
+                // Put back what is left in front of the remaining input.
+                while let Some(chunk) = self.network_input.pop_front() {
+                    batch.push_back(chunk);
+                }
+                self.network_input.swap_with(&batch);
+            }
+            if self.suspended.get() {
+                return;
+            }
+
+            self.running_time
+                .set(self.running_time.get() + start.elapsed());
+            if self.network_input.is_empty() && self.last_chunk_received.get() {
+                break;
+            }
+            // More input might be about to arrive, so this also applies if there is none left.
+            if self.may_yield.get() && self.running_time.get() >= self.time_slice.get() {
+                self.yield_to_other_tasks();
+                return;
+            }
+            if self.network_input.is_empty() {
+                break;
+            }
         }
-
-        assert!(self.network_input.is_empty());
 
         if self.last_chunk_received.get() {
             self.finish(cx);
         }
+    }
+
+    /// Give the document an opportunity to be rendered and to handle input before parsing the
+    /// rest of a large amount of input. Rendering takes longer the more has been parsed, so do
+    /// this less and less often.
+    fn yield_to_other_tasks(&self) {
+        self.has_yielded.set(true);
+        self.running_time.set(Duration::ZERO);
+        self.time_slice.set(self.time_slice.get() * 2);
+        self.document.window().allow_layout_while_parsing_body();
+
+        let parser = Trusted::new(self);
+        self.document
+            .global()
+            .task_manager()
+            .networking_task_source()
+            .queue(task!(continue_parsing: move |cx| {
+                let parser = parser.root();
+                parser.has_yielded.set(false);
+                if !parser.suspended.get() && !parser.aborted.get() {
+                    let mut realm = enter_auto_realm(cx, &*parser.document);
+                    parser.parse_sync(&mut realm.current_realm());
+                }
+            }));
     }
 
     fn parse_complete_string_chunk(
@@ -740,6 +826,7 @@ impl ServoParser {
         let cx = &mut realm.current_realm();
         self.document
             .set_current_parser(Some(self), SetParserReason::ParsingBytesChunk);
+        self.may_yield.set(true);
         self.push_bytes_input_chunk(cx, input.as_ref());
         if !self.suspended.get() {
             self.parse_sync(cx);

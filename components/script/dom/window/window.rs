@@ -3219,6 +3219,14 @@ impl Window {
         self.allow_layout_if_necessary(cx, PerformReflow::Yes);
     }
 
+    /// Allow layouts from now on if the first parse of `<body>` has started. The parser uses this
+    /// when it lets other tasks run, so that they can include rendering what it has parsed.
+    pub(crate) fn allow_layout_while_parsing_body(&self) {
+        if matches!(self.layout_blocker.get(), LayoutBlocker::Parsing(..)) {
+            self.layout_blocker.set(LayoutBlocker::NotBlocked);
+        }
+    }
+
     /// Block layout for this `Window` until parsing is done. If parsing takes a long time,
     /// we want to layout anyway, so schedule a moment in the future for when layouts are
     /// allowed even though parsing isn't finished and we havne't sent a load event.
