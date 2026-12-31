@@ -24,7 +24,7 @@ use paint_api::display_list::{
 use paint_api::rendering_context::RenderingContext;
 use paint_api::viewport_description::ViewportDescription;
 use paint_api::{
-    ImageUpdate, PipelineExitSource, SendableFrameTree, SerializableDisplayListPayload,
+    EffectUpdate, ImageUpdate, PipelineExitSource, SendableFrameTree, SerializableDisplayListPayload,
     SerializableImageData, WebRenderExternalImageHandlers, WebRenderImageHandlerType, WebViewTrait,
 };
 use profile_traits::time::{ProfilerCategory, ProfilerChan};
@@ -687,9 +687,28 @@ impl Painter {
                 details.translation_scene.as_ref().map(|scene| scene.binding)
             }));
         }
+        let mut floats = Vec::new();
+        for details in self
+            .webview_renderers
+            .values()
+            .flat_map(|view| view.pipelines.values())
+        {
+            transforms.extend(details.changed_transforms.iter().map(|(key, value)| {
+                PropertyValue {
+                    key: PropertyBindingKey::new(*key),
+                    value: *value,
+                }
+            }));
+            floats.extend(details.changed_opacities.iter().map(|(key, value)| {
+                PropertyValue {
+                    key: PropertyBindingKey::new(*key),
+                    value: *value,
+                }
+            }));
+        }
         transaction.append_dynamic_properties(DynamicProperties {
             transforms,
-            floats: Vec::new(),
+            floats,
             colors,
         });
     }
@@ -1071,6 +1090,7 @@ impl Painter {
         details.display_list_epoch = Some(starting_epoch);
         details.translation_scene = None;
         details.last_translation = None;
+        details.clear_changed_effects();
 
         let mut txn = Transaction::new();
         txn.set_display_list(starting_epoch.into(), (pipeline_id, Default::default()));
@@ -1152,6 +1172,40 @@ impl Painter {
             .display_list_epoch = Some(Epoch(epoch.0));
     }
 
+    /// Change values in the current display list. The frame is generated separately, as it is
+    /// for new display lists.
+    pub(crate) fn update_effects(
+        &mut self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+        epoch: Epoch,
+        updates: Vec<EffectUpdate>,
+    ) {
+        let Some(webview_renderer) = self.webview_renderers.get_mut(&webview_id) else {
+            return warn!("Could not find WebView for effect updates");
+        };
+        let Some(details) = webview_renderer.pipelines.get_mut(&pipeline_id) else {
+            return;
+        };
+        for update in updates {
+            if let Some((node, transform)) = update.transform &&
+                details
+                    .scroll_tree
+                    .set_reference_frame_transform(node, transform)
+            {
+                details.changed_transforms.insert(update.key, transform);
+            }
+            if let Some(opacity) = update.opacity {
+                details.changed_opacities.insert(update.key, opacity);
+            }
+        }
+
+        let mut transaction = Transaction::new();
+        transaction.update_epoch(pipeline_id.into(), epoch.into());
+        self.add_dynamic_properties_to_transaction(&mut transaction);
+        self.send_transaction(transaction);
+    }
+
     #[servo_tracing::instrument(skip_all)]
     pub(crate) fn handle_new_display_list(
         &mut self,
@@ -1187,6 +1241,7 @@ impl Painter {
         let visible_root = !webview_renderer.hidden() &&
             Some(pipeline_id.into()) == webview_renderer.root_pipeline_id;
         let details = webview_renderer.ensure_pipeline_details(pipeline_id.into());
+        let had_changed_effects = details.clear_changed_effects();
         let had_translation = details.translation_scene.is_some();
         let built_display_list = if visible_root &&
             details.animating() &&
@@ -1208,7 +1263,8 @@ impl Painter {
             details.last_translation = None;
             Some(built_display_list)
         };
-        let update_properties = had_translation || details.translation_scene.is_some();
+        let update_properties =
+            had_changed_effects || had_translation || details.translation_scene.is_some();
 
         details.install_new_scroll_tree_and_iframes(
             display_list_info.scroll_tree,

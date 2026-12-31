@@ -815,13 +815,18 @@ bitflags! {
         /// progressing to a new animated image frame.
         const UpdatedImageData = 1 << 5;
         const UpdatedAccessibilityTree = 1 << 6;
+        /// Only transforms and opacities in the current display list were changed.
+        const UpdatedEffects = 1 << 7;
     }
 }
 
 impl ReflowPhasesRun {
     pub fn needs_frame(&self) -> bool {
         self.intersects(
-            Self::BuiltDisplayList | Self::UpdatedScrollNodeOffset | Self::UpdatedImageData,
+            Self::BuiltDisplayList |
+                Self::UpdatedScrollNodeOffset |
+                Self::UpdatedImageData |
+                Self::UpdatedEffects,
         )
     }
 }

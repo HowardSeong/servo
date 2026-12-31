@@ -14,6 +14,8 @@ use paint_api::display_list::{
     AxesScrollSensitivity, PaintDisplayListInfo, ReferenceFrameNodeInfo, ScrollType,
     ScrollableNodeInfo, SpatialTreeNodeInfo, StickyNodeInfo, TouchAction,
 };
+use rustc_hash::FxHashMap;
+use servo_arc::Arc as ServoArc;
 use servo_base::id::ScrollTreeNodeId;
 use servo_base::print_tree::PrintTree;
 use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption};
@@ -25,6 +27,7 @@ use style::computed_values::position::T as ComputedPosition;
 use style::computed_values::text_decoration_style::T as TextDecorationStyle;
 use style::computed_values::text_decoration_thickness::T as TextDecorationThickness;
 use style::dom::OpaqueNode;
+use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
 use style::values::computed::angle::Angle;
 use style::values::computed::{ClipRectOrAuto, Length, TextDecorationLine};
@@ -42,7 +45,8 @@ use super::ClipId;
 use super::clip::StackingContextTreeClipStore;
 use crate::display_list::conversions::ToWebRender;
 use crate::display_list::{
-    BuilderForBoxFragment, ContainerTimingRootChain, ContainerTimingRoots, offset_radii,
+    BuilderForBoxFragment, ContainerTimingRootChain, ContainerTimingRoots, EffectBinding,
+    EffectCandidates, FragmentAddress, offset_radii,
 };
 use crate::fragment_tree::{
     BoxFragment, BoxFragmentWithStyle, ContainingBlockManager, CumulativeContentRectCalculation,
@@ -194,6 +198,16 @@ pub(crate) struct StackingContextTree {
     /// for things like `overflow`. More clips may be created later during WebRender
     /// display list construction, but they are never added here.
     pub clip_store: StackingContextTreeClipStore,
+
+    /// Boxes whose transform and opacity may change without rebuilding this tree.
+    pub effect_bindings: FxHashMap<FragmentAddress, EffectBinding>,
+
+    /// The scrollable overflow of the entire tree when this was built.
+    pub scrollable_overflow: PhysicalRect<Au>,
+
+    /// All fragments that scroll and their scrollable overflow.
+    #[ignore_malloc_size_of = "Fragments are measured in the fragment tree"]
+    pub scroll_containers: Vec<(Arc<BoxFragment>, PhysicalRect<Au>)>,
 }
 
 impl StackingContextTree {
@@ -204,6 +218,7 @@ impl StackingContextTree {
         viewport_details: ViewportDetails,
         pipeline_id: wr::PipelineId,
         top_layer_contents: TopLayerContents<'_>,
+        effect_candidates: EffectCandidates,
         first_reflow: bool,
         debug: &DiagnosticsLogging,
     ) -> Self {
@@ -258,7 +273,13 @@ impl StackingContextTree {
             root_stacking_context: StackingContext::root(root_scroll_node_id),
             paint_info,
             clip_store: Default::default(),
+            effect_bindings: Default::default(),
+            scrollable_overflow,
+            scroll_containers: Default::default(),
         };
+        for (address, selected_style) in effect_candidates {
+            stacking_context_tree.add_effect_binding(address, selected_style);
+        }
 
         let mut root_stacking_context = StackingContext::root(root_scroll_node_id);
         if let Some(root_box_fragment) = fragment_tree.root_box_fragment() {
@@ -287,6 +308,17 @@ impl StackingContextTree {
         }
 
         stacking_context_tree
+    }
+
+    pub(crate) fn add_effect_binding(
+        &mut self,
+        address: FragmentAddress,
+        selected_style: Option<ServoArc<ComputedValues>>,
+    ) {
+        let pipeline_id = self.paint_info.pipeline_id;
+        self.effect_bindings
+            .entry(address)
+            .or_insert_with(|| EffectBinding::new(pipeline_id, address, selected_style));
     }
 
     fn push_reference_frame(
@@ -762,6 +794,12 @@ impl BoxFragment {
         // > If a transform function causes the current transformation matrix of an object
         // > to be non-invertible, the object and its content do not get displayed.
         if !reference_frame_data.transform.is_invertible() {
+            if let Some(binding) = stacking_context_tree
+                .effect_bindings
+                .get_mut(&FragmentAddress::new(self))
+            {
+                binding.is_collapsed = true;
+            }
             self.clear_stacking_context_tree_traversal_data_recursively();
             return;
         }
@@ -783,6 +821,13 @@ impl BoxFragment {
             reference_frame_data.transform,
             reference_frame_data.kind,
         );
+
+        if let Some(binding) = stacking_context_tree
+            .effect_bindings
+            .get_mut(&FragmentAddress::new(self))
+        {
+            binding.node = Some(new_spatial_id);
+        }
 
         // WebRender reference frames establish a new coordinate system at their
         // origin (the border box of the fragment). We need to ensure that any
@@ -1185,8 +1230,11 @@ impl BoxFragmentWithStyle<'_> {
             .scrollport_rect()
             .translate(containing_block_rect.origin.to_vector())
             .to_webrender();
-        let scroll_frame_content_rect = self
-            .scrollable_overflow()
+        let scrollable_overflow = self.scrollable_overflow();
+        stacking_context_tree
+            .scroll_containers
+            .push((self.box_fragment.clone(), scrollable_overflow));
+        let scroll_frame_content_rect = scrollable_overflow
             .translate(containing_block_rect.origin.to_vector())
             .to_webrender();
 

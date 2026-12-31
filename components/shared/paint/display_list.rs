@@ -19,7 +19,9 @@ use servo_base::id::{ContainerTimingID, LCPCandidateID, ScrollTreeNodeId};
 use servo_base::print_tree::PrintTree;
 use servo_geometry::FastLayoutTransform;
 use style::values::specified::Overflow;
-use webrender_api::units::{LayoutPixel, LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D};
+use webrender_api::units::{
+    LayoutPixel, LayoutPoint, LayoutRect, LayoutSize, LayoutTransform, LayoutVector2D,
+};
 use webrender_api::{
     ColorF, ExternalScrollId, PipelineId, PropertyBindingKey, ReferenceFrameKind, ScrollLocation,
     SpatialId, StickyOffsetBounds, TransformStyle,
@@ -907,6 +909,26 @@ impl ScrollTree {
             return;
         };
         root_node.invalidate_cached_transforms(self, false /* ancestors_invalid */);
+    }
+
+    /// Change the transform of an existing reference frame. Returns false if the given node
+    /// is not a reference frame.
+    pub fn set_reference_frame_transform(
+        &mut self,
+        id: ScrollTreeNodeId,
+        transform: LayoutTransform,
+    ) -> bool {
+        let Some(ScrollTreeNode {
+            info: SpatialTreeNodeInfo::ReferenceFrame(info),
+            ..
+        }) = self.nodes.get_mut(id.index)
+        else {
+            return false;
+        };
+        info.transform = transform.into();
+        self.get_node(id)
+            .invalidate_cached_transforms(self, true /* ancestors_invalid */);
+        true
     }
 
     fn external_scroll_id_for_scroll_tree_node(

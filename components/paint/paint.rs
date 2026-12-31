@@ -518,6 +518,11 @@ impl Paint {
                     );
                 }
             },
+            PaintMessage::UpdateEffects(webview_id, pipeline_id, epoch, updates) => {
+                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                    painter.update_effects(webview_id, pipeline_id, epoch, updates);
+                }
+            },
             PaintMessage::GenerateFrame(painter_ids) => {
                 for painter_id in painter_ids {
                     if let Some(mut painter) = self.maybe_painter_mut(painter_id) {

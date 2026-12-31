@@ -15,7 +15,7 @@ use malloc_size_of_derive::MallocSizeOf;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use servo_base::Epoch;
-use servo_base::id::{PainterId, PipelineId, WebViewId};
+use servo_base::id::{PainterId, PipelineId, ScrollTreeNodeId, WebViewId};
 use smallvec::SmallVec;
 use strum::IntoStaticStr;
 use style_traits::CSSPixel;
@@ -38,7 +38,7 @@ use servo_base::generic_channel::{
     self, GenericCallback, GenericReceiver, GenericSender, GenericSharedMemory, SendError,
 };
 pub use webrender_api::ExternalImageSource;
-use webrender_api::units::{DevicePixel, LayoutVector2D, TexelRect};
+use webrender_api::units::{DevicePixel, LayoutTransform, LayoutVector2D, TexelRect};
 use webrender_api::{
     BuiltDisplayList, BuiltDisplayListDescriptor, ExternalImage, ExternalImageData,
     ExternalImageHandler, ExternalImageId, ExternalScrollId, FontInstanceKey, FontInstanceOptions,
@@ -47,6 +47,16 @@ use webrender_api::{
 };
 
 use crate::viewport_description::ViewportDescription;
+
+/// New values for a box whose transform and opacity are WebRender property bindings.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct EffectUpdate {
+    /// The key of the property bindings for this box in the current display list.
+    pub key: u64,
+    /// The node of the reference frame in the scroll tree and its new transform.
+    pub transform: Option<(ScrollTreeNodeId, LayoutTransform)>,
+    pub opacity: Option<f32>,
+}
 
 /// Sends messages to `Paint`.
 #[derive(Clone)]
@@ -154,6 +164,8 @@ pub enum PaintMessage {
         /// A [`GenericReceiver`] used to send the serialized  version of `DisplayListPayload.
         display_list_data_receiver: GenericReceiver<SerializableDisplayListPayload>,
     },
+    /// Change transforms and opacities in the current display list of a pipeline.
+    UpdateEffects(WebViewId, PipelineId, Epoch, Vec<EffectUpdate>),
     /// Ask the renderer to generate a frame for the current set of display lists
     /// from the given `PainterId`s that have been sent to the renderer.
     GenerateFrame(Vec<PainterId>),
@@ -394,6 +406,24 @@ impl CrossProcessPaintApi {
 
         if let Err(error) = display_list_data_sender.send(display_list_data) {
             warn!("Error sending display list: {error}");
+        }
+    }
+
+    /// Change transforms and opacities in the current display list of a pipeline.
+    pub fn update_effects(
+        &self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+        epoch: Epoch,
+        updates: Vec<EffectUpdate>,
+    ) {
+        if let Err(error) = self.0.send(PaintMessage::UpdateEffects(
+            webview_id,
+            pipeline_id,
+            epoch,
+            updates,
+        )) {
+            warn!("Error updating effects: {error}");
         }
     }
 

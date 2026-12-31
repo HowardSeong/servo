@@ -31,6 +31,8 @@ use uuid::Uuid;
 use webrender_api::ImageKey;
 use webrender_api::units::{DeviceIntSize, DeviceSize};
 
+use crate::display_list::EffectChanges;
+
 pub(crate) type CachedImageOrError = Result<CachedImage, ResolveImageError>;
 
 /// Whether the reflow of some document is using the style thread pool.
@@ -89,6 +91,9 @@ impl Drop for LayoutWorkers<'_> {
 pub(crate) struct LayoutContext<'a> {
     /// Candidate widths and forward progress last only for this reflow.
     pub query_placements: crate::container_queries::QueryPlacements,
+
+    /// Style changes of this pass which might not need a new display list.
+    pub effect_changes: Mutex<EffectChanges>,
 
     /// Bits shared by the layout and style system.
     pub style_context: SharedStyleContext<'a>,

@@ -33,7 +33,7 @@ use layout_api::{
 use log::{debug, warn};
 use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
 use net_traits::image_cache::ImageCache;
-use paint_api::CrossProcessPaintApi;
+use paint_api::{CrossProcessPaintApi, EffectUpdate};
 use paint_api::display_list::{AxesScrollSensitivity, PaintDisplayListInfo, ScrollType};
 use parking_lot::{Mutex, RwLock};
 use profile_traits::mem::{Report, ReportKind};
@@ -91,7 +91,8 @@ use webrender_api::units::{DevicePixel, LayoutRect, LayoutVector2D};
 use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
 use crate::context::{CachedImageOrError, ImageResolver, LayoutContext, LayoutWorkers};
 use crate::display_list::{
-    DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree, TopLayerContents,
+    DisplayListBuilder, EffectCandidates, EffectChanges, HitTest, PaintTimingHandler,
+    StackingContextTree, TopLayerContents,
 };
 use crate::dom::NodeExt;
 use crate::query::{
@@ -208,6 +209,12 @@ pub struct LayoutThread {
     /// don't simply clear the stacking context tree when it becomes dirty is that we need
     /// to preserve scroll offsets from the old tree to the new one.
     need_new_stacking_context_tree: Cell<bool>,
+
+    /// Boxes for which only the transform or opacity changed recently.
+    effect_candidates: RefCell<EffectCandidates>,
+
+    /// New transforms and opacities that `Paint` does not know about yet, by binding key.
+    pending_effect_updates: RefCell<FxHashMap<u64, EffectUpdate>>,
 
     /// The box tree.
     box_tree: RefCell<Option<Arc<BoxTree>>>,
@@ -1187,6 +1194,8 @@ impl LayoutThread {
             need_containing_block_calculation: Cell::new(false),
             need_new_display_list: Cell::new(false),
             need_new_stacking_context_tree: Cell::new(false),
+            effect_candidates: Default::default(),
+            pending_effect_updates: Default::default(),
             box_tree: Default::default(),
             fragment_tree: Default::default(),
             stacking_context_tree: Default::default(),
@@ -1285,7 +1294,7 @@ impl LayoutThread {
             necessary_phases,
             ReflowPhases::StackingContextTreeConstruction | ReflowPhases::DisplayListConstruction
         );
-        !self.need_new_display_list.get()
+        !self.need_new_display_list.get() && self.pending_effect_updates.borrow().is_empty()
     }
 
     fn maybe_print_reflow_event(&self, reflow_request: &ReflowRequest) {
@@ -1456,6 +1465,8 @@ impl LayoutThread {
             }
             if self.build_display_list(&reflow_request, &image_resolver, &mut reflow_statistics) {
                 reflow_phases_run.insert(ReflowPhasesRun::BuiltDisplayList);
+            } else if self.send_effect_updates(&reflow_request) {
+                reflow_phases_run.insert(ReflowPhasesRun::UpdatedEffects);
             }
             if self.handle_update_scroll_node_request(&reflow_request) {
                 reflow_phases_run.insert(ReflowPhasesRun::UpdatedScrollNodeOffset);
@@ -1668,6 +1679,7 @@ impl LayoutThread {
 
         let layout_context = LayoutContext {
             query_placements: Default::default(),
+            effect_changes: Default::default(),
             style_context: self.build_shared_style_context(
                 guards,
                 &snapshot_map,
@@ -1756,6 +1768,20 @@ impl LayoutThread {
                     &mut layout_roots,
                 )
             };
+
+            let effect_changes = std::mem::take(&mut *layout_context.effect_changes.lock());
+            if damage.contains(LayoutDamage::Repaint) &&
+                !damage.contains(LayoutDamage::Relayout) &&
+                !damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot) &&
+                reflow_request.highlighted_dom_node.is_none() &&
+                self.try_updating_effects(&effect_changes)
+            {
+                let root = layout_context.style_context.stylist.rule_tree().root();
+                unsafe {
+                    root.maybe_gc();
+                }
+                return ReflowPhasesRun::empty();
+            }
 
             if damage.contains(LayoutDamage::RebuildStackingContextTree) {
                 self.need_new_stacking_context_tree.set(true);
@@ -1915,6 +1941,54 @@ impl LayoutThread {
         invalidated
     }
 
+    /// If only transforms and opacities changed, try to change them in the existing trees.
+    /// Returns false if the usual steps are necessary.
+    fn try_updating_effects(&self, changes: &EffectChanges) -> bool {
+        let mut stacking_context_tree = self.stacking_context_tree.borrow_mut();
+        let mut candidates = self.effect_candidates.borrow_mut();
+        if !self.need_new_stacking_context_tree.get() &&
+            let Some(fragment_tree) = self.fragment_tree.borrow().as_ref() &&
+            let Some(tree) = stacking_context_tree.as_mut() &&
+            let Some(updates) = changes.apply(tree, fragment_tree)
+        {
+            changes.remember_candidates(&mut candidates, None);
+            let mut pending = self.pending_effect_updates.borrow_mut();
+            for update in updates {
+                let entry = pending.entry(update.key).or_insert(EffectUpdate {
+                    key: update.key,
+                    transform: None,
+                    opacity: None,
+                });
+                entry.transform = update.transform.or(entry.transform);
+                entry.opacity = update.opacity.or(entry.opacity);
+            }
+            return true;
+        }
+        changes.remember_candidates(&mut candidates, stacking_context_tree.as_mut());
+        false
+    }
+
+    /// Send effects that were updated by this or an earlier reflow, if no display list
+    /// was built that contains them.
+    fn send_effect_updates(&self, reflow_request: &ReflowRequest) -> bool {
+        if !self.necessary_reflow_phases(&reflow_request.reflow_goal)
+            .contains(ReflowPhases::DisplayListConstruction)
+        {
+            return false;
+        }
+        let updates = std::mem::take(&mut *self.pending_effect_updates.borrow_mut());
+        if updates.is_empty() {
+            return false;
+        }
+        self.paint_api.update_effects(
+            self.webview_id,
+            self.id,
+            reflow_request.epoch,
+            updates.into_values().collect(),
+        );
+        true
+    }
+
     fn build_stacking_context_tree_for_reflow(&self, reflow_request: &ReflowRequest) -> bool {
         if !self.necessary_reflow_phases(&reflow_request.reflow_goal)
             .contains(ReflowPhases::StackingContextTreeConstruction)
@@ -1948,6 +2022,7 @@ impl LayoutThread {
             viewport_details,
             self.id.into(),
             TopLayerContents::new(&self.top_layer.borrow()),
+            self.effect_candidates.take(),
             !self.have_ever_generated_display_list.get(),
             &self.debug,
         );
@@ -2018,6 +2093,9 @@ impl LayoutThread {
         // TODO: Eventually this should be set when `paint_info` is created, but that requires
         // ensuring that the Epoch is passed to any method that can creates `StackingContextTree`.
         stacking_context_tree.paint_info.epoch = reflow_request.epoch;
+
+        // These are part of the new display list.
+        self.pending_effect_updates.borrow_mut().clear();
 
         let mut paint_timing_handler = self.paint_timing_handler.borrow_mut();
         // This ensures that we only create the PaintTimingHandler once per layout thread.
@@ -2164,6 +2242,8 @@ impl LayoutThread {
         self.box_tree.borrow_mut().take();
         self.fragment_tree.borrow_mut().take();
         self.stacking_context_tree.borrow_mut().take();
+        self.effect_candidates.borrow_mut().clear();
+        self.pending_effect_updates.borrow_mut().clear();
         self.need_new_stacking_context_tree.set(false);
         self.need_new_display_list.set(false);
 

@@ -9,13 +9,15 @@ use layout_api::{
     NodeRenderingType,
 };
 use script::layout_dom::ServoLayoutNode;
+use smallvec::SmallVec;
 use style::context::{SharedStyleContext, StyleContext};
 use style::dom::{NodeInfo, TElement, TNode};
-use style::selector_parser::RestyleDamage;
+use style::selector_parser::{PseudoElement, RestyleDamage};
 use style::traversal::{DomTraversal, recalc_style_at};
 
 use crate::BoxTree;
 use crate::context::LayoutContext;
+use crate::display_list::EffectChanges;
 use crate::dom::{DOMLayoutData, NodeExt};
 use crate::layout_root::LayoutRoot;
 
@@ -254,6 +256,9 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
     };
 
     if is_display_none {
+        if !element_damage.is_empty() {
+            EffectChanges::note_other_change(&layout_context.effect_changes);
+        }
         node.unset_all_boxes();
         return element_damage | damage_from_parent;
     }
@@ -395,6 +400,10 @@ impl<'a> ElementDamageSet<'a> {
 
         let action = self.box_damage_action();
         let will_rebuild_box = action.rebuilds_box();
+        let may_only_change_effects = matches!(
+            action,
+            BoxDamageAction::None | BoxDamageAction::InvalidateScrollableOverflow
+        );
         let damage_for_parent = match action {
             BoxDamageAction::TryRebuild => {
                 discard_any_descendant_layout_roots(layout_roots);
@@ -487,6 +496,8 @@ impl<'a> ElementDamageSet<'a> {
                 self.node.with_layout_box_base_including_pseudos(|base| {
                     inline_size_depends_on_content |= base.invalidate_caches(&self);
                     base.mark_fragments_as_descendants_changed();
+                    // These fragments are kept, but the layout root might overflow differently.
+                    base.clear_scrollable_overflow_all_on_fragments();
                 });
                 self.adjust_inline_content_size_damage(
                     &mut damage_for_parent,
@@ -511,10 +522,43 @@ impl<'a> ElementDamageSet<'a> {
         // we run fragment tree layout, we need to update any preserved layout data
         // structures' style references.
         if !self.on_element.is_empty() && !will_rebuild_box {
-            self.node.repair_style(&layout_context.style_context);
+            if may_only_change_effects {
+                self.repair_style_and_note_effect_changes(layout_context);
+            } else {
+                EffectChanges::note_other_change(&layout_context.effect_changes);
+                self.node.repair_style(&layout_context.style_context);
+            }
         }
 
         damage_for_parent
+    }
+
+    fn repair_style_and_note_effect_changes(&self, layout_context: &LayoutContext<'_>) {
+        let mut old_styles = SmallVec::<[_; 3]>::new();
+        self.node
+            .with_layout_box_base_including_pseudos(|base| old_styles.push(base.style.clone()));
+        self.node.repair_style(&layout_context.style_context);
+
+        let selected_style = self.node.as_element().and_then(|element| {
+            element
+                .element_data()
+                .styles
+                .pseudos
+                .get(&PseudoElement::Selection)
+                .cloned()
+        });
+        let mut changes = layout_context.effect_changes.lock();
+        let previous_count = changes.len();
+        let mut old_styles = old_styles.iter();
+        self.node.with_layout_box_base_including_pseudos(|base| {
+            if let Some(old_style) = old_styles.next() {
+                changes.note_change(base, old_style, &selected_style);
+            }
+        });
+        // The damage must come from something that has no box of its own.
+        if changes.len() == previous_count {
+            changes.set_has_other_changes();
+        }
     }
 
     fn box_damage_action(&self) -> BoxDamageAction<'a> {

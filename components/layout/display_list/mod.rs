@@ -16,6 +16,7 @@ use fonts::{FontMetrics, ShapedTextSlice, TypographicMode};
 use gradient::WebRenderGradient;
 use layout_api::ReflowStatistics;
 use paint_api::display_list::{PaintDisplayListInfo, SpatialTreeNodeInfo, TouchAction};
+use rustc_hash::FxHashMap;
 use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{PipelineId, ScrollTreeNodeId};
@@ -77,6 +78,7 @@ use crate::style_ext::{BorderStyleColor, ComputedValuesExt};
 mod background;
 mod clip;
 mod conversions;
+mod effect_updates;
 mod gradient;
 mod hit_test;
 mod paint_timing_handler;
@@ -84,6 +86,9 @@ mod paint_traversal;
 mod painted_region;
 mod stacking_context;
 
+pub(crate) use effect_updates::{
+    EffectBinding, EffectCandidates, EffectChanges, FragmentAddress,
+};
 pub(crate) use hit_test::{ClosestFragmentSearch, HitTest};
 pub(crate) use paint_timing_handler::{
     ContainerTimingRootChain, ContainerTimingRoots, PaintTimingHandler,
@@ -212,6 +217,9 @@ pub(crate) struct DisplayListBuilder<'a> {
     /// Glyphs of the text fragment being built, reused across fragments to avoid
     /// an allocation per fragment.
     glyph_buffer: Vec<GlyphInstance>,
+
+    /// Boxes whose transform and opacity may change without a new display list.
+    effect_bindings: &'a mut FxHashMap<FragmentAddress, EffectBinding>,
 }
 
 struct InspectorHighlight {
@@ -311,11 +319,15 @@ impl DisplayListBuilder<'_> {
             shell_background_color,
             frame_focused,
             glyph_buffer: Vec::new(),
+            effect_bindings: &mut stacking_context_tree.effect_bindings,
         };
 
         // Clear any caret color from previous display list constructions.
         builder.paint_info.caret_property_binding = None;
 
+        for binding in builder.effect_bindings.values_mut() {
+            binding.has_opacity = false;
+        }
         builder.add_all_spatial_nodes();
 
         for clip in stacking_context_tree.clip_store.0.iter() {
@@ -377,11 +389,16 @@ impl DisplayListBuilder<'_> {
         // produced for every SpatialTree node is unique.
         let mut scroll_tree = std::mem::take(&mut self.paint_info.scroll_tree);
         let mut mapping = Vec::with_capacity(scroll_tree.nodes.len());
+        let bound_nodes: FxHashMap<usize, u64> = self
+            .effect_bindings
+            .values()
+            .filter_map(|binding| Some((binding.node?.index, binding.key)))
+            .collect();
 
         mapping.push(SpatialId::root_reference_frame(self.pipeline_id()));
         mapping.push(SpatialId::root_scroll_node(self.pipeline_id()));
 
-        for node in scroll_tree.nodes.iter().skip(2) {
+        for (index, node) in scroll_tree.nodes.iter().enumerate().skip(2) {
             let parent_scroll_node_id = node
                 .parent
                 .expect("Should have already added root reference frame");
@@ -391,11 +408,18 @@ impl DisplayListBuilder<'_> {
 
             mapping.push(match &node.info {
                 SpatialTreeNodeInfo::ReferenceFrame(info) => {
+                    let transform = *info.transform.to_transform();
+                    let transform = match bound_nodes.get(&index) {
+                        Some(key) => {
+                            PropertyBinding::Binding(PropertyBindingKey::new(*key), transform)
+                        },
+                        None => PropertyBinding::Value(transform),
+                    };
                     let spatial_id = self.wr().push_reference_frame(
                         info.origin,
                         *parent_spatial_node_id,
                         info.transform_style,
-                        PropertyBinding::Value(*info.transform.to_transform()),
+                        transform,
                         info.kind,
                     );
                     self.wr().pop_reference_frame();
@@ -604,10 +628,20 @@ impl DisplayListBuilder<'_> {
                     .map(|filter| FilterToWebRender::to_webrender(filter, &style))
                     .collect();
                 if effects.opacity != 1.0 {
-                    filters.push(wr::FilterOp::Opacity(
-                        effects.opacity.into(),
-                        effects.opacity,
-                    ));
+                    let opacity = match self
+                        .effect_bindings
+                        .get_mut(&FragmentAddress::new(fragment))
+                    {
+                        Some(binding) => {
+                            binding.has_opacity = true;
+                            PropertyBinding::Binding(
+                                PropertyBindingKey::new(binding.key),
+                                effects.opacity,
+                            )
+                        },
+                        None => effects.opacity.into(),
+                    };
+                    filters.push(wr::FilterOp::Opacity(opacity, effects.opacity));
                 }
             },
             // WebRender only needs a stacking context at the root when the root stacking

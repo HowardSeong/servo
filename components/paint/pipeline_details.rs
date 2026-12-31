@@ -11,7 +11,7 @@ use rustc_hash::FxHashMap;
 use servo_base::Epoch;
 use servo_base::id::{ContainerTimingID, LCPCandidateID, PipelineId, ScrollTreeNodeId};
 use style_traits::CSSPixel;
-use webrender_api::units::{DevicePixel, LayoutRect};
+use webrender_api::units::{DevicePixel, LayoutRect, LayoutTransform};
 use webrender_api::{Epoch as WebRenderEpoch, PipelineId as WebRenderPipelineId};
 
 use crate::painter::PaintMetricState;
@@ -78,6 +78,11 @@ pub(crate) struct PipelineDetails {
     pub animations: PipelineAnimations,
     pub last_translation: Option<(f32, f32)>,
     pub translation_scene: Option<Box<crate::translation_scene::TranslationScene>>,
+
+    /// Values of property bindings that changed after the current display list was built.
+    /// Every transaction with dynamic properties has to contain all of them.
+    pub changed_transforms: FxHashMap<u64, LayoutTransform>,
+    pub changed_opacities: FxHashMap<u64, f32>,
 }
 
 impl PipelineDetails {
@@ -91,6 +96,14 @@ impl PipelineDetails {
 }
 
 impl PipelineDetails {
+    /// Forget values that belong to the previous display list. Returns true if there were any.
+    pub(crate) fn clear_changed_effects(&mut self) -> bool {
+        let had_any = !self.changed_transforms.is_empty() || !self.changed_opacities.is_empty();
+        self.changed_transforms = Default::default();
+        self.changed_opacities = Default::default();
+        had_any
+    }
+
     pub(crate) fn new() -> PipelineDetails {
         PipelineDetails {
             pipeline: None,
@@ -111,6 +124,8 @@ impl PipelineDetails {
             animations: Default::default(),
             last_translation: None,
             translation_scene: None,
+            changed_transforms: Default::default(),
+            changed_opacities: Default::default(),
         }
     }
 
