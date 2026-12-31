@@ -91,8 +91,8 @@ use webrender_api::units::{DevicePixel, LayoutRect, LayoutVector2D};
 use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
 use crate::context::{CachedImageOrError, ImageResolver, LayoutContext, LayoutWorkers};
 use crate::display_list::{
-    DisplayListBuilder, EffectCandidates, EffectChanges, HitTest, PaintTimingHandler,
-    StackingContextTree, TopLayerContents,
+    DisplayListBuilder, EffectCandidates, EffectChanges, HitTest, MaskImages,
+    PaintTimingHandler, StackingContextTree, TopLayerContents,
 };
 use crate::dom::NodeExt;
 use crate::query::{
@@ -216,6 +216,9 @@ pub struct LayoutThread {
     /// New transforms and opacities that `Paint` does not know about yet, by binding key.
     pending_effect_updates: RefCell<FxHashMap<u64, EffectUpdate>>,
 
+    /// The images of CSS masks that `Paint` knows about.
+    mask_images: Arc<Mutex<MaskImages>>,
+
     /// The box tree.
     box_tree: RefCell<Option<Arc<BoxTree>>>,
 
@@ -299,7 +302,8 @@ impl Drop for LayoutThread {
             .font_context
             .collect_unused_webrender_resources(true /* all */);
         self.paint_api
-            .remove_unused_font_resources(self.webview_id.into(), keys, instance_keys)
+            .remove_unused_font_resources(self.webview_id.into(), keys, instance_keys);
+        self.mask_images.lock().remove_all();
     }
 }
 
@@ -1196,6 +1200,7 @@ impl LayoutThread {
             need_new_stacking_context_tree: Cell::new(false),
             effect_candidates: Default::default(),
             pending_effect_updates: Default::default(),
+            mask_images: Arc::new(Mutex::new(MaskImages::new(config.paint_api.clone()))),
             box_tree: Default::default(),
             fragment_tree: Default::default(),
             stacking_context_tree: Default::default(),
@@ -1443,6 +1448,8 @@ impl LayoutThread {
             let image_resolver = Arc::new(ImageResolver {
                 origin: reflow_request.origin.clone(),
                 image_cache: self.image_cache.clone(),
+                mask_images: self.mask_images.clone(),
+                document_url: self.url.clone(),
                 resolved_images_cache: self.resolved_images_cache.clone(),
                 pending_images: Mutex::default(),
                 pending_rasterization_images: Mutex::default(),
@@ -1770,6 +1777,9 @@ impl LayoutThread {
             };
 
             let effect_changes = std::mem::take(&mut *layout_context.effect_changes.lock());
+            if effect_changes.mask_was_toggled() {
+                self.need_new_stacking_context_tree.set(true);
+            }
             if damage.contains(LayoutDamage::Repaint) &&
                 !damage.contains(LayoutDamage::Relayout) &&
                 !damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot) &&
@@ -2157,6 +2167,7 @@ impl LayoutThread {
             .collect_unused_webrender_resources(false /* all */);
         self.paint_api
             .remove_unused_font_resources(self.webview_id.into(), keys, instance_keys);
+        self.mask_images.lock().remove_unused();
         self.last_display_list_was_empty.set(false);
         self.have_ever_generated_display_list.set(true);
         self.need_new_display_list.set(false);

@@ -28,6 +28,7 @@ use crate::fragment_tree::{
     BoxFragment, CumulativeContentRectCalculation, Fragment, FragmentTree,
 };
 use crate::layout_box_base::LayoutBoxBase;
+use crate::style_ext::ComputedValuesExt;
 
 type SelectedStyle = Option<ServoArc<ComputedValues>>;
 
@@ -94,6 +95,7 @@ struct EffectChange {
 pub(crate) struct EffectChanges {
     changes: Vec<EffectChange>,
     has_other_changes: bool,
+    mask_was_toggled: bool,
 }
 
 impl EffectChanges {
@@ -103,6 +105,12 @@ impl EffectChanges {
 
     pub(crate) fn set_has_other_changes(&mut self) {
         self.has_other_changes = true;
+    }
+
+    /// Whether some box started or stopped being a stacking context because of its mask,
+    /// for which the style system only reports that it has to be repainted.
+    pub(crate) fn mask_was_toggled(&self) -> bool {
+        self.mask_was_toggled
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -116,6 +124,7 @@ impl EffectChanges {
         old_style: &ServoArc<ComputedValues>,
         selected_style: &SelectedStyle,
     ) {
+        self.mask_was_toggled |= old_style.has_mask_image() != base.style.has_mask_image();
         if self.has_other_changes || ServoArc::ptr_eq(old_style, &base.style) {
             return;
         }

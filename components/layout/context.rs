@@ -31,7 +31,7 @@ use uuid::Uuid;
 use webrender_api::ImageKey;
 use webrender_api::units::{DeviceIntSize, DeviceSize};
 
-use crate::display_list::EffectChanges;
+use crate::display_list::{EffectChanges, MaskImages};
 
 pub(crate) type CachedImageOrError = Result<CachedImage, ResolveImageError>;
 
@@ -210,6 +210,11 @@ pub(crate) struct ImageResolver {
 
     /// The current animation timeline value used to properly initialize animating images.
     pub animation_timeline_value: f64,
+
+    /// The images of CSS masks that `Paint` knows about.
+    pub mask_images: Arc<Mutex<MaskImages>>,
+
+    pub document_url: ServoUrl,
 }
 
 impl Drop for ImageResolver {

@@ -61,6 +61,7 @@ use wr::units::LayoutVector2D;
 use crate::context::{ImageResolver, ResolvedImage};
 use crate::display_list::background::BackgroundPainter;
 use crate::display_list::conversions::FilterToWebRender;
+use crate::display_list::mask::BoxMask;
 pub(crate) use crate::display_list::conversions::ToWebRender;
 use crate::display_list::paint_traversal::{PaintTraversal, PaintTraversalHandler, TraversalState};
 use crate::flow::inline::TypesetOrientation;
@@ -81,6 +82,7 @@ mod conversions;
 mod effect_updates;
 mod gradient;
 mod hit_test;
+mod mask;
 mod paint_timing_handler;
 mod paint_traversal;
 mod painted_region;
@@ -90,6 +92,7 @@ pub(crate) use effect_updates::{
     EffectBinding, EffectCandidates, EffectChanges, FragmentAddress,
 };
 pub(crate) use hit_test::{ClosestFragmentSearch, HitTest};
+pub(crate) use mask::MaskImages;
 pub(crate) use paint_timing_handler::{
     ContainerTimingRootChain, ContainerTimingRoots, PaintTimingHandler,
 };
@@ -580,6 +583,7 @@ impl DisplayListBuilder<'_> {
         });
 
         let mut mask = None;
+        let mut css_mask = BoxMask::None;
         let mix_blend_mode;
         let mut filters: Vec<_>;
         let mut stacking_context_flags = StackingContextFlags::empty();
@@ -610,7 +614,20 @@ impl DisplayListBuilder<'_> {
                     mask = Some((image, rect));
                     stacking_context_flags.insert(StackingContextFlags::FORCED_ISOLATION);
                 }
-                if mask.is_none() && !is_blend_container &&
+                if style.has_mask_image() {
+                    css_mask = mask::build(
+                        &BuilderForBoxFragment::new(
+                            &fragment.with_style(),
+                            stacking_context.containing_block_origin,
+                        ),
+                        self,
+                        &style,
+                    );
+                    if !matches!(css_mask, BoxMask::None) {
+                        stacking_context_flags.insert(StackingContextFlags::FORCED_ISOLATION);
+                    }
+                }
+                if mask.is_none() && matches!(css_mask, BoxMask::None) && !is_blend_container &&
                     effects.filter.0.is_empty() &&
                     effects.backdrop_filter.0.is_empty() &&
                     effects.opacity == 1.0 &&
@@ -687,6 +704,38 @@ impl DisplayListBuilder<'_> {
             Some(self.wr().define_clip_chain(clip_chain_id, [id]))
         } else {
             clip_chain_id
+        };
+        let clip_chain_id = match css_mask {
+            BoxMask::None => clip_chain_id,
+            BoxMask::Hidden => {
+                let clip = self
+                    .wr()
+                    .define_clip_rect(spatial_id, LayoutRect::zero());
+                Some(self.wr().define_clip_chain(clip_chain_id, [clip]))
+            },
+            BoxMask::Clip(mask) => {
+                let rounded_edge = mask.rounded_edge.map(|(rect, radii)| {
+                    self.wr().define_clip_rounded_rect(
+                        spatial_id,
+                        ComplexClipRegion {
+                            rect,
+                            radii,
+                            mode: ClipMode::Clip,
+                        },
+                    )
+                });
+                let image = self.wr().define_clip_image_mask(
+                    spatial_id,
+                    wr::ImageMask {
+                        image: mask.image,
+                        rect: mask.rect,
+                    },
+                    &[],
+                    wr::FillRule::Nonzero,
+                );
+                let clips: Vec<_> = rounded_edge.into_iter().chain([image]).collect();
+                Some(self.wr().define_clip_chain(clip_chain_id, clips))
+            },
         };
 
         self.wr().push_stacking_context(

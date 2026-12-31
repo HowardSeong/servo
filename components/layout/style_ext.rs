@@ -400,6 +400,8 @@ pub(crate) trait ComputedValuesExt {
         target_writing_mode: WritingMode,
     ) -> Option<AspectRatio>;
     fn background_is_transparent(&self) -> bool;
+    /// Whether `mask-image` has a value other than `none`.
+    fn has_mask_image(&self) -> bool;
     fn webrender_primitive_flags(&self) -> wr::PrimitiveFlags;
     fn bidi_control_chars(&self) -> (&'static str, &'static str);
     fn resolve_align_self(
@@ -753,7 +755,7 @@ impl ComputedValuesExt for ComputedValues {
         //    used value of the contain property, such as content-visibility:
         //    hidden.
         //
-        // TODO: Support `mask-image` and `mask-border-source`.
+        // TODO: Support `mask-border-source`.
         let effects = self.get_effects();
         let overflow = self.effective_overflow(fragment_flags);
         if !matches!(overflow.x, Overflow::Visible | Overflow::Clip) ||
@@ -763,6 +765,7 @@ impl ComputedValuesExt for ComputedValues {
             !effects.filter.0.is_empty() ||
             !effects.clip.is_auto() ||
             self.get_svg().clip_path != ClipPath::None ||
+            self.has_mask_image() ||
             self.get_box().isolation == ComputedIsolation::Isolate ||
             effects.mix_blend_mode != ComputedMixBlendMode::Normal
         {
@@ -927,6 +930,12 @@ impl ComputedValuesExt for ComputedValues {
         // > A computed value of other than `none` results in the creation of a stacking context.
         // Note `will-change: clip-path` is handled above by `STACKING_CONTEXT_UNCONDITIONAL`.
         if self.get_svg().clip_path != ClipPath::None {
+            return true;
+        }
+
+        // From <https://www.w3.org/TR/css-masking-1/#the-mask-image>
+        // > A computed value of other than none results in the creation of a stacking context.
+        if self.has_mask_image() {
             return true;
         }
 
@@ -1144,6 +1153,14 @@ impl ComputedValuesExt for ComputedValues {
     }
 
     /// Whether or not this style specifies a non-transparent background.
+    fn has_mask_image(&self) -> bool {
+        self.get_svg()
+            .mask_image
+            .0
+            .iter()
+            .any(|image| !matches!(image, ComputedImageLayer::None))
+    }
+
     fn background_is_transparent(&self) -> bool {
         let background = self.get_background();
         let color = self.resolve_color(&background.background_color);
