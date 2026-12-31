@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::collections::hash_map::HashMap;
 use std::convert::TryFrom;
 use std::error::Error;
@@ -22,7 +23,7 @@ use http_body_util::{BodyExt, Empty};
 use hyper::body::{Body, Bytes, Incoming};
 use hyper::rt::Executor;
 use hyper_rustls::{HttpsConnector as HyperRustlsHttpsConnector, MaybeHttpsStream};
-use hyper_util::client::legacy::{Client, ConnectionOrigin, Error as ClientError};
+use hyper_util::client::legacy::{Client, ConnectionOrigin, Error as ClientError, UseOtherConnection};
 use hyper_util::client::legacy::connect::proxy::Tunnel;
 use hyper_util::client::legacy::connect::{
     Connected, Connection, HttpConnector as HyperHttpConnector,
@@ -41,7 +42,7 @@ use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_config::pref;
 use servo_url::ServoUrl;
 use tokio::net::TcpStream;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tower::Service;
 
 use crate::async_runtime::spawn_task;
@@ -131,6 +132,12 @@ const MAXIMUM_HTTP2_SERVERS: usize = 32;
 /// How long to use the connection of another origin before looking up the address again.
 const SHARED_CONNECTION_LIFETIME: Duration = Duration::from_secs(60);
 
+/// How long requests wait to see whether they can use the connection of an earlier request.
+const FIRST_CONNECTION_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The number of servers without HTTP/2 to remember.
+const MAXIMUM_HTTP1_SERVERS: usize = 256;
+
 /// Scheme, host and port.
 type ServerKey = (String, String);
 
@@ -149,6 +156,77 @@ struct Connections {
     http2_servers: Vec<Http2Server>,
     /// Which connections can be used for the requests to an origin.
     shared: HashMap<ServerKey, SharedConnection>,
+    /// The first connections to servers that might use HTTP/2, while they are established.
+    first_connections: HashMap<ServerKey, watch::Receiver<Option<FirstConnection>>>,
+    /// The servers that need a connection for each concurrent request.
+    http1_servers: HashSet<ServerKey>,
+}
+
+#[derive(Clone, Copy)]
+enum FirstConnection {
+    /// All requests can use this connection.
+    Http2,
+    /// The other requests need their own connections, or this one has failed.
+    Other,
+}
+
+/// The entry in [`Connections::first_connections`] of the request that connects.
+struct FirstConnectionGuard {
+    connections: Arc<Mutex<Connections>>,
+    key: ServerKey,
+    outcome: watch::Sender<Option<FirstConnection>>,
+}
+
+impl Drop for FirstConnectionGuard {
+    /// If there is no outcome, for example because the request was canceled, the next request
+    /// that notices connects instead.
+    fn drop(&mut self) {
+        self.connections.lock().first_connections.remove(&self.key);
+    }
+}
+
+/// Wait for another request that is connecting to the same server. Returns an error if its
+/// connection can be used, and otherwise a guard for the first request.
+///
+/// With HTTP/2 one connection is enough for all requests, but it is unknown before the end of the
+/// handshake whether the server supports it. A page often starts dozens of requests until then.
+async fn wait_for_first_connection(
+    connections: &Arc<Mutex<Connections>>,
+    key: Option<ServerKey>,
+) -> Result<Option<FirstConnectionGuard>, UseOtherConnection> {
+    let Some(key) = key.filter(|(scheme, _)| scheme == "https") else {
+        return Ok(None);
+    };
+    let deadline = tokio::time::Instant::now() + FIRST_CONNECTION_TIMEOUT;
+    loop {
+        let mut receiver = {
+            let mut locked = connections.lock();
+            if locked.http1_servers.contains(&key) {
+                return Ok(None);
+            }
+            match locked.first_connections.get(&key) {
+                Some(receiver) => receiver.clone(),
+                None => {
+                    let (outcome, receiver) = watch::channel(None);
+                    locked.first_connections.insert(key.clone(), receiver);
+                    return Ok(Some(FirstConnectionGuard {
+                        connections: connections.clone(),
+                        key,
+                        outcome,
+                    }));
+                },
+            }
+        };
+        let outcome = tokio::time::timeout_at(deadline, receiver.wait_for(Option::is_some))
+            .await
+            .map(|result| result.ok().and_then(|outcome| *outcome));
+        match outcome {
+            Ok(Some(FirstConnection::Http2)) => return Err(UseOtherConnection),
+            Ok(Some(FirstConnection::Other)) | Err(_) => return Ok(None),
+            // The other request is gone.
+            Ok(None) => {},
+        }
+    }
 }
 
 /// A server whose connection might also be used for other origins.
@@ -476,14 +554,14 @@ where
     }
 
     fn call(&mut self, dst: Destination) -> Self::Future {
-        let preconnection = server_key(&dst).and_then(|key| {
+        let key = server_key(&dst);
+        if let Some(key) = key.clone() {
             let mut connections = self.connections.lock();
             connections
                 .recent
                 .retain(|_, time| time.elapsed() < RECENT_CONNECTION);
-            connections.recent.insert(key.clone(), Instant::now());
-            connections.preconnections.get_mut(&key)?.stream.take()
-        });
+            connections.recent.insert(key, Instant::now());
+        }
         let connector = self.inner.clone();
         let connections = self.connections.clone();
         let origin = dst
@@ -491,20 +569,47 @@ where
             .cloned()
             .zip(dst.authority().cloned())
             .map(|(scheme, authority)| ConnectionOrigin(scheme, authority));
-        let connecting = async move {
-            if let Some(preconnection) = preconnection {
-                let start = CrossProcessInstant::now();
-                if let Ok(mut stream) = preconnection.await {
+        Box::pin(async move {
+            let first_connection = wait_for_first_connection(&connections, key.clone()).await?;
+            let preconnection = key.and_then(|key| {
+                let mut connections = connections.lock();
+                connections.preconnections.get_mut(&key)?.stream.take()
+            });
+            let start = CrossProcessInstant::now();
+            let preconnected = match preconnection {
+                Some(preconnection) => preconnection.await.ok(),
+                None => None,
+            };
+            let result = match preconnected {
+                Some(mut stream) => {
                     // Nothing that happened before the request is part of its timing.
                     stream.connection_timing_info.connection_start_time = Some(start);
-                    return Ok(stream);
+                    Ok(stream)
+                },
+                None => connect(connector, dst).await,
+            };
+            let server = result
+                .as_ref()
+                .ok()
+                .zip(origin)
+                .and_then(|(stream, origin)| stream.http2_server(origin));
+            if let Some(first_connection) = first_connection {
+                let outcome = if server.is_some() {
+                    FirstConnection::Http2
+                } else {
+                    FirstConnection::Other
+                };
+                if server.is_none() && result.is_ok() {
+                    let http1_servers = &mut connections.lock().http1_servers;
+                    if http1_servers.len() >= MAXIMUM_HTTP1_SERVERS {
+                        http1_servers.clear();
+                    }
+                    http1_servers.insert(first_connection.key.clone());
                 }
+                first_connection.outcome.send_replace(Some(outcome));
             }
-            connect(connector, dst).await
-        };
-        Box::pin(async move {
-            let stream = connecting.await?;
-            if let Some(server) = origin.and_then(|origin| stream.http2_server(origin)) {
+            let stream = result?;
+            if let Some(server) = server {
                 let mut connections = connections.lock();
                 connections
                     .http2_servers

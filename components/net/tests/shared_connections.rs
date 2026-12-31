@@ -40,6 +40,8 @@ type Log = Arc<Mutex<Vec<(usize, String, String)>>>;
 struct Server {
     port: u16,
     log: Log,
+    /// The number of connections.
+    accepted: Arc<AtomicUsize>,
 }
 
 impl Server {
@@ -64,9 +66,12 @@ impl Server {
         let port = listener.local_addr().unwrap().port();
         let log = Log::default();
         let server_log = log.clone();
+        let accepted = Arc::<AtomicUsize>::default();
+        let server_accepted = accepted.clone();
         spawn_task(async move {
             for connection in 0.. {
                 let (stream, _) = listener.accept().await.unwrap();
+                server_accepted.fetch_add(1, Ordering::Relaxed);
                 let (acceptor, log) = (acceptor.clone(), server_log.clone());
                 spawn_task(async move {
                     let Ok(stream) = acceptor.accept(stream).await else {
@@ -95,7 +100,11 @@ impl Server {
                 });
             }
         });
-        Self { port, log }
+        Self {
+            port,
+            log,
+            accepted,
+        }
     }
 
     fn requests(&self) -> Vec<(usize, String, String)> {
@@ -279,4 +288,54 @@ fn unverified_certificates_are_not_shared() {
             ]
         );
     }
+}
+
+/// Send requests at the same time, and return the numbers of the connections they used.
+fn send_together(server: &Server, client: &ServoClient, count: usize) -> Vec<usize> {
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..count)
+            .map(|_| scope.spawn(|| server.send(client, Method::GET, "first.test")))
+            .collect();
+        for thread in threads {
+            assert_eq!(thread.join().unwrap(), answer("first.test"));
+        }
+    });
+    server
+        .requests()
+        .into_iter()
+        .map(|(connection, ..)| connection)
+        .collect()
+}
+
+#[test]
+fn simultaneous_requests_wait_for_the_first_connection() {
+    let server = Server::start("h2");
+    let client = client(Some(Default::default()), true);
+    assert_eq!(send_together(&server, &client, 20), [0; 20]);
+    // The connection attempts of the other requests have not reached the server either.
+    assert_eq!(server.accepted.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn simultaneous_http1_requests_use_several_connections() {
+    let server = Server::start("http/1.1");
+    let client = client(Some(Default::default()), true);
+    assert_eq!(send_together(&server, &client, 20).len(), 20);
+    assert!(server.accepted.load(Ordering::Relaxed) > 1);
+}
+
+#[test]
+fn requests_do_not_wait_for_a_failed_connection() {
+    let server = Server::start("h2");
+    let client = client(Some(Default::default()), true);
+    // The certificate is not valid for this host.
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..5)
+            .map(|_| scope.spawn(|| server.send(&client, Method::GET, "other.test")))
+            .collect();
+        for thread in threads {
+            assert_eq!(thread.join().unwrap(), None);
+        }
+    });
+    assert_eq!(server.requests(), []);
 }
