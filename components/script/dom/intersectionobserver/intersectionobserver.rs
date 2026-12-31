@@ -1122,6 +1122,16 @@ fn compute_the_intersection(
     // > 1. Let intersectionRect be the result of getting the bounding box for target.
     // We had delegated the computation of this to the caller of the function.
 
+    // The clips of the containers only ever make the rectangle smaller, so it is not necessary to
+    // look at any of them if the target is outside of a root in the same document.
+    let root_document = match root {
+        ElementOrDocument::Document(document) => document.clone(),
+        ElementOrDocument::Element(element) => element.owner_document(),
+    };
+    if root_document == target.owner_document() {
+        intersect_rectangle(&intersection_rect, &root_bounds)?;
+    }
+
     // > 2. Let container be the containing block of target.
     let mut container = match target
         .upcast::<Node>()
