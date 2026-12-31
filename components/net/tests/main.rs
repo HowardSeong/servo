@@ -122,6 +122,7 @@ fn create_http_state(
     };
     HttpState {
         background_loads: Default::default(),
+        prefetches: Default::default(),
         sw_managers: Default::default(),
         hsts_list: RwLock::new(net::hsts::HstsList::default()),
         cookie_jar: RwLock::new(net::cookie_storage::CookieStorage::new(150)),
@@ -169,6 +170,7 @@ fn new_fetch_context_with_cache(
         ca_certificates: CACertificates::Default,
         ignore_certificate_errors: false,
         preloaded_resources: Default::default(),
+        prefetch: None,
         in_flight_keep_alive_records: Default::default(),
     }
 }

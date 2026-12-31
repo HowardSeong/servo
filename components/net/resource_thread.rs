@@ -66,6 +66,7 @@ use crate::filemanager_thread::FileManager;
 use crate::hsts::{self, HstsList};
 use crate::http_cache::{HttpCache, HttpCacheAssignment};
 use crate::http_loader::{HttpState, http_redirect_fetch};
+use crate::prefetch::Prefetch;
 use crate::protocols::ProtocolRegistry;
 use crate::request_interceptor::RequestInterceptor;
 use crate::websocket_loader::create_handshake_request;
@@ -218,6 +219,7 @@ fn create_http_states(
     let override_manager = CertificateErrorOverrideManager::new();
     let http_state = HttpState {
         background_loads: Default::default(),
+        prefetches: Default::default(),
         sw_managers: Default::default(),
         hsts_list: RwLock::new(hsts_list),
         cookie_jar: RwLock::new(cookie_jar),
@@ -237,6 +239,7 @@ fn create_http_states(
     let override_manager = CertificateErrorOverrideManager::new();
     let private_http_state = HttpState {
         background_loads: Default::default(),
+        prefetches: Default::default(),
         sw_managers: Default::default(),
         hsts_list: RwLock::new(HstsList::default()),
         cookie_jar: RwLock::new(CookieStorage::new(150)),
@@ -448,6 +451,7 @@ impl ResourceChannelManager {
                         cancellation_listener,
                         backpressure_listener,
                         protocols,
+                        None,
                     );
                 },
                 FetchChannels::WebSocket {
@@ -466,15 +470,21 @@ impl ResourceChannelManager {
                         protocols,
                     )
                 },
-                FetchChannels::Prefetch => self.resource_manager.fetch(
-                    request_builder,
-                    None,
-                    DiscardFetch,
-                    http_state,
-                    Arc::new(Default::default()),
-                    None,
-                    protocols,
-                ),
+                FetchChannels::Prefetch => {
+                    // Requests are handled in order, so that the request for the element finds
+                    // this one.
+                    let prefetch = http_state.prefetches.add(&request_builder);
+                    self.resource_manager.fetch(
+                        request_builder,
+                        None,
+                        DiscardFetch,
+                        http_state,
+                        Arc::new(Default::default()),
+                        None,
+                        protocols,
+                        prefetch,
+                    )
+                },
             },
             CoreResourceMsg::Cancel(request_ids) => {
                 for cancellation_listener in request_ids
@@ -540,6 +550,7 @@ impl ResourceChannelManager {
                     cancellation_listener,
                     backpressure_listener,
                     protocols,
+                    None,
                 )
             },
             CoreResourceMsg::SetCookieForUrl(request, cookie, source, sender) => {
@@ -850,6 +861,7 @@ impl CoreResourceManager {
         cancellation_listener: Arc<CancellationListener>,
         backpressure_listener: Option<BackpressureListener>,
         protocols: Arc<ProtocolRegistry>,
+        prefetch: Option<Arc<Prefetch>>,
     ) {
         let http_state = http_state.clone();
         #[cfg(feature = "devtools")]
@@ -918,6 +930,7 @@ impl CoreResourceManager {
                 ignore_certificate_errors,
                 preloaded_resources: preloaded_resources.clone(),
                 in_flight_keep_alive_records,
+                prefetch,
             };
 
             match res_init_ {
@@ -958,6 +971,10 @@ impl CoreResourceManager {
                 context
                     .filemanager
                     .invalidate_token(&context.file_token, id);
+            }
+
+            if let Some(prefetch) = context.prefetch {
+                context.state.prefetches.finish(prefetch).await;
             }
         });
     }
@@ -1019,6 +1036,7 @@ impl CoreResourceManager {
                         ignore_certificate_errors,
                         preloaded_resources,
                         in_flight_keep_alive_records,
+                        prefetch: None,
                     };
                     fetch(request, &mut event_sender, &context).await;
                 },

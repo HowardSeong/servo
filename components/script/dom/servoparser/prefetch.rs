@@ -21,12 +21,15 @@ use script_bindings::root::Dom;
 use servo_base::generic_channel::GenericSend;
 use servo_base::id::{PipelineId, WebViewId};
 use servo_url::ServoUrl;
+use style::str::HTML_SPACE_CHARACTERS;
 
 use crate::dom::GlobalScope;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::trace::{CustomTraceable, JSTraceable};
 use crate::dom::document::Document;
-use crate::dom::html::htmlscriptelement::script_fetch_request;
+use crate::dom::html::htmlscriptelement::{
+    SCRIPT_JS_MIMES, ScriptType, script_fetch_request,
+};
 use crate::dom::processingoptions::determine_cors_settings_for_token;
 use crate::fetch::fetch::create_a_potential_cors_request;
 use crate::scripting::fetching_options::ScriptFetchOptions;
@@ -81,6 +84,8 @@ impl Tokenizer {
                     // true after the first script tag, since that is what will
                     // block the main parser.
                     prefetching: Cell::new(false),
+                    open_templates: Cell::new(0),
+                    is_in_picture: Cell::new(false),
                     request_client: global.request_client(None),
                     global: global.as_traced(),
                 },
@@ -112,6 +117,10 @@ struct PrefetchSink {
     #[no_trace]
     resource_threads: ResourceThreads,
     prefetching: Cell<bool>,
+    /// The contents of templates are inert.
+    open_templates: Cell<usize>,
+    /// The images there are usually chosen from `<source>` elements.
+    is_in_picture: Cell<bool>,
     #[no_trace]
     request_client: RequestClient,
     global: Dom<GlobalScope>,
@@ -129,10 +138,16 @@ impl TokenSink for PrefetchSink {
             _ => return TokenSinkResult::Continue,
         };
         match (tag.kind, &tag.name) {
-            (TagKind::StartTag, &local_name!("script")) if self.prefetching.get() => {
-                if let Some(url) = self.get_url(tag, local_name!("src")) {
+            (TagKind::StartTag, &local_name!("script")) if self.can_prefetch() => {
+                if let Some(script_type) = self.get_script_type(tag) &&
+                    let Some(url) = self.get_url(tag, local_name!("src"))
+                {
                     debug!("Prefetch script {}", url);
-                    let cors_setting = self.get_cors_settings(tag, local_name!("crossorigin"));
+                    let mut cors_setting = self.get_cors_settings(tag, local_name!("crossorigin"));
+                    if script_type == ScriptType::Module {
+                        // Module scripts always use CORS.
+                        cors_setting.get_or_insert(CorsSettings::Anonymous);
+                    }
                     let integrity_metadata = self
                         .get_attr(tag, local_name!("integrity"))
                         .map(|attr| String::from(&attr.value))
@@ -164,7 +179,12 @@ impl TokenSink for PrefetchSink {
                 }
                 TokenSinkResult::RawData(RawKind::ScriptData)
             },
-            (TagKind::StartTag, &local_name!("img")) if self.prefetching.get() => {
+            (TagKind::StartTag, &local_name!("img")) if self.can_prefetch() => {
+                // The image might not be the one that is going to be selected.
+                if self.is_in_picture.get() || self.get_attr(tag, local_name!("srcset")).is_some()
+                {
+                    return TokenSinkResult::Continue;
+                }
                 // Lazy images are fetched on viewport proximity.
                 if let Some(loading) = self.get_attr(tag, local_name!("loading")) &&
                     loading.value.eq_ignore_ascii_case("lazy")
@@ -191,7 +211,7 @@ impl TokenSink for PrefetchSink {
                 }
                 TokenSinkResult::Continue
             },
-            (TagKind::StartTag, &local_name!("link")) if self.prefetching.get() => {
+            (TagKind::StartTag, &local_name!("link")) if self.can_prefetch() => {
                 if let Some(rel) = self.get_attr(tag, local_name!("rel")) &&
                     rel.value.eq_ignore_ascii_case("stylesheet") &&
                     let Some(url) = self.get_url(tag, local_name!("href"))
@@ -233,6 +253,22 @@ impl TokenSink for PrefetchSink {
                 self.prefetching.set(true);
                 TokenSinkResult::Script(PrefetchHandle)
             },
+            (TagKind::StartTag, &local_name!("noscript")) => {
+                // This is only used when scripts are enabled, so that the contents are text.
+                TokenSinkResult::RawData(RawKind::Rawtext)
+            },
+            (kind, &local_name!("template")) => {
+                let open = self.open_templates.get();
+                self.open_templates.set(match kind {
+                    TagKind::StartTag => open + 1,
+                    TagKind::EndTag => open.saturating_sub(1),
+                });
+                TokenSinkResult::Continue
+            },
+            (kind, &local_name!("picture")) => {
+                self.is_in_picture.set(kind == TagKind::StartTag);
+                TokenSinkResult::Continue
+            },
             (TagKind::StartTag, &local_name!("base")) => {
                 if let Some(url) = self.get_url(tag, local_name!("href")) &&
                     self.base_url.borrow().is_none()
@@ -248,6 +284,33 @@ impl TokenSink for PrefetchSink {
 }
 
 impl PrefetchSink {
+    fn can_prefetch(&self) -> bool {
+        self.prefetching.get() && self.open_templates.get() == 0
+    }
+
+    /// The type of a script element unless it is never going to be executed.
+    fn get_script_type(&self, tag: &Tag) -> Option<ScriptType> {
+        let script_type = match self.get_attr(tag, local_name!("type")) {
+            Some(attr) if !attr.value.is_empty() => {
+                let value = attr.value.trim_matches(HTML_SPACE_CHARACTERS).to_ascii_lowercase();
+                if value == "module" {
+                    ScriptType::Module
+                } else if SCRIPT_JS_MIMES.contains(&value.as_str()) {
+                    ScriptType::Classic
+                } else {
+                    return None;
+                }
+            },
+            _ => ScriptType::Classic,
+        };
+        if script_type == ScriptType::Classic &&
+            self.get_attr(tag, local_name!("nomodule")).is_some()
+        {
+            return None;
+        }
+        Some(script_type)
+    }
+
     fn get_attr<'a>(&'a self, tag: &'a Tag, name: LocalName) -> Option<&'a Attribute> {
         tag.attrs.iter().find(|attr| attr.name.local == name)
     }
@@ -267,6 +330,7 @@ impl PrefetchSink {
 
     fn get_cors_settings(&self, tag: &Tag, name: LocalName) -> Option<CorsSettings> {
         let attr = self.get_attr(tag, name)?;
-        determine_cors_settings_for_token(&attr.value)
+        // Unknown and empty values are the same as `anonymous`.
+        determine_cors_settings_for_token(&attr.value).or(Some(CorsSettings::Anonymous))
     }
 }

@@ -94,6 +94,7 @@ use crate::connector::{
 use crate::cookie::ServoCookie;
 use crate::cookie_storage::CookieStorage;
 use crate::decoder::Decoder;
+use crate::prefetch::Prefetches;
 #[cfg(feature = "devtools")]
 use crate::devtools::{
     body_for_devtools, prepare_devtools_request, send_request_to_devtools,
@@ -185,6 +186,7 @@ impl Drop for BackgroundQueue<'_> {
 
 pub struct HttpState {
     pub background_loads: BackgroundLoads,
+    pub prefetches: Prefetches,
     pub sw_managers:
         RwLock<FxHashMap<ImmutableOrigin, GenericSender<net_traits::CustomResponseMediator>>>,
     pub hsts_list: RwLock<HstsList>,
@@ -2007,7 +2009,18 @@ async fn http_network_or_cache_fetch(
     }
 
     // TODO(#33616) Step 8.22 If there’s a proxy-authentication entry, use it as appropriate.
-    let should_wait = {
+    // Use the response to a request that the parser has sent ahead of time.
+    response = context
+        .state
+        .prefetches
+        .take(
+            http_request,
+            &http_fetch_params.timing_info,
+            context.cancellation_listener.clone(),
+        )
+        .await;
+
+    let should_wait = response.is_none() && {
         // Enter critical section on cache entry.
         let mut cache_guard = block_for_cache_ready(
             context,
@@ -2121,6 +2134,10 @@ async fn http_network_or_cache_fetch(
 
     // Step 13. Set response’s request-includes-credentials to includeCredentials.
     response.request_includes_credentials = include_credentials;
+
+    if let Some(prefetch) = &context.prefetch {
+        prefetch.set_response(http_request, &response, &http_fetch_params.timing_info);
+    }
 
     // Step 14. If response’s status is 401, httpRequest’s response tainting is not "cors",
     // includeCredentials is true, and request’s window is an environment settings object, then:

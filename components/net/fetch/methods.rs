@@ -59,6 +59,7 @@ use crate::filemanager_thread::FileManager;
 use crate::http_loader::{
     BackpressureGuard, HttpState, determine_requests_referrer, http_fetch, set_default_accept,
 };
+use crate::prefetch::Prefetch;
 use crate::protocols::{ProtocolRegistry, is_url_potentially_trustworthy};
 use crate::request_interceptor::RequestInterceptor;
 use crate::subresource_integrity::is_response_integrity_valid;
@@ -116,6 +117,8 @@ pub struct FetchContext {
     pub ignore_certificate_errors: bool,
     pub preloaded_resources: SharedPreloadedResources,
     pub in_flight_keep_alive_records: SharedInflightKeepAliveRecords,
+    /// Set if the parser has sent this request ahead of time.
+    pub prefetch: Option<Arc<Prefetch>>,
 }
 
 pub type BackpressureListener = watch::Receiver<u64>;
