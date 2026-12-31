@@ -140,13 +140,14 @@ impl Prefetches {
         }
 
         let (prefetched, prefetch_timing) = prefetch.response.lock().take()?;
-        // The document has only asked for the resource now, so that nothing happened earlier.
+        // Report when the resource was really loaded.
         let prefetch_timing = prefetch_timing.inner().clone();
         let mut timing = timing.inner();
-        let start = timing.fetch_start;
-        timing.request_start = prefetch_timing.request_start.max(start);
-        timing.response_start = prefetch_timing.response_start.max(start);
-        timing.response_end = prefetch_timing.response_end.max(start);
+        timing.start_time = prefetch_timing.start_time;
+        timing.fetch_start = prefetch_timing.fetch_start;
+        timing.request_start = prefetch_timing.request_start;
+        timing.response_start = prefetch_timing.response_start;
+        timing.response_end = prefetch_timing.response_end;
         drop(timing);
 
         let mut response = Response::new(

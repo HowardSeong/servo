@@ -94,7 +94,6 @@ use crate::connector::{
 use crate::cookie::ServoCookie;
 use crate::cookie_storage::CookieStorage;
 use crate::decoder::Decoder;
-use crate::prefetch::Prefetches;
 #[cfg(feature = "devtools")]
 use crate::devtools::{
     body_for_devtools, prepare_devtools_request, send_request_to_devtools,
@@ -116,6 +115,7 @@ use crate::http_cache::{
     CacheKey, CachedResourcesOrGuard, HttpCache, ValidationStatus, construct_response,
     invalidate_cached_resources, refresh,
 };
+use crate::prefetch::Prefetches;
 use crate::resource_thread::{AuthCache, AuthCacheEntry};
 use crate::websocket_loader::start_websocket;
 
