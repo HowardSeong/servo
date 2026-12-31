@@ -654,7 +654,7 @@ impl HoistedAbsolutelyPositionedBox {
         );
         hoisted_absolutes_from_children.extend(positioning_context.absolutes);
 
-        box_fragment.base.set_rect(
+        box_fragment.set_content_rect(
             adjusted_content_rect.to_physical(containing_block_writing_mode, containing_block_size),
         );
 
@@ -932,13 +932,14 @@ impl IndependentFormattingContext {
         };
 
         let physical_content_size = content_size.to_physical_size(containing_block_writing_mode);
+        let sides = PhysicalBoxSides::from_pbm(&pbm, margin, containing_block_writing_mode);
 
         if is_cached &&
             let Some(old_fragment) = self.base.fragments().first() &&
             let Some(old_box_fragment) = old_fragment
                 .retrieve_box_fragment()
                 .map(|fragment| fragment.clone()) &&
-            physical_content_size == old_box_fragment.content_rect().size
+            old_box_fragment.has_same_geometry(physical_content_size, &sides)
         {
             // Drain the nested absolutes for which we are a containing block.
             // However, we are reusing the fragment, so no need to lay them out again.
@@ -951,7 +952,7 @@ impl IndependentFormattingContext {
             style,
             fragments,
             physical_content_size,
-            PhysicalBoxSides::from_pbm(&pbm, margin, containing_block_writing_mode),
+            sides,
             specific_layout_info,
         );
 
@@ -1332,7 +1333,7 @@ impl LayoutRootLayoutInputs {
             return Err(());
         }
 
-        box_fragment.base.set_rect(
+        box_fragment.set_content_rect(
             content_rect
                 .to_physical(
                     self.containing_block_style.writing_mode,

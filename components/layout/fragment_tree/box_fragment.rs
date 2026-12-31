@@ -454,6 +454,23 @@ impl BoxFragment {
         self
     }
 
+    /// Whether this fragment can stand in for a new one with the given content size and sides.
+    /// Percentages and `auto` margins depend on the containing block, so the sides can change
+    /// even if the content does not.
+    pub(crate) fn has_same_geometry(&self, size: PhysicalSize<Au>, sides: &PhysicalBoxSides) -> bool {
+        self.base.rect().size == size && self.sides == *sides
+    }
+
+    /// Set the content rectangle of this fragment, which may be reused from an earlier layout.
+    /// The scrollable overflow is cached in the coordinates of the containing block, so it has
+    /// to be calculated again even if only the position has changed.
+    pub(crate) fn set_content_rect(&self, rect: PhysicalRect<Au>) {
+        if self.base.rect() != rect {
+            self.clear_scrollable_overflow();
+            self.base.set_rect(rect);
+        }
+    }
+
     /// Clear the scrollable overflow on this [`BoxFragment`]. This is called
     /// during damage propagation when a fragment is preserved, itself or one of its
     /// descendants has scrollable overflow damage.
