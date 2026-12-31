@@ -85,6 +85,7 @@ mod hit_test;
 mod mask;
 mod paint_timing_handler;
 mod paint_traversal;
+mod painted_area;
 mod painted_region;
 mod stacking_context;
 
@@ -93,6 +94,7 @@ pub(crate) use effect_updates::{
 };
 pub(crate) use hit_test::{ClosestFragmentSearch, HitTest};
 pub(crate) use mask::MaskImages;
+pub(crate) use painted_area::PaintedArea;
 pub(crate) use paint_timing_handler::{
     ContainerTimingRootChain, ContainerTimingRoots, PaintTimingHandler,
 };
@@ -221,6 +223,9 @@ pub(crate) struct DisplayListBuilder<'a> {
     /// an allocation per fragment.
     glyph_buffer: Vec<GlyphInstance>,
 
+    /// The part of the document to paint.
+    painted_area: PaintedArea,
+
     /// Boxes whose transform and opacity may change without a new display list.
     effect_bindings: &'a mut FxHashMap<FragmentAddress, EffectBinding>,
 }
@@ -303,6 +308,17 @@ impl DisplayListBuilder<'_> {
             .into_srgb_legacy()
         };
 
+        let root_scroll_node_id = paint_info.root_scroll_node_id;
+        let painted_area = PaintedArea::new(
+            paint_info.viewport_details.layout_size(),
+            paint_info
+                .scroll_tree
+                .get_node(root_scroll_node_id)
+                .offset()
+                .unwrap_or_default(),
+            root_scroll_node_id,
+        );
+
         let _span = profile_traits::trace_span!("DisplayListBuilder::build").entered();
         let mut builder = DisplayListBuilder {
             fragment_tree,
@@ -322,6 +338,7 @@ impl DisplayListBuilder<'_> {
             shell_background_color,
             frame_focused,
             glyph_buffer: Vec::new(),
+            painted_area,
             effect_bindings: &mut stacking_context_tree.effect_bindings,
         };
 
@@ -353,6 +370,7 @@ impl DisplayListBuilder<'_> {
         PaintTraversal::traverse(&stacking_context_tree.root_stacking_context, &mut builder);
         builder.paint_dom_inspector_highlight();
 
+        stacking_context_tree.painted_area = Some(builder.painted_area);
         webrender_display_list_builder.end().1
     }
 
@@ -1059,11 +1077,12 @@ impl DisplayListBuilder<'_> {
 }
 
 impl PaintTraversalHandler for DisplayListBuilder<'_> {
-    /// A tuple composed of the number of real WebRender stacking contexts pushed
-    /// and the previous `Self::current_reference_frame_scroll_node_id` value of
+    /// A tuple composed of the number of real WebRender stacking contexts pushed,
+    /// the previous `Self::current_reference_frame_scroll_node_id` value of
     /// the `DisplayListBuilder` when a stacking context was visited (or `None` if
     /// the value was unmodified).
-    type StackingContextState = (usize, Option<ScrollTreeNodeId>);
+    /// The last value is whether the contents may be painted anywhere.
+    type StackingContextState = (usize, Option<ScrollTreeNodeId>, bool);
 
     fn visit_stacking_context(
         &mut self,
@@ -1077,7 +1096,13 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         if self.push_webrender_stacking_context_if_necessary(stacking_context) {
             stacking_contexts_pushed += 1;
         }
-        (stacking_contexts_pushed, old_reference_frame)
+        let is_unbounded = stacking_context
+            .fragment()
+            .is_some_and(|fragment| !fragment.style().get_effects().filter.0.is_empty());
+        if is_unbounded {
+            self.painted_area.enter_unbounded_stacking_context();
+        }
+        (stacking_contexts_pushed, old_reference_frame, is_unbounded)
     }
 
     fn leave_stacking_context(
@@ -1085,7 +1110,10 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         _: &TraversalState,
         stacking_context_state: Self::StackingContextState,
     ) {
-        let (stacking_contexts_pushed, old_reference_frame) = stacking_context_state;
+        let (stacking_contexts_pushed, old_reference_frame, is_unbounded) = stacking_context_state;
+        if is_unbounded {
+            self.painted_area.leave_unbounded_stacking_context();
+        }
         for _ in 0..stacking_contexts_pushed {
             self.wr().pop_stacking_context();
         }
@@ -1109,7 +1137,16 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             return;
         };
 
-        BuilderForBoxFragment::new(fragment, state.origin).build(self, state);
+        let mut box_builder = BuilderForBoxFragment::new(fragment, state.origin);
+        if self.painted_area.leaves_out(
+            box_builder.border_rect,
+            state.spatial_id,
+            box_overflow(fragment.style()),
+        ) {
+            box_builder.request_background_images(self);
+            return;
+        }
+        box_builder.build(self, state);
     }
 
     fn visit_iframe(&mut self, state: &TraversalState, fragment: &Arc<IFrameFragment>) {
@@ -1189,6 +1226,12 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             .clip
             .translate(containing_block.origin.to_vector())
             .to_webrender();
+        if self.painted_area.leaves_out(rect, state.spatial_id, 0.0) &&
+            self.painted_area
+                .leaves_out(containing_block.to_webrender(), state.spatial_id, 0.0)
+        {
+            return;
+        }
         let common = self.common_properties(state, clip, &style);
 
         if let Some(image_key) = fragment.image_key {
@@ -1279,6 +1322,15 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
 
         let style = fragment.style();
         if style.get_inherited_box().visibility != Visibility::Visible {
+            return;
+        }
+        // Selections and highlights are as high as the line.
+        let rect = fragment.base.rect().translate(state.origin.to_vector());
+        if self.painted_area.leaves_out(
+            rect.union(&line_box_rect).to_webrender(),
+            state.spatial_id,
+            text_overflow(&style, rect.size),
+        ) {
             return;
         }
         Fragment::build_display_list_for_text_fragment(fragment, self, state, &line_box_rect);
@@ -1381,6 +1433,35 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         BuilderForBoxFragment::new(fragment, state.origin)
             .build_collapsed_table_borders(self, state)
     }
+}
+
+/// How far a box can paint outside of its border box.
+fn box_overflow(style: &ComputedValues) -> f32 {
+    let mut overflow: f32 = 0.0;
+    for shadow in &*style.get_effects().box_shadow.0 {
+        let offset = shadow.base.horizontal.px().abs().max(shadow.base.vertical.px().abs());
+        // The blur radius is twice the standard deviation.
+        overflow =
+            overflow.max(offset + 2.0 * shadow.base.blur.px() + shadow.spread.px().max(0.0));
+    }
+    let border = style.get_border();
+    if !matches!(border.border_image_source, style::values::computed::Image::None) {
+        // Images can be any number of times the border width outside of the box.
+        return f32::INFINITY;
+    }
+    overflow
+}
+
+/// How far a text can paint outside of its rectangle.
+fn text_overflow(style: &ComputedValues, size: PhysicalSize<Au>) -> f32 {
+    let mut shadow_overflow: f32 = 0.0;
+    for shadow in style.get_inherited_text().text_shadow.0.iter() {
+        let offset = shadow.horizontal.px().abs().max(shadow.vertical.px().abs());
+        shadow_overflow = shadow_overflow.max(offset + 2.0 * shadow.blur.px());
+    }
+    // Glyphs may be larger than their font size and the text itself.
+    let font_size = style.get_font().font_size.used_size().px();
+    shadow_overflow + 4.0 * font_size + if size.width == Au::zero() { font_size } else { 0.0 }
 }
 
 impl InspectorHighlight {
@@ -1969,6 +2050,35 @@ impl<'a> BuilderForBoxFragment<'a> {
         }
 
         self.build_background_image(builder, state, painter);
+    }
+
+    /// Load the background images of a box without painting it. Pages expect them to load, and
+    /// they should be ready when the box becomes visible.
+    fn request_background_images(&self, builder: &DisplayListBuilder) {
+        if self
+            .fragment
+            .base
+            .flags
+            .contains(FragmentFlags::DO_NOT_PAINT)
+        {
+            return;
+        }
+        let node = self.fragment.base.tag.map(|tag| tag.node);
+        let request = |style: &ComputedValues| {
+            for image in style.get_background().background_image.0.iter() {
+                let _ = builder.image_resolver.resolve_image(node, image);
+            }
+        };
+        match self.fragment.background_mode {
+            BackgroundMode::None => {},
+            BackgroundMode::Normal => request(self.fragment.style()),
+            BackgroundMode::Extra(ref extra_backgrounds) => {
+                for extra_background in extra_backgrounds {
+                    request(&extra_background.style.borrow_mut());
+                }
+                request(self.fragment.style());
+            },
+        }
     }
 
     fn build_backdrop_filter(&mut self, builder: &mut DisplayListBuilder, state: &TraversalState) {

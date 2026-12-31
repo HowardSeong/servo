@@ -202,6 +202,10 @@ pub(crate) struct StackingContextTree {
     /// Boxes whose transform and opacity may change without rebuilding this tree.
     pub effect_bindings: FxHashMap<FragmentAddress, EffectBinding>,
 
+    /// The part of the document in the last display list that was built from this tree.
+    #[ignore_malloc_size_of = "Contains nothing on the heap"]
+    pub painted_area: Option<super::PaintedArea>,
+
     /// The scrollable overflow of the entire tree when this was built.
     pub scrollable_overflow: PhysicalRect<Au>,
 
@@ -274,6 +278,7 @@ impl StackingContextTree {
             paint_info,
             clip_store: Default::default(),
             effect_bindings: Default::default(),
+            painted_area: None,
             scrollable_overflow,
             scroll_containers: Default::default(),
         };

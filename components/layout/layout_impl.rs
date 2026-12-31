@@ -198,6 +198,9 @@ pub struct LayoutThread {
     /// layout trees remain the same.
     need_new_display_list: Cell<bool>,
 
+    /// A position to scroll the viewport to once the display list with its contents is sent.
+    scroll_after_display_list: Cell<Option<(ExternalScrollId, LayoutVector2D)>>,
+
     /// Whether or not cumulative containing blocks offsets have been set into the
     /// [`FragmentTree`]. This typically happens during [`StackingContextTree`]
     /// construction, but if a layout query needs these value beforehand, they are
@@ -998,6 +1001,11 @@ impl Layout for LayoutThread {
             .set_all_scroll_offsets(scroll_states);
         for (&id, &offset) in &offsets {
             self.remember_scroll_offset(id, offset);
+            if id.is_root() {
+                // Scrolling with the renderer replaces the position that a script asked for.
+                self.scroll_after_display_list.set(None);
+                self.note_viewport_scroll(stacking_context_tree, offset);
+            }
         }
 
         // Accessibility node bounds are relative to the viewport origin, so a renderer scroll
@@ -1197,6 +1205,7 @@ impl LayoutThread {
             device_has_changed: false,
             need_containing_block_calculation: Cell::new(false),
             need_new_display_list: Cell::new(false),
+            scroll_after_display_list: Cell::new(None),
             need_new_stacking_context_tree: Cell::new(false),
             effect_candidates: Default::default(),
             pending_effect_updates: Default::default(),
@@ -2161,6 +2170,10 @@ impl LayoutThread {
             &stacking_context_tree.paint_info,
             built_display_list,
         );
+        if let Some((id, offset)) = self.scroll_after_display_list.take() {
+            self.paint_api
+                .scroll_node_to_offset(self.webview_id, self.id.into(), offset, id);
+        }
 
         let (keys, instance_keys) = self
             .font_context
@@ -2185,6 +2198,26 @@ impl LayoutThread {
         }
     }
 
+    /// Request a new display list if the viewport comes close to contents that are not in the
+    /// current one. Returns whether they are already visible.
+    fn note_viewport_scroll(
+        &self,
+        stacking_context_tree: &StackingContextTree,
+        offset: LayoutVector2D,
+    ) -> bool {
+        let Some(area) = stacking_context_tree.painted_area else {
+            return false;
+        };
+        let viewport = stacking_context_tree
+            .paint_info
+            .viewport_details
+            .layout_size();
+        if area.needs_repaint(viewport, offset) {
+            self.need_new_display_list.set(true);
+        }
+        area.is_outside(viewport, offset)
+    }
+
     fn set_scroll_offset_from_script(
         &self,
         external_scroll_id: ExternalScrollId,
@@ -2205,12 +2238,22 @@ impl LayoutThread {
             )
         {
             self.remember_scroll_offset(external_scroll_id, offset);
-            self.paint_api.scroll_node_to_offset(
-                self.webview_id,
-                self.id.into(),
-                offset,
-                external_scroll_id,
-            );
+            let is_root = external_scroll_id.is_root();
+            if is_root && self.note_viewport_scroll(stacking_context_tree, offset) {
+                // Without this, there would be an empty frame before the next rendering update.
+                self.scroll_after_display_list
+                    .set(Some((external_scroll_id, offset)));
+            } else {
+                if is_root {
+                    self.scroll_after_display_list.set(None);
+                }
+                self.paint_api.scroll_node_to_offset(
+                    self.webview_id,
+                    self.id.into(),
+                    offset,
+                    external_scroll_id,
+                );
+            }
 
             if self.accessibility_active() &&
                 let Some(accessibility_tree) = self.accessibility_tree.borrow_mut().as_mut()
