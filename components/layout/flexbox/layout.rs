@@ -1185,7 +1185,9 @@ fn do_initial_flex_line_layout<'items>(
         .layout_context
         .should_parallelize_layout(job_sizes)
     {
-        lines.par_drain(..).map(construct_line).collect()
+        flex_context
+            .layout_context
+            .run_in_parallel(|| lines.par_drain(..).map(construct_line).collect())
     } else {
         lines.into_iter().map(construct_line).collect()
     }
@@ -1239,11 +1241,13 @@ impl InitialFlexLineLayout<'_> {
             .layout_context
             .should_parallelize_layout(items.iter().map(FlexItem::subtree_size))
         {
-            items
-                .into_par_iter()
-                .zip(item_used_main_sizes.into_par_iter())
-                .map(layout_item)
-                .collect()
+            flex_context.layout_context.run_in_parallel(|| {
+                items
+                    .into_par_iter()
+                    .zip(item_used_main_sizes.into_par_iter())
+                    .map(layout_item)
+                    .collect()
+            })
         } else {
             items
                 .into_iter()

@@ -1157,23 +1157,25 @@ impl<'a> TableLayout<'a> {
             .iter()
             .map(|row| row.iter().map(|item| item.subtree_size()).sum::<usize>());
         self.cells_laid_out = if layout_context.should_parallelize_layout(job_sizes) {
-            self.table
-                .slots
-                .par_iter()
-                .enumerate()
-                .map(|(row_index, row_slots)| {
-                    row_slots
-                        .par_iter()
-                        .enumerate()
-                        .map(|(column_index, slot)| {
-                            layout_table_slot(
-                                TableSlotCoordinates::new(column_index, row_index),
-                                slot,
-                            )
-                        })
-                        .collect()
-                })
-                .collect()
+            layout_context.run_in_parallel(|| {
+                self.table
+                    .slots
+                    .par_iter()
+                    .enumerate()
+                    .map(|(row_index, row_slots)| {
+                        row_slots
+                            .par_iter()
+                            .enumerate()
+                            .map(|(column_index, slot)| {
+                                layout_table_slot(
+                                    TableSlotCoordinates::new(column_index, row_index),
+                                    slot,
+                                )
+                            })
+                            .collect()
+                    })
+                    .collect()
+            })
         } else {
             self.table
                 .slots

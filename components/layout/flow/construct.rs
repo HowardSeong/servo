@@ -309,10 +309,12 @@ impl<'dom, 'style> BlockContainerBuilder<'dom, 'style> {
             .context
             .should_parallelize(self.block_level_boxes.len())
         {
-            self.block_level_boxes
-                .into_par_iter()
-                .map(|block_level_job| block_level_job.finish(context))
-                .collect()
+            let jobs = self.block_level_boxes;
+            context.run_in_parallel(|| {
+                jobs.into_par_iter()
+                    .map(|block_level_job| block_level_job.finish(context))
+                    .collect()
+            })
         } else {
             self.block_level_boxes
                 .into_iter()

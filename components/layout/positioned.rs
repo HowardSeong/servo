@@ -524,19 +524,21 @@ impl HoistedAbsolutelyPositionedBox {
             let mut new_fragments = Vec::new();
             let mut new_hoisted_boxes = Vec::new();
 
-            boxes
-                .par_iter_mut()
-                .map(|hoisted_box| {
-                    let mut new_hoisted_boxes: Vec<HoistedAbsolutelyPositionedBox> = Vec::new();
-                    let new_fragment = hoisted_box.layout(
-                        layout_context,
-                        &mut new_hoisted_boxes,
-                        absolute_containing_block,
-                        &[],
-                    );
-                    (new_fragment, new_hoisted_boxes)
-                })
-                .unzip_into_vecs(&mut new_fragments, &mut new_hoisted_boxes);
+            layout_context.run_in_parallel(|| {
+                boxes
+                    .par_iter_mut()
+                    .map(|hoisted_box| {
+                        let mut new_hoisted_boxes: Vec<HoistedAbsolutelyPositionedBox> = Vec::new();
+                        let new_fragment = hoisted_box.layout(
+                            layout_context,
+                            &mut new_hoisted_boxes,
+                            absolute_containing_block,
+                            &[],
+                        );
+                        (new_fragment, new_hoisted_boxes)
+                    })
+                    .unzip_into_vecs(&mut new_fragments, &mut new_hoisted_boxes)
+            });
 
             fragments.extend(new_fragments);
             for_nearest_containing_block_for_all_descendants

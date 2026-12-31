@@ -1022,10 +1022,13 @@ fn compute_inline_content_sizes_for_block_level_boxes(
         .iter()
         .map(|block_level_box| block_level_box.borrow().subtree_size());
     let data = if layout_context.should_parallelize_layout(job_counts) {
-        boxes
-            .par_iter()
-            .filter_map(get_box_info)
-            .collect::<Vec<_>>()
+        layout_context
+            .run_in_parallel(|| {
+                boxes
+                    .par_iter()
+                    .filter_map(get_box_info)
+                    .collect::<Vec<_>>()
+            })
             .into_iter()
             .fold(AccumulatedData::default(), accumulate)
     } else {
@@ -1224,10 +1227,12 @@ fn layout_block_level_children_maybe_in_parallel(
         .map(|block_level_box| block_level_box.borrow().subtree_size());
     let fragments = if layout_context.should_parallelize_layout(job_counts) {
         let mut layout_results = Vec::with_capacity(child_boxes.len());
-        child_boxes
-            .par_iter()
-            .map(layout)
-            .collect_into_vec(&mut layout_results);
+        layout_context.run_in_parallel(|| {
+            child_boxes
+                .par_iter()
+                .map(layout)
+                .collect_into_vec(&mut layout_results)
+        });
         layout_results.into_iter().map(place).collect()
     } else {
         // With no floats, sibling layout only needs the containing block.

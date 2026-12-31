@@ -132,18 +132,6 @@ fn fits_serial_layout_budget(node: impl TNode, remaining: &mut usize) -> bool {
     })
 }
 
-/// Without dirty descendants or box changes, damage propagation only
-/// updates the element and possibly the overflow of its ancestors.
-fn can_apply_damage_locally(element: ServoDangerousStyleElement<'_>) -> bool {
-    if element.has_dirty_descendants() {
-        return false;
-    }
-    element.borrow_data().is_some_and(|data| {
-        let damage = LayoutDamage::from(data.damage);
-        !damage.contains(LayoutDamage::Relayout) && !damage.intersects(LayoutDamage::BoxDamage)
-    })
-}
-
 /// A CSS file to style the user agent stylesheet.
 static USER_AGENT_CSS: &[u8] = include_bytes!("./stylesheets/user-agent.css");
 
@@ -1702,7 +1690,7 @@ impl LayoutThread {
             ),
             font_context: self.font_context.clone(),
             iframe_sizes: Mutex::default(),
-            allow_parallel_layout: rayon_pool.is_some(),
+            thread_pool: rayon_pool,
             image_resolver: image_resolver.clone(),
             painter_id: self.webview_id.into(),
             parallelism_job_count_minimum: pref!(layout_parallelism_job_count_minimum) as usize,
@@ -1765,30 +1753,14 @@ impl LayoutThread {
             let mut box_tree = self.box_tree.borrow_mut();
             let mut layout_roots = Vec::new();
             let damage = {
-                // Check the actual root after sibling invalidation. Keep box
-                // construction and full layout on the configured pool.
-                let damage_pool = rayon_pool.filter(|_| {
-                    device_has_changed ||
-                        box_tree.is_none() ||
-                        !dirty_root.as_element().is_some_and(can_apply_damage_locally)
-                });
-                let box_tree = &mut *box_tree;
-                let mut compute_damage_and_build_box_tree = || {
-                    compute_damage_and_rebuild_box_tree(
-                        box_tree,
-                        &layout_context,
-                        dirty_root.layout_node(),
-                        root_node,
-                        damage_from_environment,
-                        &mut layout_roots,
-                    )
-                };
-
-                if let Some(pool) = damage_pool {
-                    pool.install(compute_damage_and_build_box_tree)
-                } else {
-                    compute_damage_and_build_box_tree()
-                }
+                compute_damage_and_rebuild_box_tree(
+                    &mut box_tree,
+                    &layout_context,
+                    dirty_root.layout_node(),
+                    root_node,
+                    damage_from_environment,
+                    &mut layout_roots,
+                )
             };
 
             if damage.contains(LayoutDamage::RebuildStackingContextTree) {
@@ -1852,17 +1824,12 @@ impl LayoutThread {
 
             let box_tree = &*box_tree;
             let viewport_size = self.stylist.device().au_viewport_size();
-            let run_layout = || {
+            let fragment_tree = Rc::new(
                 box_tree
                     .as_ref()
                     .unwrap()
-                    .layout(recalc_style_traversal.context(), viewport_size)
-            };
-            let fragment_tree = Rc::new(if let Some(pool) = rayon_pool {
-                pool.install(run_layout)
-            } else {
-                run_layout()
-            });
+                    .layout(recalc_style_traversal.context(), viewport_size),
+            );
 
             *self.fragment_tree.borrow_mut() = Some(fragment_tree);
 

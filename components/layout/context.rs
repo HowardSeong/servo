@@ -52,8 +52,8 @@ pub(crate) struct LayoutContext<'a> {
     /// The [`PainterId`] that identifies which `RenderingContext` that this layout targets.
     pub painter_id: PainterId,
 
-    /// Whether or not parallel layout should be allowed for this layout.
-    pub allow_parallel_layout: bool,
+    /// The workers to use for parallel layout, or `None` if this layout must be serial.
+    pub thread_pool: Option<&'a rayon::ThreadPool>,
 
     /// The minimum number of jobs that need to be larger than
     /// [`Self::parallelism_job_size_minimum`] in order to enable parallelism.
@@ -69,14 +69,24 @@ pub(crate) struct LayoutContext<'a> {
 
 impl LayoutContext<'_> {
     pub(crate) fn should_parallelize(&self, number_of_jobs: usize) -> bool {
-        self.allow_parallel_layout && number_of_jobs >= self.parallelism_job_count_minimum
+        self.thread_pool.is_some() && number_of_jobs >= self.parallelism_job_count_minimum
     }
 
     pub(crate) fn should_parallelize_layout(&self, jobs: impl Iterator<Item = usize>) -> bool {
-        self.allow_parallel_layout &&
+        self.thread_pool.is_some() &&
             jobs.filter(|job| *job >= self.parallelism_job_size_minimum)
                 .count() >=
                 self.parallelism_job_count_minimum
+    }
+
+    /// Run a parallel iterator on the layout workers. Layout starts on the script thread and
+    /// only moves to a worker here, so that a reflow with nothing to split does not wait for
+    /// one to wake up. Nested calls run directly on the current worker.
+    pub(crate) fn run_in_parallel<R: Send>(&self, operation: impl FnOnce() -> R + Send) -> R {
+        match self.thread_pool {
+            Some(pool) => pool.install(operation),
+            None => operation(),
+        }
     }
 }
 
