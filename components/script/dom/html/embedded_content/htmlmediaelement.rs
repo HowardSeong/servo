@@ -209,6 +209,10 @@ pub(crate) struct HTMLMediaElement {
     autoplaying: Cell<bool>,
     /// <https://html.spec.whatwg.org/multipage/#delaying-the-load-event-flag>
     delaying_the_load_event_flag: DomRefCell<Option<LoadBlocker>>,
+    /// The resource that is only going to be fetched once it is needed, because of the preload
+    /// attribute.
+    #[no_trace]
+    deferred_url: DomRefCell<Option<ServoUrl>>,
     /// <https://html.spec.whatwg.org/multipage/#list-of-pending-play-promises>
     pending_play_promises: DomRefCell<Vec<TracedPromise>>,
     /// Play promises which are soon to be fulfilled by a queued task.
@@ -426,6 +430,7 @@ impl HTMLMediaElement {
             // FIXME(nox): Why is this initialised to true?
             autoplaying: Cell::new(true),
             delaying_the_load_event_flag: Default::default(),
+            deferred_url: Default::default(),
             pending_play_promises: Default::default(),
             in_flight_play_promises_queue: Default::default(),
             player: Default::default(),
@@ -927,6 +932,8 @@ impl HTMLMediaElement {
 
         // Step 5. Set the media element's can autoplay flag to false.
         self.autoplaying.set(false);
+
+        self.fetch_deferred_resource_if_needed(cx);
 
         self.update_media_state();
     }
@@ -1633,12 +1640,76 @@ impl HTMLMediaElement {
         // TODO: Feature policy: https://html.spec.whatwg.org/iframe-embed-object.html#allowed-to-use
     }
 
+    /// Whether the resource should not be fetched until it is needed for playback.
+    fn should_defer_fetch(&self) -> bool {
+        self.Preload() == "none" && self.Paused() && !self.Autoplay()
+    }
+
+    /// Step 5.remote.1 of <https://html.spec.whatwg.org/multipage/#concept-media-load-resource>
+    fn defer_fetch(&self, url: ServoUrl) {
+        *self.deferred_url.borrow_mut() = Some(url);
+
+        // Step 5.remote.1.1. Set the networkState to NETWORK_IDLE.
+        self.network_state.set(NetworkState::Idle);
+
+        // Step 5.remote.1.2. Queue a media element task given the media element to fire
+        // an event named suspend at the element.
+        self.queue_media_element_task_to_fire_event(atom!("suspend"));
+
+        // Step 5.remote.1.3. Queue a media element task given the media element to set
+        // the element's delaying-the-load-event flag to false. This stops delaying the
+        // load event.
+        let this = Trusted::new(self);
+        let generation_id = self.generation_id.get();
+
+        self.owner_global()
+            .task_manager()
+            .media_element_task_source()
+            .queue(task!(queue_delay_load_event: move |cx| {
+                let this = this.root();
+                // The resource might be needed by now.
+                if generation_id != this.generation_id.get() || this.deferred_url.borrow().is_none() {
+                    return;
+                }
+
+                this.delay_load_event(cx, false);
+            }));
+    }
+
+    /// Steps 5.remote.1.5-5.remote.1.7 of
+    /// <https://html.spec.whatwg.org/multipage/#concept-media-load-resource>
+    fn fetch_deferred_resource_if_needed(&self, cx: &mut JSContext) {
+        if self.deferred_url.borrow().is_none() || self.should_defer_fetch() {
+            return;
+        }
+        let Some(url) = self.deferred_url.borrow_mut().take() else {
+            return;
+        };
+        self.delay_load_event(cx, true);
+        self.network_state.set(NetworkState::Loading);
+        self.resource_fetch_algorithm(cx, Resource::Url(url));
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#concept-media-load-resource>
     fn resource_fetch_algorithm(&self, cx: &JSContext, resource: Resource) {
         // A backend without a decoder never emits metadata or playback
         // errors. Finish source selection instead of blocking window.load.
         if !ServoMedia::get().supports_media_playback() {
             self.resource_selection_algorithm_failure_steps(cx);
+            return;
+        }
+
+        // Step 5.remote.1. Optionally, run the following substeps. This is the expected
+        // behavior if the user agent intends to not attempt to fetch the resource until the
+        // user requests it explicitly (e.g. as a way to implement the preload attribute's
+        // none keyword).
+        //
+        // This does not even need a player yet, which is expensive to create.
+        if let Resource::Url(url) = &resource &&
+            url.scheme() != "blob" &&
+            self.should_defer_fetch()
+        {
+            self.defer_fetch(url.clone());
             return;
         }
 
@@ -1685,47 +1756,6 @@ impl HTMLMediaElement {
                         }));
                     return;
                 }
-                // Step 5.remote.1. Optionally, run the following substeps. This is the expected
-                // behavior if the user agent intends to not attempt to fetch the resource until the
-                // user requests it explicitly (e.g. as a way to implement the preload attribute's
-                // none keyword).
-                if self.Preload() == "none" && !self.autoplaying.get() {
-                    // Step 5.remote.1.1. Set the networkState to NETWORK_IDLE.
-                    self.network_state.set(NetworkState::Idle);
-
-                    // Step 5.remote.1.2. Queue a media element task given the media element to fire
-                    // an event named suspend at the element.
-                    self.queue_media_element_task_to_fire_event(atom!("suspend"));
-
-                    // Step 5.remote.1.3. Queue a media element task given the media element to set
-                    // the element's delaying-the-load-event flag to false. This stops delaying the
-                    // load event.
-                    let this = Trusted::new(self);
-                    let generation_id = self.generation_id.get();
-
-                    self.owner_global()
-                        .task_manager()
-                        .media_element_task_source()
-                        .queue(task!(queue_delay_load_event: move |cx| {
-                            let this = this.root();
-                            if generation_id != this.generation_id.get() {
-                                return;
-                            }
-
-                            this.delay_load_event(cx, false);
-                        }));
-
-                    // TODO Steps 5.remote.1.4. Wait for the task to be run.
-                    // FIXME(nox): Somehow we should wait for the task from previous
-                    // step to be ran before continuing.
-
-                    // TODO Steps 5.remote.1.5-5.remote.1.7.
-                    // FIXME(nox): Wait for an implementation-defined event and
-                    // then continue with the normal set of steps instead of just
-                    // returning.
-                    return;
-                }
-
                 *self.resource_url.borrow_mut() = Some(url);
 
                 // Steps 5.remote.2-5.remote.8
@@ -1873,6 +1903,7 @@ impl HTMLMediaElement {
         self.load_state.set(LoadState::NotLoaded);
         *self.source_children_pointer.borrow_mut() = None;
         self.current_source_child.set(None);
+        self.deferred_url.borrow_mut().take();
 
         // Step 3. Let pending tasks be a list of all tasks from the media element's media element
         // event task source in one of the task queues.
@@ -4040,7 +4071,9 @@ impl VirtualMethods for HTMLMediaElement {
             },
             local_name!("autoplay") | local_name!("loop") => {
                 self.update_keep_alive();
+                self.fetch_deferred_resource_if_needed(cx);
             },
+            local_name!("preload") => self.fetch_deferred_resource_if_needed(cx),
             local_name!("controls") => {
                 if mutation.new_value(attr).is_some() {
                     self.render_controls(cx);
