@@ -57,6 +57,9 @@ impl ServoHttpConnector {
         let mut inner = HyperHttpConnector::new();
         inner.enforce_http(false);
         inner.set_happy_eyeballs_timeout(None);
+        // Requests are small. Without this the system holds them back until the server has
+        // acknowledged earlier ones, such as the end of the TLS handshake.
+        inner.set_nodelay(true);
         inner.set_connect_timeout(Some(Duration::from_secs(pref!(network_connection_timeout))));
         ServoHttpConnector { inner }
     }

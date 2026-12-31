@@ -340,6 +340,8 @@ pub(crate) async fn start_websocket(
     let connection = async {
         let try_socket = TcpStream::connect((&*domain.to_string(), port)).await;
         let socket = try_socket.map_err(Error::Io)?;
+        // Send small messages at once.
+        let _ = socket.set_nodelay(true);
         let connector = TlsConnector::from(Arc::new(tls_config));
 
         // TODO(pylbrecht): move request conversion to a separate function
