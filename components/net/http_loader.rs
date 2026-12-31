@@ -989,7 +989,7 @@ async fn obtain_response(
         .set_attribute(ResourceAttribute::RequestStart);
 
     let client_future = client
-        .request(request)
+        .send(request)
         .and_then(move |res| {
             // TODO(#21271) response_start: immediately after receiving first byte of response
             #[cfg(feature = "devtools")]

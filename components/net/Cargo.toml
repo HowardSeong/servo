@@ -115,3 +115,8 @@ workspace = true
 [[test]]
 name = "main"
 path = "tests/main.rs"
+
+# This replaces the host table and preferences, which the other tests use too.
+[[test]]
+name = "shared_connections"
+path = "tests/shared_connections.rs"

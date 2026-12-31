@@ -130,11 +130,14 @@ fn create_http_state(
         cors_cache: RwLock::new(net::fetch::cors_cache::CorsCache::default()),
         history_states: RwLock::new(FxHashMap::default()),
         http_cache: net::http_cache::HttpCache::new(assignment),
-        client: create_http_client(create_tls_config(
-            net::connector::CACertificates::Default,
-            false, /* ignore_certificate_errors */
-            override_manager.clone(),
-        )),
+        client: create_http_client(
+            create_tls_config(
+                net::connector::CACertificates::Default,
+                false, /* ignore_certificate_errors */
+                override_manager.clone(),
+            ),
+            Some(override_manager.clone()),
+        ),
         override_manager,
         embedder_proxy: fc.unwrap_or_else(|| create_generic_embedder_proxy()),
     }

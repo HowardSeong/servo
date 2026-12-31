@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::collections::hash_map::HashMap;
 use std::convert::TryFrom;
 use std::error::Error;
+use std::net::IpAddr;
 use std::ops::Deref;
 use std::sync::{Arc, LazyLock};
 use std::thread::JoinHandle;
@@ -14,12 +15,14 @@ use std::{fmt, io};
 
 use futures::task::{Context, Poll};
 use futures::{Future, TryFutureExt};
-use http::uri::{Authority, Uri as Destination};
+use http::uri::{Authority, Scheme, Uri as Destination};
+use http::{Method, Request, Response, StatusCode};
 use http_body_util::combinators::BoxBody;
-use hyper::body::Bytes;
+use http_body_util::{BodyExt, Empty};
+use hyper::body::{Body, Bytes, Incoming};
 use hyper::rt::Executor;
 use hyper_rustls::{HttpsConnector as HyperRustlsHttpsConnector, MaybeHttpsStream};
-use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::{Client, ConnectionOrigin, Error as ClientError};
 use hyper_util::client::legacy::connect::proxy::Tunnel;
 use hyper_util::client::legacy::connect::{
     Connected, Connection, HttpConnector as HyperHttpConnector,
@@ -29,8 +32,9 @@ use log::warn;
 use net_traits::ConnectionTimingInfo;
 use parking_lot::Mutex;
 use rustls::client::danger::ServerCertVerifier;
-use rustls::client::{ClientConnection, EchStatus};
+use rustls::client::{ClientConnection, EchStatus, verify_server_name};
 use rustls::crypto::CryptoProvider;
+use rustls::server::ParsedCertificate;
 use rustls::{CipherSuite, ClientConfig, NamedGroup, ProtocolVersion};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use servo_base::cross_process_instant::CrossProcessInstant;
@@ -121,6 +125,12 @@ const RECENT_CONNECTION: Duration = Duration::from_secs(60);
 /// The maximum number of connections that are opened ahead of time at once.
 const MAXIMUM_PRECONNECTIONS: usize = 16;
 
+/// The number of HTTP/2 servers to remember.
+const MAXIMUM_HTTP2_SERVERS: usize = 32;
+
+/// How long to use the connection of another origin before looking up the address again.
+const SHARED_CONNECTION_LIFETIME: Duration = Duration::from_secs(60);
+
 /// Scheme, host and port.
 type ServerKey = (String, String);
 
@@ -135,6 +145,24 @@ struct Connections {
     preconnections: HashMap<ServerKey, Preconnection>,
     /// When requests have last connected to a server.
     recent: HashMap<ServerKey, Instant>,
+    /// The servers that use HTTP/2, the most recently connected one last.
+    http2_servers: Vec<Http2Server>,
+    /// Which connections can be used for the requests to an origin.
+    shared: HashMap<ServerKey, SharedConnection>,
+}
+
+/// A server whose connection might also be used for other origins.
+#[derive(Clone)]
+struct Http2Server {
+    origin: ConnectionOrigin,
+    address: IpAddr,
+    certificate: CertificateDer<'static>,
+}
+
+struct SharedConnection {
+    /// The origin whose connection to use, or `None` if the origin needs its own.
+    origin: Option<ConnectionOrigin>,
+    expiry: Instant,
 }
 
 fn server_key(destination: &Destination) -> Option<ServerKey> {
@@ -338,6 +366,23 @@ where
     }
 }
 
+impl InstrumentedStream<TokioIo<TcpStream>> {
+    fn http2_server(&self, origin: ConnectionOrigin) -> Option<Http2Server> {
+        let MaybeHttpsStream::Https(stream) = &self.inner else {
+            return None;
+        };
+        let (tcp, tls) = stream.inner().get_ref();
+        if tls.alpn_protocol() != Some(ALPN_H2.as_bytes()) {
+            return None;
+        }
+        Some(Http2Server {
+            origin,
+            address: tcp.inner().inner().peer_addr().ok()?.ip(),
+            certificate: tls.peer_certificates()?.first()?.clone().into_owned(),
+        })
+    }
+}
+
 impl<T> Connection for InstrumentedStream<T>
 where
     T: Connection + hyper::rt::Read + hyper::rt::Write + Unpin,
@@ -440,7 +485,13 @@ where
             connections.preconnections.get_mut(&key)?.stream.take()
         });
         let connector = self.inner.clone();
-        Box::pin(async move {
+        let connections = self.connections.clone();
+        let origin = dst
+            .scheme()
+            .cloned()
+            .zip(dst.authority().cloned())
+            .map(|(scheme, authority)| ConnectionOrigin(scheme, authority));
+        let connecting = async move {
             if let Some(preconnection) = preconnection {
                 let start = CrossProcessInstant::now();
                 if let Ok(mut stream) = preconnection.await {
@@ -450,6 +501,20 @@ where
                 }
             }
             connect(connector, dst).await
+        };
+        Box::pin(async move {
+            let stream = connecting.await?;
+            if let Some(server) = origin.and_then(|origin| stream.http2_server(origin)) {
+                let mut connections = connections.lock();
+                connections
+                    .http2_servers
+                    .retain(|other| other.origin != server.origin);
+                if connections.http2_servers.len() >= MAXIMUM_HTTP2_SERVERS {
+                    connections.http2_servers.remove(0);
+                }
+                connections.http2_servers.push(server);
+            }
+            Ok(stream)
         })
     }
 }
@@ -483,6 +548,11 @@ impl CertificateErrorOverrideManager {
     /// validation errors.
     pub fn add_override(&self, certificate: &CertificateDer<'static>) {
         self.0.lock().overrides.push(certificate.clone());
+    }
+
+    /// Whether a certificate is only accepted because of an override.
+    fn is_overridden(&self, certificate: &CertificateDer<'_>) -> bool {
+        self.0.lock().overrides.contains(certificate)
     }
 
     /// Given the a string representation of a sever host name, remove information about
@@ -833,20 +903,150 @@ type HyperClient = Client<InstrumentedConnector<ProxyConnector>, BoxedBody>;
 pub struct ServoClient {
     client: HyperClient,
     connector: InstrumentedConnector<ProxyConnector>,
+    proxy_matcher: Arc<hyper_util::client::proxy::matcher::Matcher>,
+    /// The overrides of the certificate verifier, or `None` when certificates are not verified.
+    override_manager: Option<CertificateErrorOverrideManager>,
+}
+
+/// Whether a certificate that was verified for one server is also valid for another host.
+fn certificate_covers_host(certificate: &CertificateDer<'_>, host: &str) -> bool {
+    let Ok(name) = ServerName::try_from(host) else {
+        return false;
+    };
+    matches!(name, ServerName::DnsName(_)) &&
+        ParsedCertificate::try_from(certificate)
+            .is_ok_and(|certificate| verify_server_name(&certificate, &name).is_ok())
 }
 
 impl ServoClient {
     /// Connect to the server of a URL ahead of time.
-    pub(crate) fn preconnect(&self, url: &ServoUrl) {
+    pub fn preconnect(&self, url: &ServoUrl) {
         if !matches!(url.scheme(), "http" | "https") {
             return;
         }
         // This has to be the same as what the client passes for requests.
         let origin = url.origin();
         let origin = origin.ascii_serialization();
-        if let Ok(destination) = format!("{origin}/").parse() {
-            self.connector.preconnect(destination);
+        let Ok(destination) = format!("{origin}/").parse::<Destination>() else {
+            return;
+        };
+        let client = self.clone();
+        spawn_task(async move {
+            if client.shared_connection(&destination).await.is_none() {
+                client.connector.preconnect(destination);
+            }
+        });
+    }
+
+    /// Send a request, over the connection to another origin if possible.
+    pub async fn send(
+        &self,
+        mut request: Request<BoxedBody>,
+    ) -> Result<Response<Incoming>, ClientError> {
+        // Servers can refuse requests for other origins, so it has to be possible to repeat them.
+        if !matches!(*request.method(), Method::GET | Method::HEAD) ||
+            !request.body().is_end_stream()
+        {
+            return self.client.request(request).await;
         }
+        let Some(origin) = self.shared_connection(request.uri()).await else {
+            return self.client.request(request).await;
+        };
+
+        let mut repeated = Request::new(Empty::new().map_err(|never| match never {}).boxed());
+        *repeated.method_mut() = request.method().clone();
+        *repeated.uri_mut() = request.uri().clone();
+        *repeated.version_mut() = request.version();
+        *repeated.headers_mut() = request.headers().clone();
+
+        request.extensions_mut().insert(origin);
+        let response = self.client.request(request).await?;
+        if response.status() != StatusCode::MISDIRECTED_REQUEST {
+            return Ok(response);
+        }
+        if let Some(key) = server_key(repeated.uri()) {
+            self.connector.connections.lock().shared.insert(
+                key,
+                SharedConnection {
+                    origin: None,
+                    expiry: Instant::now() + SHARED_CONNECTION_LIFETIME,
+                },
+            );
+        }
+        self.client.request(repeated).await
+    }
+
+    /// Find another origin whose HTTP/2 connection can be used for a destination. The certificate
+    /// of its server has to be valid for the destination too, and both need the same address.
+    ///
+    /// <https://www.rfc-editor.org/rfc/rfc9113.html#section-9.1.1>
+    async fn shared_connection(&self, destination: &Destination) -> Option<ConnectionOrigin> {
+        let override_manager = self.override_manager.as_ref()?;
+        if destination.scheme() != Some(&Scheme::HTTPS) {
+            return None;
+        }
+        let key = server_key(destination)?;
+        let host = destination.host()?;
+        let port = destination.port_u16().unwrap_or(443);
+        let servers: Vec<_> = {
+            let connections = self.connector.connections.lock();
+            if let Some(shared) = connections.shared.get(&key) &&
+                shared.expiry > Instant::now()
+            {
+                return shared.origin.clone();
+            }
+            // The origin already has its own connection.
+            if connections
+                .recent
+                .get(&key)
+                .is_some_and(|time| time.elapsed() < RECENT_CONNECTION)
+            {
+                return None;
+            }
+            connections
+                .http2_servers
+                .iter()
+                .rev()
+                .filter(|server| server.origin.1.port_u16().unwrap_or(443) == port)
+                .cloned()
+                .collect()
+        };
+        let servers: Vec<_> = servers
+            .into_iter()
+            .filter(|server| {
+                certificate_covers_host(&server.certificate, host) &&
+                    !override_manager.is_overridden(&server.certificate)
+            })
+            .collect();
+        if servers.is_empty() || self.proxy_matcher.intercept(destination).is_some() {
+            return None;
+        }
+
+        let addresses: Vec<_> = tokio::net::lookup_host((&*replace_host(host), port))
+            .await
+            .ok()?
+            .map(|address| address.ip())
+            .collect();
+        let origin = servers
+            .into_iter()
+            .find(|server| addresses.contains(&server.address))
+            .map(|server| server.origin);
+
+        let now = Instant::now();
+        let mut connections = self.connector.connections.lock();
+        connections.shared.retain(|_, shared| shared.expiry > now);
+        // A server may have refused the origin in the meantime.
+        if let Some(shared) = connections.shared.get(&key) {
+            return shared.origin.clone();
+        }
+        connections.shared.insert(
+            key,
+            SharedConnection {
+                origin: origin.clone(),
+                expiry: now + SHARED_CONNECTION_LIFETIME,
+            },
+        );
+        origin
     }
 }
 
@@ -858,13 +1058,20 @@ impl Deref for ServoClient {
     }
 }
 
-pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
+/// Create a client for a [`TlsConfig`] that uses the given overrides. These are `None` if it
+/// ignores certificate errors.
+pub fn create_http_client(
+    tls_config: TlsConfig,
+    override_manager: Option<CertificateErrorOverrideManager>,
+) -> ServoClient {
+    let proxy_connector = ProxyConnector::new();
+    let proxy_matcher = proxy_connector.matcher.clone();
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls_config)
         .https_or_http()
         .enable_http1()
         .enable_http2()
-        .wrap_connector(ProxyConnector::new());
+        .wrap_connector(proxy_connector);
 
     let connector = InstrumentedConnector::from(connector);
     let client = Client::builder(TokioExecutor {})
@@ -881,5 +1088,10 @@ pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
         // without bound.
         .pool_max_idle_per_host(6)
         .build(connector.clone());
-    ServoClient { client, connector }
+    ServoClient {
+        client,
+        connector,
+        proxy_matcher,
+        override_manager,
+    }
 }
