@@ -8,7 +8,7 @@
 
 use std::cell::Cell;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cssparser::ToCss;
 use embedder_traits::{AnimationState as AnimationsPresentState, UntrustedNodeAddress};
@@ -17,7 +17,7 @@ use layout_api::AnimatingImages;
 use libc::c_void;
 use paint_api::{ImageUpdate, SerializableImageData};
 use parking_lot::RwLock;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::domstring::TracedDOMString;
@@ -45,11 +45,17 @@ use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::trace::NoTrace;
+use crate::dom::document::Document;
 use crate::dom::event::Event;
+use crate::dom::html::htmlbodyelement::HTMLBodyElement;
+use crate::dom::html::htmlhtmlelement::HTMLHtmlElement;
 use crate::dom::node::{Node, NodeDamage, NodeTraits, from_untrusted_node_address};
 use crate::dom::transitionevent::TransitionEvent;
 use crate::dom::window::Window;
 use crate::event_loop::script_thread::with_script_thread;
+
+/// How often to check whether images outside of the viewport came close to it.
+const DISTANT_IMAGE_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The set of animations for a document.
 #[derive(Default, JSTraceable, MallocSizeOf)]
@@ -86,6 +92,13 @@ pub(crate) struct AnimationManager {
     /// The [`TimerId`] of the currently scheduled animated image update callback.
     #[no_trace]
     image_callback_timer_id: Cell<Option<TimerId>>,
+
+    /// The time at which the next frame of an animated image near the viewport is due.
+    next_image_frame_time: Cell<Option<Instant>>,
+
+    /// The nodes with animated images that are too far from the viewport to be updated.
+    #[no_trace]
+    distant_image_nodes: DomRefCell<Vec<OpaqueNode>>,
 }
 
 impl AnimationManager {
@@ -99,6 +112,8 @@ impl AnimationManager {
             pending_events: Default::default(),
             timeline_value_at_last_dirty: Cell::new(0.0),
             image_callback_timer_id: Default::default(),
+            next_image_frame_time: Default::default(),
+            distant_image_nodes: Default::default(),
         }
     }
 
@@ -417,13 +432,14 @@ impl AnimationManager {
             return;
         }
 
+        let near_nodes = self.image_nodes_near_viewport(window);
         let mut animating_images = self.animating_images.write();
 
         // Going back in a streamed animation is expensive, so when several nodes show the same one,
         // only one of them decides about its frame.
         let mut streamed_image_nodes: FxHashMap<_, OpaqueNode> = FxHashMap::default();
         for (node, state) in &animating_images.node_to_state_map {
-            if state.image.streamed_animation.is_some() {
+            if state.image.streamed_animation.is_some() && near_nodes.contains(node) {
                 streamed_image_nodes
                     .entry(state.image_key())
                     .and_modify(|chosen| {
@@ -439,7 +455,10 @@ impl AnimationManager {
             .node_to_state_map
             .iter_mut()
             .filter_map(|(node, state)| {
-                if !state.update_frame_for_animation_timeline_value(now) {
+                // An animation that is not updated for a while catches up later.
+                if !near_nodes.contains(node) ||
+                    !state.update_frame_for_animation_timeline_value(now)
+                {
                     return None;
                 }
 
@@ -497,34 +516,131 @@ impl AnimationManager {
         }
     }
 
+    /// Whether the image of this node might be visible now or after scrolling a bit. This only looks
+    /// at the most recent layout.
+    fn is_image_node_near_viewport(&self, window: &Window, opaque_node: OpaqueNode) -> bool {
+        let rooted_nodes = self.rooted_image_nodes.borrow();
+        let Some(node) = rooted_nodes.get(&NoTrace(opaque_node)) else {
+            return true;
+        };
+        // The backgrounds of these elements can cover the entire canvas.
+        if node.is::<HTMLHtmlElement>() || node.is::<HTMLBodyElement>() {
+            return true;
+        }
+        let Some(rect) = node.border_box_without_reflow() else {
+            return true;
+        };
+        let viewport = window.viewport_details().size;
+        let (width, height) = (viewport.width, viewport.height);
+        rect.max_x().to_f32_px() >= -width &&
+            rect.min_x().to_f32_px() <= 2. * width &&
+            rect.max_y().to_f32_px() >= -height &&
+            rect.min_y().to_f32_px() <= 2. * height
+    }
+
+    /// The nodes with animated images that have to be kept up to date.
+    fn image_nodes_near_viewport(&self, window: &Window) -> FxHashSet<OpaqueNode> {
+        let nodes: Vec<_> = self
+            .animating_images
+            .read()
+            .node_to_state_map
+            .keys()
+            .copied()
+            .collect();
+        nodes
+            .into_iter()
+            .filter(|node| self.is_image_node_near_viewport(window, *node))
+            .collect()
+    }
+
     fn maybe_schedule_image_animation_update(&self, window: &Window, now: f64) {
+        let near_nodes = self.image_nodes_near_viewport(window);
+        let mut next_frame: Option<Duration> = None;
+        let mut distant_nodes = self.distant_image_nodes.borrow_mut();
+        distant_nodes.clear();
+        for (node, state) in &self.animating_images.read().node_to_state_map {
+            let Some(duration) = state.duration_to_next_frame(now) else {
+                continue;
+            };
+            if near_nodes.contains(node) {
+                next_frame = Some(next_frame.map_or(duration, |other| other.min(duration)));
+            } else {
+                distant_nodes.push(*node);
+            }
+        }
+        drop(distant_nodes);
+
+        self.next_image_frame_time
+            .set(next_frame.map(|duration| Instant::now() + duration));
+        self.schedule_image_timer(window);
+    }
+
+    fn schedule_image_timer(&self, window: &Window) {
         with_script_thread(|script_thread| {
             if let Some(current_timer_id) = self.image_callback_timer_id.take() {
-                self.image_callback_timer_id.set(None);
                 script_thread.cancel_timer(current_timer_id);
             }
 
-            if let Some(duration) = self.duration_to_next_image_animation_frame(now) {
-                let trusted_window = Trusted::new(window);
-                let timer_id = script_thread.schedule_timer(timers::TimerEventRequest {
-                    callback: Box::new(move || {
-                        let window = trusted_window.root();
-                        window.Document().set_has_pending_animated_image_update();
-                    }),
-                    duration,
-                });
-                self.image_callback_timer_id.set(Some(timer_id));
-            }
+            let until_next_frame = self
+                .next_image_frame_time
+                .get()
+                .map(|time| time.saturating_duration_since(Instant::now()));
+            let until_next_check = (!self.distant_image_nodes.borrow().is_empty())
+                .then_some(DISTANT_IMAGE_CHECK_INTERVAL);
+            let Some(duration) = until_next_frame.into_iter().chain(until_next_check).min() else {
+                return;
+            };
+
+            let trusted_window = Trusted::new(window);
+            let timer_id = script_thread.schedule_timer(timers::TimerEventRequest {
+                callback: Box::new(move || {
+                    let window = trusted_window.root();
+                    let document = window.Document();
+                    document
+                        .animation_manager()
+                        .handle_image_timer(&window, &document);
+                }),
+                duration,
+            });
+            self.image_callback_timer_id.set(Some(timer_id));
         })
     }
 
-    fn duration_to_next_image_animation_frame(&self, now: f64) -> Option<Duration> {
-        self.animating_images
-            .read()
-            .node_to_state_map
-            .values()
-            .filter_map(|state| state.duration_to_next_frame(now))
-            .min()
+    fn handle_image_timer(&self, window: &Window, document: &Document) {
+        self.image_callback_timer_id.set(None);
+        let frame_is_due = self
+            .next_image_frame_time
+            .get()
+            .is_some_and(|time| time <= Instant::now());
+        if frame_is_due || !document.is_fully_active() {
+            // The next timer is scheduled after the update.
+            document.set_has_pending_animated_image_update();
+            return;
+        }
+
+        // Timers cannot be scheduled while they are dispatched.
+        let trusted_window = Trusted::new(window);
+        window
+            .as_global_scope()
+            .task_manager()
+            .dom_manipulation_task_source()
+            .queue(task!(check_distant_images: move |_cx| {
+                let window = trusted_window.root();
+                window.Document().animation_manager().check_distant_images(&window);
+            }));
+    }
+
+    fn check_distant_images(&self, window: &Window) {
+        if self
+            .distant_image_nodes
+            .borrow()
+            .iter()
+            .any(|node| self.is_image_node_near_viewport(window, *node))
+        {
+            window.Document().set_has_pending_animated_image_update();
+        } else if self.image_callback_timer_id.get().is_none() {
+            self.schedule_image_timer(window);
+        }
     }
 
     fn update_running_animations_presence(&self, window: &Window, new_value: bool) {
