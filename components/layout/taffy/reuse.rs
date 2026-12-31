@@ -12,7 +12,6 @@
 use app_units::Au;
 use malloc_size_of_derive::MallocSizeOf;
 use servo_arc::Arc as ServoArc;
-use style::Zero;
 use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
 use style::values::generics::grid::{

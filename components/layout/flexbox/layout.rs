@@ -1180,7 +1180,7 @@ fn do_initial_flex_line_layout<'items>(
 
     let job_sizes = lines
         .iter()
-        .map(|line| line.iter().map(FlexItem::subtree_size).sum());
+        .map(|line| line.iter().map(|item| item.job_size(flex_context)).sum());
     if flex_context
         .layout_context
         .should_parallelize_layout(job_sizes)
@@ -1230,6 +1230,10 @@ impl InitialFlexLineLayout<'_> {
             let used_cross_size = line_cross_size_before_layout.and_then(|line_cross_size| {
                 item.used_cross_size_before_layout(flex_context, used_main_size, line_cross_size)
             });
+            item.box_
+                .independent_formatting_context
+                .base
+                .set_last_containing_inline_size(flex_context.containing_block.inline_size());
             let layout_result = item.layout(used_main_size, flex_context, used_cross_size);
             FlexLineItem {
                 item,
@@ -1239,7 +1243,7 @@ impl InitialFlexLineLayout<'_> {
         };
         let items: Vec<_> = if flex_context
             .layout_context
-            .should_parallelize_layout(items.iter().map(FlexItem::subtree_size))
+            .should_parallelize_layout(items.iter().map(|item| item.job_size(flex_context)))
         {
             flex_context.layout_context.run_in_parallel(|| {
                 items
@@ -2081,8 +2085,11 @@ impl FlexItem<'_> {
         }
     }
 
-    fn subtree_size(&self) -> usize {
-        self.box_.independent_formatting_context.subtree_size()
+    fn job_size(&self, flex_context: &FlexContext) -> usize {
+        self.box_
+            .independent_formatting_context
+            .base
+            .layout_job_size(flex_context.containing_block.inline_size())
     }
 
     /// Return the cross-start, cross-end, main-start, and main-end margins, with `auto` values resolved.

@@ -1018,9 +1018,11 @@ fn compute_inline_content_sizes_for_block_level_boxes(
             data
         };
 
-    let job_counts = boxes
-        .iter()
-        .map(|block_level_box| block_level_box.borrow().subtree_size());
+    let job_counts = boxes.iter().map(|block_level_box| {
+        block_level_box
+            .borrow()
+            .with_base(LayoutBoxBase::inline_content_size_job_size)
+    });
     let data = if layout_context.should_parallelize_layout(job_counts) {
         layout_context
             .run_in_parallel(|| {
@@ -1195,9 +1197,12 @@ fn layout_block_level_children_maybe_in_parallel(
     ignore_block_margins_for_stretch: LogicalSides1D<bool>,
 ) -> FragmentChildren {
     let containing_block = placement_state.containing_block;
+    let inline_size = containing_block.inline_size();
     let layout = |child_box: &ArcRefCell<BlockLevelBox>| {
         let mut child_positioning_context = PositioningContext::default();
-        let fragment = child_box.borrow().layout(
+        let child_box = child_box.borrow();
+        child_box.with_base(|base| base.set_last_containing_inline_size(inline_size));
+        let fragment = child_box.layout(
             layout_context,
             &mut child_positioning_context,
             containing_block,
@@ -1222,9 +1227,11 @@ fn layout_block_level_children_maybe_in_parallel(
         fragment
     };
 
-    let job_counts = child_boxes
-        .iter()
-        .map(|block_level_box| block_level_box.borrow().subtree_size());
+    let job_counts = child_boxes.iter().map(|block_level_box| {
+        block_level_box
+            .borrow()
+            .with_base(|base| base.layout_job_size(inline_size))
+    });
     let fragments = if layout_context.should_parallelize_layout(job_counts) {
         let mut layout_results = Vec::with_capacity(child_boxes.len());
         layout_context.run_in_parallel(|| {

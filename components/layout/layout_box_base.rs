@@ -4,7 +4,7 @@
 
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
 use app_units::Au;
 use atomic_refcell::{AtomicRef, AtomicRefCell};
@@ -58,7 +58,12 @@ pub(crate) struct LayoutBoxBase {
 
     /// A count of the number of boxes are in this box's subtree (including itself).
     /// This is used as a heuristic to know when to perform parallel layout.
-    subtree_size: AtomicUsize,
+    subtree_size: AtomicU32,
+
+    /// The inline size of the containing block when this box was last laid out as one of
+    /// several siblings. Like [`Self::subtree_size`], this only decides whether to split
+    /// the layout of those siblings between threads.
+    last_containing_inline_size: AtomicI32,
 
     pub fragments: AtomicRefCell<Vec<Fragment>>,
     pub parent_box: Option<WeakLayoutBox>,
@@ -76,7 +81,8 @@ impl LayoutBoxBase {
             outer_inline_content_sizes_depend_on_content: AtomicBool::new(true),
             cached_layout_result: AtomicRefCell::default(),
             cached_layout_result_dirty: AtomicBool::default(),
-            subtree_size: AtomicUsize::default(),
+            subtree_size: AtomicU32::default(),
+            last_containing_inline_size: AtomicI32::new(i32::MIN),
             fragments: AtomicRefCell::default(),
             parent_box: None,
         }
@@ -85,11 +91,38 @@ impl LayoutBoxBase {
     /// Set the subtree size on this [`LayoutBoxBase`]. This should be done once
     /// box construction knows how many boxes are in this box's subtree.
     pub(crate) fn set_subtree_size(&self, size: usize) {
-        self.subtree_size.store(size, Ordering::Relaxed);
+        self.subtree_size
+            .store(size.try_into().unwrap_or(u32::MAX), Ordering::Relaxed);
     }
 
     pub(crate) fn subtree_size(&self) -> usize {
-        self.subtree_size.load(Ordering::Relaxed)
+        self.subtree_size.load(Ordering::Relaxed) as usize
+    }
+
+    /// The expected amount of work to lay out this box, or zero when its cached layout will
+    /// most likely be used. Without this, a change to one of many siblings looks like enough
+    /// work for several threads.
+    pub(crate) fn layout_job_size(&self, containing_inline_size: Au) -> usize {
+        let is_same_size = self.last_containing_inline_size.load(Ordering::Relaxed) ==
+            containing_inline_size.0;
+        if is_same_size && !self.has_dirty_layout_result() {
+            return 0;
+        }
+        self.subtree_size()
+    }
+
+    pub(crate) fn set_last_containing_inline_size(&self, size: Au) {
+        self.last_containing_inline_size
+            .store(size.0, Ordering::Relaxed);
+    }
+
+    /// The expected amount of work to find the inline content sizes of this box, or zero when
+    /// they are cached.
+    pub(crate) fn inline_content_size_job_size(&self) -> usize {
+        if self.cached_inline_content_size.borrow().is_some() {
+            return 0;
+        }
+        self.subtree_size()
     }
 
     /// Get the inline content sizes of a box tree node that extends this [`LayoutBoxBase`], fetch
