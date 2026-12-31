@@ -22,6 +22,7 @@ use profile_traits::path;
 use rustc_hash::FxHashMap;
 use servo_base::generic_channel::{self, GenericReceiver};
 use servo_base::id::PainterId;
+use servo_base::threadboost::{BoostAffinity, ThreadPriority, boost_thread};
 use servo_config::pref;
 use style::values::computed::font::{GenericFontFamily, SingleFontFamily};
 use webrender_api::{
@@ -92,6 +93,8 @@ impl SystemFontService {
         thread::Builder::new()
             .name("SystemFontService".to_owned())
             .spawn(move || {
+                // Layout waits for the replies of this thread.
+                boost_thread(ThreadPriority::Critical, BoostAffinity::No);
                 let mut cache = SystemFontService {
                     port: receiver,
                     local_families: Default::default(),

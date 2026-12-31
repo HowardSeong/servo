@@ -9,6 +9,8 @@ use std::time::Duration;
 use log::debug;
 use servo_config::pref;
 
+use crate::threadboost::{BoostAffinity, ThreadPriority, boost_thread};
+
 /// The state of the thread-pool used by CoreResource.
 struct ThreadPoolState {
     /// The number of active workers.
@@ -71,6 +73,7 @@ impl ThreadPool {
             let pool = rayon::ThreadPoolBuilder::new()
                 .thread_name(move |i| format!("GlobalPool#{i}"))
                 .num_threads(paralellism)
+                .start_handler(|_| boost_thread(ThreadPriority::Elevated, BoostAffinity::No))
                 .build()
                 .unwrap();
             Arc::new(Self {

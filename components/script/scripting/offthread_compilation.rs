@@ -14,6 +14,7 @@ use js::jsapi::JS::{
 use js::jsapi::{already_AddRefed, mozilla};
 use js::offthread::{CompilationResult, FrontendContext, InstantiationStorage};
 use js::rust::{OwningCompileOptionsWrapper, Stencil, transform_str_to_source_text};
+use servo_base::threadboost::{BoostAffinity, ThreadPriority, boost_thread};
 
 /// Handing over a smaller source takes longer than compiling it.
 pub(crate) const MINIMUM_OFF_THREAD_SOURCE_LENGTH: usize = 4096;
@@ -27,6 +28,7 @@ static COMPILATION_THREADS: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(
         .thread_name(|index| format!("ModuleCompile#{index}"))
         .stack_size(STACK_QUOTA + 256 * 1024)
         .num_threads(threads.clamp(1, 4))
+        .start_handler(|_| boost_thread(ThreadPriority::Elevated, BoostAffinity::No))
         .build()
         .ok()
 });

@@ -203,13 +203,35 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_env = "ohos")))]
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::ThreadPriority;
+
+    /// Threads start with the default quality of service, whatever the one of the thread that
+    /// starts them is. When other programs keep the cores busy, such threads have to wait for
+    /// them. Threads that the user waits for are expected to use a higher class.
+    #[expect(unsafe_code)]
+    pub fn boost_thread(priority: ThreadPriority, _: super::BoostAffinity) {
+        let class = match priority {
+            ThreadPriority::Default => libc::qos_class_t::QOS_CLASS_DEFAULT,
+            ThreadPriority::Elevated => libc::qos_class_t::QOS_CLASS_USER_INITIATED,
+            ThreadPriority::Critical => libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
+        };
+        // SAFETY: This only changes the calling thread, and every class is valid.
+        let result = unsafe { libc::pthread_set_qos_class_self_np(class, 0) };
+        if result != 0 {
+            log::warn!("Failed to set the quality of service of a thread: {result}");
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_env = "ohos")))]
 mod platform {
     pub fn boost_thread(_: super::ThreadPriority, _: super::BoostAffinity) {}
 }
 
 pub enum ThreadPriority {
-    /// Priority will remain unchanged.
+    /// The priority that threads start with. On some platforms this does not undo a boost.
     Default,
     /// Increase the thread priority.
     Elevated,

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use futures::Future;
 use net_traits::AsyncRuntime;
+use servo_base::threadboost::{BoostAffinity, ThreadPriority, boost_thread};
 use tokio::runtime::{Builder, Handle, Runtime};
 
 /// The actual runtime,
@@ -51,6 +52,7 @@ pub fn init_async_runtime() -> Box<dyn AsyncRuntime> {
                 .unwrap_or(servo_config::pref!(thread_pool_fallback_workers) as usize)
                 .min(servo_config::pref!(thread_pool_async_runtime_workers_max).max(1) as usize),
         )
+        .on_thread_start(|| boost_thread(ThreadPriority::Elevated, BoostAffinity::No))
         .enable_io()
         .enable_time()
         .build()

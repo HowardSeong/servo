@@ -24,8 +24,8 @@ use std::ops::ControlFlow;
 use std::option::Option;
 use std::rc::{Rc, Weak};
 use std::result::Result;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -114,6 +114,7 @@ use storage_traits::StorageThreads;
 use storage_traits::webstorage_thread::WebStorageType;
 use style::context::QuirksMode;
 use style::error_reporting::RustLogReporter;
+use style::global_style_data::STYLE_THREAD_POOL;
 use style::media_queries::MediaList;
 use style::shared_lock::SharedRwLock;
 use style::stylesheets::{AllowImportRules, DocumentStyleSheet, Origin, Stylesheet};
@@ -432,6 +433,9 @@ pub struct ScriptThread {
     /// change that requires a rendering update.
     needs_rendering_update: Arc<AtomicBool>,
 
+    /// Whether this thread runs with the priority for visible documents.
+    has_visible_documents: Cell<bool>,
+
     #[cfg(feature = "devtools")]
     debugger_global: Option<Dom<DebuggerGlobalScope>>,
 
@@ -497,6 +501,18 @@ impl Drop for ScriptMemoryFailsafe<'_> {
     }
 }
 
+/// The style threads are started by a crate that does not know about thread priorities.
+fn boost_style_threads() {
+    static BOOSTED: Once = Once::new();
+    BOOSTED.call_once(|| {
+        if let Some(pool) = STYLE_THREAD_POOL.pool().as_ref() {
+            pool.spawn_broadcast(|_| {
+                servo_base::threadboost::boost_thread(ThreadPriority::Elevated, BoostAffinity::No)
+            });
+        }
+    });
+}
+
 impl ScriptThreadFactory for ScriptThread {
     fn create_shared_worker_manager(
         senders: servo_constellation_traits::SharedWorkerManagerSenders,
@@ -547,6 +563,7 @@ impl ScriptThreadFactory for ScriptThread {
                     ThreadPriority::Critical,
                     BoostAffinity::Boost,
                 );
+                boost_style_threads();
                 let mut failsafe = ScriptMemoryFailsafe::new(&script_thread);
 
                 memory_profiler_sender.run_with_memory_reporting(
@@ -1041,6 +1058,7 @@ impl ScriptThread {
                     layout_factory,
                     scheduled_update_the_rendering: Default::default(),
                     needs_rendering_update: Arc::new(AtomicBool::new(false)),
+                    has_visible_documents: Cell::new(true),
                     #[cfg(feature = "devtools")]
                     debugger_global: debugger_global
                         .map(|debugger_global| debugger_global.as_traced()),
@@ -3182,6 +3200,7 @@ impl ScriptThread {
                     self.set_needs_rendering_update();
                 }
                 window.Document().sync_webview_visibility(cx);
+                self.update_thread_priority();
                 return;
             },
             None => {
@@ -3191,12 +3210,35 @@ impl ScriptThread {
                     .find(|load| load.pipeline_id == pipeline_id)
                 {
                     load.throttled = throttled;
+                    drop(loads);
+                    self.update_thread_priority();
                     return;
                 }
             },
         }
 
         warn!("SetThrottled sent to nonexistent pipeline");
+    }
+
+    /// Only give way to other programs when nothing on this thread is visible.
+    fn update_thread_priority(&self) {
+        let visible = self
+            .documents
+            .borrow()
+            .iter()
+            .any(|(_, document)| !document.window().throttled()) ||
+            self.incomplete_loads
+                .borrow()
+                .iter()
+                .any(|load| !load.throttled);
+        if self.has_visible_documents.replace(visible) != visible {
+            let priority = if visible {
+                ThreadPriority::Critical
+            } else {
+                ThreadPriority::Default
+            };
+            servo_base::threadboost::boost_thread(priority, BoostAffinity::Boost);
+        }
     }
 
     /// Handles activity change message

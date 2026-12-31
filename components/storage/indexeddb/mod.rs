@@ -21,6 +21,7 @@ use profile_traits::path;
 use rusqlite::Error as RusqliteError;
 use rustc_hash::{FxHashMap, FxHashSet};
 use servo_base::generic_channel::{self, GenericReceiver, GenericSender, ReceiveError};
+use servo_base::threadboost::{BoostAffinity, ThreadPriority, boost_thread};
 use servo_base::threadpool::ThreadPool;
 use servo_url::origin::ImmutableOrigin;
 use storage_traits::client_storage::StorageProxyMap;
@@ -51,6 +52,7 @@ impl IndexedDBThreadFactory for GenericSender<IndexedDBThreadMsg> {
         thread::Builder::new()
             .name("IndexedDBManager".to_owned())
             .spawn(move || {
+                boost_thread(ThreadPriority::Elevated, BoostAffinity::No);
                 mem_profiler_chan.run_with_memory_reporting(
                     || IndexedDBManager::new(port, manager_sender).start(),
                     reporter_name,

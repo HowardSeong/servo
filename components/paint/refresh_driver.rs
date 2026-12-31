@@ -12,6 +12,7 @@ use std::time::Duration;
 use crossbeam_channel::{RecvTimeoutError, Sender};
 use embedder_traits::{EventLoopWaker, RefreshDriver};
 use log::warn;
+use servo_base::threadboost::{BoostAffinity, ThreadPriority, boost_thread};
 use servo_constellation_traits::EmbedderToConstellationMessage;
 use timers::{BoxedTimerCallback, TimerEventRequest, TimerScheduler};
 
@@ -221,6 +222,7 @@ impl Default for TimerRefreshDriver {
         let join_handle = thread::Builder::new()
             .name(String::from("PaintTimerThread"))
             .spawn(move || {
+                boost_thread(ThreadPriority::Critical, BoostAffinity::No);
                 let mut scheduler = TimerScheduler::default();
 
                 loop {

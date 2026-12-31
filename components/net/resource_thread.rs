@@ -45,6 +45,7 @@ use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{
     self, CallbackSetter, GenericReceiver, GenericReceiverSet, GenericSelectionResult,
 };
+use servo_base::threadboost::{BoostAffinity, ThreadPriority, boost_thread};
 use servo_url::ServoUrl;
 use tokio::sync::{Mutex as TokioMutex, watch};
 
@@ -152,6 +153,7 @@ pub fn new_core_resource_thread(
     thread::Builder::new()
         .name("ResourceManager".to_owned())
         .spawn(move || {
+            boost_thread(ThreadPriority::Elevated, BoostAffinity::No);
             let resource_manager = CoreResourceManager::new(
                 devtools_sender,
                 time_profiler_chan,
