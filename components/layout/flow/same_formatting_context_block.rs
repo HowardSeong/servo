@@ -105,7 +105,7 @@ impl SameFormattingContextBlock {
         if allows_caching &&
             let Some(cached_result) = self
                 .base
-                .cached_same_formatting_context_block_if_applicable(
+                .cached_block_level_fragment_if_applicable(
                     containing_block,
                     collapsible_with_parent_start_margin,
                     ignore_block_margins_for_stretch,

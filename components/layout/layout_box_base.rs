@@ -14,6 +14,7 @@ use servo_arc::Arc as ServoArc;
 use style::computed_values::position::T as Position;
 use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
+use style::values::specified::TextAlignKeyword;
 use style::values::specified::align::AlignFlags;
 
 use crate::containing_block::{
@@ -399,6 +400,7 @@ impl LayoutBoxBase {
             .store(false, Ordering::Relaxed);
         let mut result_and_inputs = IndependentFormattingContextLayoutResultAndInputs {
             grid_measurements: None,
+            block_level: None,
             result: result.clone(),
             positioning_context: child_positioning_context.clone(),
             containing_block_for_children_size: containing_block_for_children.size.clone(),
@@ -418,7 +420,9 @@ impl LayoutBoxBase {
         );
     }
 
-    pub(crate) fn cached_same_formatting_context_block_if_applicable(
+    /// Get the fragment of this in-flow block-level box from its last layout, if that had the
+    /// same inputs.
+    pub(crate) fn cached_block_level_fragment_if_applicable(
         &self,
         containing_block: &ContainingBlock,
         collapsible_with_parent_start_margin: Option<CollapsibleWithParentStartMargin>,
@@ -429,17 +433,20 @@ impl LayoutBoxBase {
             return None;
         }
 
-        let mut cached_layout_result = self.cached_layout_result.borrow_mut();
-        let Some(LayoutResultAndInputs::SameFormattingContextBlock(result)) =
-            &mut *cached_layout_result
-        else {
-            return None;
+        let cached_layout_result = self.cached_layout_result.borrow();
+        let result = match &*cached_layout_result {
+            Some(LayoutResultAndInputs::SameFormattingContextBlock(result)) => result,
+            Some(LayoutResultAndInputs::IndependentFormattingContext(cache)) => {
+                cache.block_level.as_ref()?
+            },
+            None => return None,
         };
 
         if result.containing_block_size != containing_block.size ||
             result.containing_block_writing_mode != containing_block.style.writing_mode ||
             result.containing_block_justify_items !=
                 containing_block.style.get_justify_items().computed.0.0 ||
+            result.containing_block_text_align != *containing_block.style.get_text_align() ||
             result.collapsible_with_parent_start_margin != collapsible_with_parent_start_margin ||
             result.ignore_block_margins_for_stretch != ignore_block_margins_for_stretch ||
             result.has_inline_parent != has_inline_parent
@@ -457,6 +464,31 @@ impl LayoutBoxBase {
         Some(WithLogicalRect::new(fragment, logical_rect))
     }
 
+    /// Keep or clear the fragment that this independent formatting context got as an in-flow
+    /// block-level box. It has to be cleared after a layout that can't be reused, because only
+    /// the fragments in [`Self::fragments`] are updated when the style changes.
+    pub(crate) fn cache_independent_block_level_fragment(
+        &self,
+        containing_block: &ContainingBlock,
+        ignore_block_margins_for_stretch: LogicalSides1D<bool>,
+        has_inline_parent: bool,
+        fragment: Option<WithLogicalRect<Arc<BoxFragment>>>,
+    ) {
+        if let Some(LayoutResultAndInputs::IndependentFormattingContext(cache)) =
+            &mut *self.cached_layout_result.borrow_mut()
+        {
+            cache.block_level = fragment.map(|fragment| {
+                self.block_level_result_and_inputs(
+                    containing_block,
+                    None,
+                    ignore_block_margins_for_stretch,
+                    has_inline_parent,
+                    fragment,
+                )
+            });
+        }
+    }
+
     pub(crate) fn cache_same_formatting_context_block_layout(
         &self,
         containing_block: &ContainingBlock,
@@ -465,34 +497,52 @@ impl LayoutBoxBase {
         has_inline_parent: bool,
         fragment: WithLogicalRect<Arc<BoxFragment>>,
     ) {
+        self.cached_layout_result_dirty
+            .store(false, Ordering::Relaxed);
+        *self.cached_layout_result.borrow_mut() =
+            Some(LayoutResultAndInputs::SameFormattingContextBlock(
+                self.block_level_result_and_inputs(
+                    containing_block,
+                    collapsible_with_parent_start_margin,
+                    ignore_block_margins_for_stretch,
+                    has_inline_parent,
+                    fragment,
+                ),
+            ));
+    }
+
+    fn block_level_result_and_inputs(
+        &self,
+        containing_block: &ContainingBlock,
+        collapsible_with_parent_start_margin: Option<CollapsibleWithParentStartMargin>,
+        ignore_block_margins_for_stretch: LogicalSides1D<bool>,
+        has_inline_parent: bool,
+        fragment: WithLogicalRect<Arc<BoxFragment>>,
+    ) -> Box<SameFormattingContextBlockLayoutResultAndInputs> {
         let mut original_logical_rect = fragment.logical_rect;
         if self.style.get_box().position == Position::Relative {
             let relative_adjustement = relative_adjustement(&self.style, containing_block);
             original_logical_rect.start_corner -= relative_adjustement;
         }
 
-        self.cached_layout_result_dirty
-            .store(false, Ordering::Relaxed);
-        *self.cached_layout_result.borrow_mut() =
-            Some(LayoutResultAndInputs::SameFormattingContextBlock(Box::new(
-                SameFormattingContextBlockLayoutResultAndInputs {
-                    result: SameFormattingContextBlockLayoutResult {
-                        box_fragment: fragment.fragment,
-                        original_logical_rect,
-                    },
-                    containing_block_size: containing_block.size.clone(),
-                    containing_block_writing_mode: containing_block.style.writing_mode,
-                    containing_block_justify_items: containing_block
-                        .style
-                        .get_justify_items()
-                        .computed
-                        .0
-                        .0,
-                    collapsible_with_parent_start_margin,
-                    ignore_block_margins_for_stretch,
-                    has_inline_parent,
-                },
-            )));
+        Box::new(SameFormattingContextBlockLayoutResultAndInputs {
+            result: SameFormattingContextBlockLayoutResult {
+                box_fragment: fragment.fragment,
+                original_logical_rect,
+            },
+            containing_block_size: containing_block.size.clone(),
+            containing_block_writing_mode: containing_block.style.writing_mode,
+            containing_block_justify_items: containing_block
+                .style
+                .get_justify_items()
+                .computed
+                .0
+                .0,
+            containing_block_text_align: *containing_block.style.get_text_align(),
+            collapsible_with_parent_start_margin,
+            ignore_block_margins_for_stretch,
+            has_inline_parent,
+        })
     }
 
     pub(crate) fn clear_scrollable_overflow_all_on_fragments(&self) {
@@ -575,6 +625,10 @@ struct GridMeasurements {
 pub(crate) struct IndependentFormattingContextLayoutResultAndInputs {
     grid_measurements: Option<Box<GridMeasurements>>,
 
+    /// The fragment of this box, if it is an in-flow block-level box with no positioned
+    /// descendants that escape it.
+    block_level: Option<Box<SameFormattingContextBlockLayoutResultAndInputs>>,
+
     /// The [`IndependentFormattingContextLayoutResult`] for this layout.
     pub result: IndependentFormattingContextLayoutResult,
 
@@ -636,6 +690,10 @@ pub(crate) struct SameFormattingContextBlockLayoutResultAndInputs {
     pub containing_block_writing_mode: WritingMode,
     /// The containing block's `justify-items` [`AlignFlags`] used when this block was laid out.
     pub containing_block_justify_items: AlignFlags,
+    /// The containing block's `text-align` used when this block was laid out. The special
+    /// values of the `align` attribute move blocks as well as text.
+    #[ignore_malloc_size_of = "a keyword"]
+    containing_block_text_align: TextAlignKeyword,
     /// Whether or not the margin in this block was collapsible with the parent's start margin
     /// when this block was laid out.
     collapsible_with_parent_start_margin: Option<CollapsibleWithParentStartMargin>,

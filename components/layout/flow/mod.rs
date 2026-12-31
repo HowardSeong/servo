@@ -1335,23 +1335,16 @@ impl BlockLevelBox {
                     )
                     .map_fragment(Fragment::Box)
             },
-            BlockLevelBox::Independent(independent) => positioning_context
-                .layout_maybe_position_relative_fragment(
+            BlockLevelBox::Independent(independent) => independent
+                .layout_in_flow_block_level_cached(
                     layout_context,
+                    positioning_context,
                     containing_block,
-                    &independent.base,
-                    |positioning_context| {
-                        independent.layout_in_flow_block_level(
-                            layout_context,
-                            positioning_context,
-                            containing_block,
-                            sequential_layout_state,
-                            ignore_block_margins_for_stretch,
-                            has_inline_parent,
-                        )
-                    },
+                    sequential_layout_state,
+                    ignore_block_margins_for_stretch,
+                    has_inline_parent,
                 )
-                .map_fragment(|fragment| Fragment::Box(Arc::new(fragment))),
+                .map_fragment(Fragment::Box),
             BlockLevelBox::OutOfFlowAbsolutelyPositionedBox(box_) => {
                 // The static position of zero here is incorrect, however we do not know
                 // the correct positioning until later, in place_block_level_fragment, and
@@ -1505,6 +1498,62 @@ impl IndependentFormattingContext {
             let block_size = lazy_block_size.resolve(|| layout.content_block_size);
             (layout, inline_size, block_size)
         }
+    }
+
+    /// Lay out an in-flow block-level box that establishes an independent formatting context,
+    /// or use the fragment from its last layout if nothing that affects it has changed.
+    fn layout_in_flow_block_level_cached(
+        &self,
+        layout_context: &LayoutContext,
+        positioning_context: &mut PositioningContext,
+        containing_block: &ContainingBlock,
+        sequential_layout_state: Option<&mut SequentialLayoutState>,
+        ignore_block_margins_for_stretch: LogicalSides1D<bool>,
+        has_inline_parent: bool,
+    ) -> WithLogicalRect<Arc<BoxFragment>> {
+        // Floats affect the position and size of the box. The size of an orthogonal flow can
+        // depend on the viewport.
+        let allows_caching = sequential_layout_state.is_none() &&
+            self.style().writing_mode.is_vertical() ==
+                containing_block.style.writing_mode.is_vertical();
+        if allows_caching &&
+            let Some(cached) = self.base.cached_block_level_fragment_if_applicable(
+                containing_block,
+                None, /* collapsible_with_parent_start_margin */
+                ignore_block_margins_for_stretch,
+                has_inline_parent,
+            )
+        {
+            return cached;
+        }
+
+        let positioning_context_length = positioning_context.len();
+        let fragment = positioning_context
+            .layout_maybe_position_relative_fragment(
+                layout_context,
+                containing_block,
+                &self.base,
+                |positioning_context| {
+                    self.layout_in_flow_block_level(
+                        layout_context,
+                        positioning_context,
+                        containing_block,
+                        sequential_layout_state,
+                        ignore_block_margins_for_stretch,
+                        has_inline_parent,
+                    )
+                },
+            )
+            .map_fragment(Arc::new);
+        let allows_caching =
+            allows_caching && positioning_context_length == positioning_context.len();
+        self.base.cache_independent_block_level_fragment(
+            containing_block,
+            ignore_block_margins_for_stretch,
+            has_inline_parent,
+            allows_caching.then(|| fragment.clone()),
+        );
+        fragment
     }
 
     /// Lay out an in-flow block-level box that establishes an independent
