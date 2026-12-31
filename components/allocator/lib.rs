@@ -154,8 +154,12 @@ mod platform {
 
 #[cfg(all(not(windows), not(jemalloc_enabled)))]
 mod platform {
+    #[cfg(not(target_vendor = "apple"))]
     pub use std::alloc::System as Allocator;
     use std::os::raw::c_void;
+
+    #[cfg(target_vendor = "apple")]
+    pub use crate::apple::Allocator;
 
     /// Get the size of a heap block.
     ///
@@ -188,6 +192,9 @@ mod platform {
         Vec::new()
     }
 }
+
+#[cfg(all(target_vendor = "apple", not(jemalloc_enabled)))]
+mod apple;
 
 #[cfg(windows)]
 mod platform {
