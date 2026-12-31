@@ -722,7 +722,7 @@ impl From<Option<Au>> for SizeConstraint {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Sizes {
     /// <https://drafts.csswg.org/css-sizing-3/#preferred-size-properties>
     pub preferred: Size<Au>,
@@ -919,20 +919,29 @@ impl<'a> LazySize<'a> {
     ///
     /// TODO: The intrinsic size should probably be a [`ContentSizes`] instead of [`Au`].
     pub(crate) fn resolve(&self, get_content_size: impl FnOnce() -> Au) -> Au {
-        *self.result.get_or_init(|| {
-            let Some(ref data) = self.data else {
-                return get_content_size();
-            };
-            data.sizes.resolve(
-                data.axis,
-                data.automatic_size,
-                data.get_automatic_minimum_size,
-                data.stretch_size,
-                || get_content_size().into(),
-                data.is_table,
-                || data.ratio_dependent_block_size,
-            )
-        })
+        *self
+            .result
+            .get_or_init(|| self.resolve_without_caching(get_content_size))
+    }
+
+    /// Like [`Self::resolve()`], but if the size is not resolved yet, a later call can still
+    /// provide a different intrinsic size.
+    pub(crate) fn resolve_without_caching(&self, get_content_size: impl FnOnce() -> Au) -> Au {
+        if let Some(result) = self.result.get() {
+            return *result;
+        }
+        let Some(ref data) = self.data else {
+            return get_content_size();
+        };
+        data.sizes.resolve(
+            data.axis,
+            data.automatic_size,
+            data.get_automatic_minimum_size,
+            data.stretch_size,
+            || get_content_size().into(),
+            data.is_table,
+            || data.ratio_dependent_block_size,
+        )
     }
 }
 

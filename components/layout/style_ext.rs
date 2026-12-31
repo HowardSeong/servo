@@ -209,7 +209,7 @@ impl PaddingBorderMargin {
 /// Resolved `aspect-ratio` property with respect to a specific element. Depends
 /// on that element's `box-sizing` (and padding and border, if that `box-sizing`
 /// is `border-box`).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct AspectRatio {
     /// If the element that this aspect ratio belongs to uses box-sizing:
     /// border-box, and the aspect-ratio property does not contain "auto", then

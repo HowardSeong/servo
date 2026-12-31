@@ -4,20 +4,24 @@
 
 use std::cell::{Cell, LazyCell};
 use std::cmp::Ordering;
+use std::ops::Deref;
 use std::sync::Arc;
 
 use app_units::Au;
 use atomic_refcell::AtomicRef;
 use itertools::izip;
+use malloc_size_of_derive::MallocSizeOf;
 use rayon::iter::{
     IndexedParallelIterator, IntoParallelIterator, ParallelDrainRange, ParallelIterator,
 };
+use servo_arc::Arc as ServoArc;
 use style::Zero;
 use style::computed_values::position::T as Position;
 use style::logical_geometry::{LogicalAxis, WritingMode};
 use style::properties::ComputedValues;
 use style::properties::longhands::align_items::computed_value::T as AlignItems;
 use style::properties::longhands::box_sizing::computed_value::T as BoxSizing;
+use style::properties::longhands::flex_direction::computed_value::T as FlexDirection;
 use style::properties::longhands::flex_wrap::computed_value::T as FlexWrap;
 use style::values::computed::LengthPercentage;
 use style::values::generics::flex::GenericFlexBasis as FlexBasis;
@@ -34,7 +38,7 @@ use crate::context::LayoutContext;
 use crate::dom::WeakLayoutBox;
 use crate::formatting_contexts::Baselines;
 use crate::fragment_tree::{
-    BoxFragment, CollapsedBlockMargins, Fragment, FragmentAndLogicalRect, FragmentChildren,
+    BaseFragmentInfo, BoxFragment, CollapsedBlockMargins, Fragment, FragmentAndLogicalRect, FragmentChildren,
     FragmentFlags, PhysicalBoxSides, SpecificLayoutInfo,
 };
 use crate::geom::{AuOrAuto, LogicalRect, LogicalSides, LogicalVec2};
@@ -62,6 +66,66 @@ struct FlexContext<'a> {
 struct FlexItem<'a> {
     box_: &'a FlexItemBox,
 
+    sizes: FlexItemSizes,
+
+    /// Whether [`Self::sizes`] comes from the [`CachedFlexItem`] of this box.
+    sizes_are_cached: bool,
+}
+
+impl Deref for FlexItem<'_> {
+    type Target = FlexItemSizes;
+
+    fn deref(&self) -> &Self::Target {
+        &self.sizes
+    }
+}
+
+/// The values from the style of a flex container that affect the [`FlexItemSizes`] of its items.
+#[derive(Clone, Copy, PartialEq)]
+struct FlexItemSizesInputs {
+    writing_mode: WritingMode,
+    flex_direction: FlexDirection,
+    flex_wrap: FlexWrap,
+    align_items: AlignItems,
+}
+
+impl FlexItemSizesInputs {
+    fn new(config: &FlexContainerConfig) -> Self {
+        Self {
+            writing_mode: config.writing_mode,
+            flex_direction: config.flex_direction,
+            flex_wrap: config.flex_wrap,
+            align_items: config.align_items,
+        }
+    }
+}
+
+/// The sizes and the fragment of a flex item from its last layout. This is part of the cached
+/// layout result of the item, so it's dropped when the item is laid out again.
+#[derive(MallocSizeOf)]
+pub(crate) struct CachedFlexItem {
+    /// The size of the containing block that the flex container establishes for its items.
+    containing_block_size: ContainingBlockSize,
+    #[ignore_malloc_size_of = "contains only keywords"]
+    inputs: FlexItemSizesInputs,
+    #[ignore_malloc_size_of = "contains only lengths and keywords"]
+    sizes: FlexItemSizes,
+    #[ignore_malloc_size_of = "contains only lengths"]
+    initial_contributions: FlexItemContributions,
+    /// The contributions of the layout with the final cross size.
+    #[ignore_malloc_size_of = "contains only lengths"]
+    final_contributions: FlexItemContributions,
+    #[ignore_malloc_size_of = "contains only lengths"]
+    used_size: FlexRelativeVec2<Au>,
+    #[ignore_malloc_size_of = "contains only lengths"]
+    used_margin: FlexRelativeSides<Au>,
+    #[conditional_malloc_size_of]
+    fragment: Arc<BoxFragment>,
+}
+
+/// The sizes of a flex item before the flexible lengths of its line are resolved.
+#[derive(Clone, PartialEq)]
+struct FlexItemSizes {
     /// The preferred, min and max inner cross sizes.
     content_cross_sizes: Sizes,
 
@@ -117,7 +181,10 @@ enum FlexContent {
 /// Return type of `FlexItem::layout`
 struct FlexItemLayoutResult {
     hypothetical_cross_size: Au,
-    fragments: FragmentChildren,
+
+    /// The fragments and the specific layout info of the contents. This is `None` if they were
+    /// left in the layout cache of the item, because its whole fragment can probably be reused.
+    contents: Option<(FragmentChildren, Option<SpecificLayoutInfo>)>,
     positioning_context: PositioningContext,
 
     /// Baselines from the item’s content, relative to the item’s margin box.
@@ -138,8 +205,45 @@ struct FlexItemLayoutResult {
     // Whether or not this layout depended on block constraints.
     depends_on_block_constraints: bool,
 
-    // The specific layout info that this flex item had.
-    specific_layout_info: Option<SpecificLayoutInfo>,
+    // The used cross size that was given to this layout.
+    used_cross_size_override: Option<Au>,
+}
+
+impl FlexItemLayoutResult {
+    fn contributions(&self) -> FlexItemContributions {
+        FlexItemContributions {
+            hypothetical_cross_size: self.hypothetical_cross_size,
+            content_block_size: self.content_block_size,
+            baselines_for_parent: self.content_baselines_for_parent_relative_to_margin_box,
+            alignment_baseline: self.flex_alignment_baseline_relative_to_margin_box,
+        }
+    }
+}
+
+/// Everything in a [`FlexItemLayoutResult`] that affects other items or the container.
+#[derive(Clone, Copy, PartialEq)]
+struct FlexItemContributions {
+    hypothetical_cross_size: Au,
+    content_block_size: Au,
+    baselines_for_parent: Baselines,
+    alignment_baseline: Option<Au>,
+}
+
+/// Past this share of the items, a full layout costs about as much as checking them.
+const MAX_CHANGED_FRACTION: usize = 4;
+
+/// The inputs and the cross size of the last full layout of a flex container.
+#[derive(MallocSizeOf)]
+pub(super) struct FlexContainerLastLayout {
+    style: ServoArc<ComputedValues>,
+    content_cross_size: Au,
+    container_cross_size: Au,
+}
+
+impl std::fmt::Debug for FlexContainerLastLayout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FlexContainerLastLayout")
+    }
 }
 
 /// A data structure to hold all of the information about a flex item that has been placed
@@ -151,6 +255,9 @@ struct FlexLineItem<'a> {
     /// The layout results of the initial layout pass for a flex line. These may be replaced
     /// if necessary due to the use of `align-content: stretch` or `align-self: stretch`.
     layout_result: FlexItemLayoutResult,
+
+    /// What the initial layout pass contributed to the line.
+    initial_contributions: FlexItemContributions,
 
     /// The used main size of this item in its line.
     used_main_size: Au,
@@ -255,57 +362,50 @@ impl FlexLineItem<'_> {
             }
         }
 
-        let mut fragment_info = self.item.box_.base_fragment_info();
-        fragment_info
-            .flags
-            .insert(FragmentFlags::IS_FLEX_OR_GRID_ITEM);
-        if self.item.depends_on_block_constraints {
-            fragment_info.flags.insert(
-                FragmentFlags::SIZE_DEPENDS_ON_BLOCK_CONSTRAINTS_AND_CAN_BE_CHILD_OF_FLEX_ITEM,
+        let style = self.item.box_.style();
+        if style.get_box().position == Position::Relative {
+            content_rect.start_corner +=
+                relative_adjustement(style, flex_context.containing_block);
+        }
+
+        let base = &self.item.box_.independent_formatting_context.base;
+        if self.item.sizes_are_cached &&
+            self.layout_result.contents.is_none() &&
+            let Some(fragment) = base
+                .cached_flex_item()
+                .filter(|cached| {
+                    cached.used_size == item_used_size && cached.used_margin == item_margin
+                })
+                .map(|cached| Fragment::Box(cached.fragment.clone()))
+        {
+            base.set_fragment(fragment.clone());
+            return (
+                FragmentAndLogicalRect::new(fragment, content_rect),
+                self.layout_result.positioning_context,
             );
         }
-        let flags = fragment_info.flags;
 
-        let containing_block = flex_context.containing_block;
-        let container_writing_mode = containing_block.style.writing_mode;
-        let style = self.item.box_.style();
-
-        let physical_content_size = content_rect
-            .size
-            .to_physical_size(flex_context.containing_block.style.writing_mode);
-        let mut fragment = BoxFragment::new(
-            fragment_info,
-            style.clone(),
-            self.layout_result.fragments,
-            physical_content_size,
-            PhysicalBoxSides::from_logical(
-                flex_context.sides_to_flow_relative(self.item.padding),
-                flex_context.sides_to_flow_relative(self.item.border),
-                flex_context.sides_to_flow_relative(item_margin),
-                container_writing_mode,
-            ),
-            self.layout_result.specific_layout_info,
-        );
-
-        // If this flex item establishes a containing block for absolutely-positioned
-        // descendants, then lay out any relevant absolutely-positioned children. This
-        // will remove those children from `self.positioning_context`.
-        if style.establishes_containing_block_for_absolute_descendants(flags) {
-            self.layout_result
-                .positioning_context
-                .layout_collected_children(flex_context.layout_context, &mut fragment);
-        }
-
-        if style.get_box().position == Position::Relative {
-            content_rect.start_corner += relative_adjustement(style, containing_block);
-        }
-
-        let fragment = Fragment::Box(Arc::new(fragment));
-        self.item
-            .box_
-            .independent_formatting_context
-            .base
-            .set_fragment(fragment.clone());
+        let (fragments, specific_layout_info) =
+            self.layout_result.contents.take().unwrap_or_else(|| {
+                let layout_result = self.item.layout(
+                    self.used_main_size,
+                    flex_context,
+                    self.layout_result.used_cross_size_override,
+                    false, /* may_leave_contents_in_cache */
+                );
+                self.layout_result.positioning_context = layout_result.positioning_context;
+                layout_result.contents.unwrap_or_default()
+            });
+        let fragment = Fragment::Box(self.item.build_fragment(
+            fragments,
+            specific_layout_info,
+            &mut self.layout_result,
+            self.initial_contributions,
+            item_used_size,
+            item_margin,
+            flex_context,
+        ));
+        base.set_fragment(fragment.clone());
         (
             FragmentAndLogicalRect::new(fragment, content_rect),
             self.layout_result.positioning_context,
@@ -622,18 +722,7 @@ impl FlexContainer {
         lazy_block_size: &LazySize,
     ) -> IndependentFormattingContextLayoutResult {
         debug_assert!(!containing_block.has_quirky_block_size());
-        let mut flex_context = FlexContext {
-            config: self.config.clone(),
-            layout_context,
-            containing_block,
-            // https://drafts.csswg.org/css-flexbox/#definite-sizes
-            container_inner_size_constraint: self.config.flex_axis.vec2_to_flex_relative(
-                LogicalVec2 {
-                    inline: SizeConstraint::Definite(containing_block.inline_size()),
-                    block: containing_block.maybe_quirky_block_size(),
-                },
-            ),
-        };
+        let mut flex_context = self.context_for_items(layout_context, containing_block);
 
         // “Determine the main size of the flex container”
         // https://drafts.csswg.org/css-flexbox/#algo-main-container
@@ -738,6 +827,15 @@ impl FlexContainer {
             main: container_main_size,
             cross: container_cross_size,
         };
+
+        // The main size of a column depends on the intrinsic sizes of the items as well.
+        let may_reuse = self.config.flex_axis == FlexAxis::Row &&
+            std::ptr::eq(containing_block.style, &*self.style);
+        *self.last_layout.borrow_mut() = may_reuse.then(|| FlexContainerLastLayout {
+            style: self.style.clone(),
+            content_cross_size,
+            container_cross_size,
+        });
 
         let mut remaining_free_cross_space = container_cross_size - content_cross_size;
 
@@ -964,6 +1062,93 @@ impl FlexContainer {
         }
     }
 
+    pub(crate) fn may_reuse_layout(&self) -> bool {
+        self.last_layout.borrow().is_some()
+    }
+
+    /// Lay out only the items whose contents changed since `previous`, and keep the lines and
+    /// the position of every item. Returns `None` when a changed item could affect them, in
+    /// which case a full layout is needed.
+    pub(crate) fn layout_changed_items(
+        &self,
+        layout_context: &LayoutContext,
+        mut previous: IndependentFormattingContextLayoutResult,
+        containing_block: &ContainingBlock,
+        lazy_block_size: &LazySize,
+    ) -> Option<IndependentFormattingContextLayoutResult> {
+        let last_layout = self.last_layout.borrow();
+        let last_layout = last_layout.as_ref()?;
+        if !std::ptr::eq(&*last_layout.style, &*self.style) ||
+            !std::ptr::eq(containing_block.style, &*self.style) ||
+            previous.fragments.0.len() != self.children.len() ||
+            lazy_block_size.resolve_without_caching(|| last_layout.content_cross_size) !=
+                last_layout.container_cross_size
+        {
+            return None;
+        }
+
+        // Every item must still have the fragment that is in the previous layout. Otherwise
+        // it was replaced, its style changed, or something else has laid it out since.
+        let mut changed = Vec::new();
+        for (index, child) in self.children.iter().enumerate() {
+            let child = child.borrow();
+            let FlexLevelBox::FlexItem(item) = &*child else {
+                return None;
+            };
+            let base = &item.independent_formatting_context.base;
+            let cached = base.cached_flex_item_ignoring_changes()?;
+            let Fragment::Box(old) = &previous.fragments.0[index].fragment else {
+                return None;
+            };
+            if !Arc::ptr_eq(old, &cached.fragment) {
+                return None;
+            }
+            if base.has_dirty_layout_result() {
+                changed.push(index);
+                if changed.len() * MAX_CHANGED_FRACTION > self.children.len() {
+                    return None;
+                }
+            }
+        }
+
+        let flex_context = self.context_for_items(layout_context, containing_block);
+        let mut replacements = Vec::with_capacity(changed.len());
+        for index in changed {
+            let child = self.children[index].borrow();
+            let FlexLevelBox::FlexItem(item) = &*child else {
+                return None;
+            };
+            replacements.push((index, item.layout_with_same_contributions(&flex_context)?));
+        }
+        for (index, fragment) in replacements {
+            let fragment = Fragment::Box(fragment);
+            self.children[index]
+                .borrow()
+                .with_base(|base| base.set_fragment(fragment.clone()));
+            previous.fragments.0[index].fragment = fragment;
+        }
+        Some(previous)
+    }
+
+    fn context_for_items<'a>(
+        &self,
+        layout_context: &'a LayoutContext<'a>,
+        containing_block: &'a ContainingBlock<'a>,
+    ) -> FlexContext<'a> {
+        FlexContext {
+            config: self.config.clone(),
+            layout_context,
+            containing_block,
+            // https://drafts.csswg.org/css-flexbox/#definite-sizes
+            container_inner_size_constraint: self.config.flex_axis.vec2_to_flex_relative(
+                LogicalVec2 {
+                    inline: SizeConstraint::Definite(containing_block.inline_size()),
+                    block: containing_block.maybe_quirky_block_size(),
+                },
+            ),
+        }
+    }
+
     /// Create a absolutely positioned flex child fragment, using the rules the
     /// specification dictates. This should take into account the alignment and
     /// justification values of the container and the child to position it within a
@@ -1093,6 +1278,22 @@ fn allocate_free_cross_space_for_flex_line(
 
 impl<'a> FlexItem<'a> {
     fn new(flex_context: &FlexContext, box_: &'a FlexItemBox) -> Self {
+        if let Some(cached) = box_
+            .independent_formatting_context
+            .base
+            .cached_flex_item()
+            .filter(|cached| {
+                cached.containing_block_size == flex_context.containing_block.size &&
+                    cached.inputs == FlexItemSizesInputs::new(&flex_context.config)
+            })
+        {
+            return Self {
+                box_,
+                sizes: cached.sizes.clone(),
+                sizes_are_cached: true,
+            };
+        }
+
         let containing_block = IndefiniteContainingBlock::from(flex_context.containing_block);
         let content_box_sizes_and_pbm = box_
             .independent_formatting_context
@@ -1234,9 +1435,10 @@ impl InitialFlexLineLayout<'_> {
                 .independent_formatting_context
                 .base
                 .set_last_containing_inline_size(flex_context.containing_block.inline_size());
-            let layout_result = item.layout(used_main_size, flex_context, used_cross_size);
+            let layout_result = item.layout(used_main_size, flex_context, used_cross_size, true);
             FlexLineItem {
                 item,
+                initial_contributions: layout_result.contributions(),
                 layout_result,
                 used_main_size,
             }
@@ -1598,24 +1800,7 @@ impl InitialFlexLineLayout<'_> {
             );
             item_used_cross_sizes.push(used_cross_size);
 
-            // “If the flex item has `align-self: stretch`, redo layout for its contents,
-            // treating this used size as its definite cross size so that percentage-sized
-            // children can be resolved.”
-            // However, as resolved in https://github.com/w3c/csswg-drafts/issues/11784,
-            // we do that when the cross size is `stretch`. We also need to do it if the
-            // inline size changes, which may happen with a `fit-content` cross size.
-            let needs_new_layout = match cross_axis {
-                LogicalAxis::Block => {
-                    (match item.item.content_cross_sizes.preferred {
-                        Size::Initial => item.item.automatic_cross_size == Size::Stretch,
-                        Size::Stretch => true,
-                        _ => false,
-                    }) && Some(used_cross_size) != layout.containing_block_size.block_size() &&
-                        layout.depends_on_block_constraints
-                },
-                LogicalAxis::Inline => used_cross_size != layout.containing_block_size.inline_size,
-            };
-            if needs_new_layout {
+            if item.item.needs_new_layout(cross_axis, used_cross_size, layout) {
                 #[cfg(feature = "tracing")]
                 tracing::warn!(
                     name: "Flex item stretch cache miss",
@@ -1625,9 +1810,12 @@ impl InitialFlexLineLayout<'_> {
                     cross_axis = ?cross_axis,
                     depends_on_block_constraints = layout.depends_on_block_constraints,
                 );
-                *layout =
-                    item.item
-                        .layout(item.used_main_size, flex_context, Some(used_cross_size));
+                *layout = item.item.layout(
+                    item.used_main_size,
+                    flex_context,
+                    Some(used_cross_size),
+                    true, /* may_leave_contents_in_cache */
+                );
             }
 
             let baseline = item
@@ -1787,6 +1975,128 @@ impl InitialFlexLineLayout<'_> {
 }
 
 impl FlexItem<'_> {
+    fn base_fragment_info(&self) -> BaseFragmentInfo {
+        let mut fragment_info = self.box_.base_fragment_info();
+        fragment_info
+            .flags
+            .insert(FragmentFlags::IS_FLEX_OR_GRID_ITEM);
+        if self.depends_on_block_constraints {
+            fragment_info.flags.insert(
+                FragmentFlags::SIZE_DEPENDS_ON_BLOCK_CONSTRAINTS_AND_CAN_BE_CHILD_OF_FLEX_ITEM,
+            );
+        }
+        fragment_info
+    }
+
+    /// Make the fragment of this item, and keep it for later layouts if possible.
+    #[expect(clippy::too_many_arguments)]
+    fn build_fragment(
+        &self,
+        fragments: FragmentChildren,
+        specific_layout_info: Option<SpecificLayoutInfo>,
+        layout_result: &mut FlexItemLayoutResult,
+        initial_contributions: FlexItemContributions,
+        used_size: FlexRelativeVec2<Au>,
+        used_margin: FlexRelativeSides<Au>,
+        flex_context: &FlexContext,
+    ) -> Arc<BoxFragment> {
+        let containing_block = flex_context.containing_block;
+        let container_writing_mode = containing_block.style.writing_mode;
+        let fragment_info = self.base_fragment_info();
+        let flags = fragment_info.flags;
+        let style = self.box_.style();
+        let mut fragment = BoxFragment::new(
+            fragment_info,
+            style.clone(),
+            fragments,
+            flex_context
+                .config
+                .flex_axis
+                .vec2_to_flow_relative(used_size)
+                .to_physical_size(container_writing_mode),
+            PhysicalBoxSides::from_logical(
+                flex_context.sides_to_flow_relative(self.padding),
+                flex_context.sides_to_flow_relative(self.border),
+                flex_context.sides_to_flow_relative(used_margin),
+                container_writing_mode,
+            ),
+            specific_layout_info,
+        );
+
+        // If this flex item establishes a containing block for absolutely-positioned
+        // descendants, then lay out any relevant absolutely-positioned children. This
+        // will remove those children from the positioning context.
+        if style.establishes_containing_block_for_absolute_descendants(flags) {
+            layout_result
+                .positioning_context
+                .layout_collected_children(flex_context.layout_context, &mut fragment);
+        }
+
+        let fragment = Arc::new(fragment);
+        let base = &self.box_.independent_formatting_context.base;
+        base.cache_flex_item(&layout_result.containing_block_size, || CachedFlexItem {
+            containing_block_size: containing_block.size.clone(),
+            inputs: FlexItemSizesInputs::new(&flex_context.config),
+            sizes: self.sizes.clone(),
+            initial_contributions,
+            final_contributions: layout_result.contributions(),
+            used_size,
+            used_margin,
+            fragment: fragment.clone(),
+        });
+        fragment
+    }
+
+    /// Whether resolving the flexible lengths of the line gives the same result as with the old
+    /// sizes, for this and all other items. The old used main size of this item is given.
+    fn has_same_used_main_size(&self, old: &FlexItemSizes, old_used_main_size: Au) -> bool {
+        if self.sizes == *old {
+            return true;
+        }
+        // The automatic minimum size often changes with the contents. It has no effect if the
+        // target main size never goes below it. An item that is larger than its flex base size
+        // is in a line that grows, where the target sizes are never below the base sizes. And
+        // an item with no flex factors is not resized at all.
+        let position = self.box_.style().get_position();
+        let is_inflexible = position.flex_grow.is_zero() && position.flex_shrink.is_zero();
+        let base_size = self.flex_base_size;
+        (is_inflexible || old_used_main_size > base_size) &&
+            old.content_min_main_size <= base_size &&
+            self.content_min_main_size <= base_size &&
+            self.sizes ==
+                FlexItemSizes {
+                    content_min_main_size: self.content_min_main_size,
+                    ..old.clone()
+                }
+    }
+
+    /// Whether the contents have to be laid out again once the used cross size is known.
+    ///
+    /// “If the flex item has `align-self: stretch`, redo layout for its contents,
+    /// treating this used size as its definite cross size so that percentage-sized
+    /// children can be resolved.”
+    /// However, as resolved in https://github.com/w3c/csswg-drafts/issues/11784,
+    /// we do that when the cross size is `stretch`. We also need to do it if the
+    /// inline size changes, which may happen with a `fit-content` cross size.
+    fn needs_new_layout(
+        &self,
+        cross_axis: LogicalAxis,
+        used_cross_size: Au,
+        layout: &FlexItemLayoutResult,
+    ) -> bool {
+        match cross_axis {
+            LogicalAxis::Block => {
+                (match self.content_cross_sizes.preferred {
+                    Size::Initial => self.automatic_cross_size == Size::Stretch,
+                    Size::Stretch => true,
+                    _ => false,
+                }) && Some(used_cross_size) != layout.containing_block_size.block_size() &&
+                    layout.depends_on_block_constraints
+            },
+            LogicalAxis::Inline => used_cross_size != layout.containing_block_size.inline_size,
+        }
+    }
+
     /// Return the hypothetical cross size together with laid out contents of the fragment.
     /// From <https://drafts.csswg.org/css-flexbox/#algo-cross-item>:
     /// > performing layout as if it were an in-flow block-level box with the used main
@@ -1805,6 +2115,7 @@ impl FlexItem<'_> {
         used_main_size: Au,
         flex_context: &FlexContext,
         used_cross_size_override: Option<Au>,
+        may_leave_contents_in_cache: bool,
     ) -> FlexItemLayoutResult {
         let containing_block = flex_context.containing_block;
         let independent_formatting_context = &self.box_.independent_formatting_context;
@@ -1928,14 +2239,24 @@ impl FlexItem<'_> {
             )
         };
 
-        let layout = independent_formatting_context.layout(
-            flex_context.layout_context,
-            &mut positioning_context,
-            &item_as_containing_block,
-            &containing_block.into(),
-            self.preferred_aspect_ratio,
-            &lazy_block_size,
-        );
+        let cached_layout = if may_leave_contents_in_cache && self.sizes_are_cached {
+            independent_formatting_context
+                .base
+                .cached_flex_item_layout_without_contents(&item_as_containing_block.size)
+        } else {
+            None
+        };
+        let contents_are_in_cache = cached_layout.is_some();
+        let layout = cached_layout.unwrap_or_else(|| {
+            independent_formatting_context.layout(
+                flex_context.layout_context,
+                &mut positioning_context,
+                &item_as_containing_block,
+                &containing_block.into(),
+                self.preferred_aspect_ratio,
+                &lazy_block_size,
+            )
+        });
         let IndependentFormattingContextLayoutResult {
             fragments,
             content_block_size,
@@ -1989,14 +2310,14 @@ impl FlexItem<'_> {
 
         FlexItemLayoutResult {
             hypothetical_cross_size,
-            fragments,
+            contents: (!contents_are_in_cache).then_some((fragments, specific_layout_info)),
             positioning_context,
             content_baselines_for_parent_relative_to_margin_box,
             flex_alignment_baseline_relative_to_margin_box,
             content_block_size,
             containing_block_size: item_as_containing_block.size,
             depends_on_block_constraints,
-            specific_layout_info,
+            used_cross_size_override,
         }
     }
 
@@ -2286,6 +2607,72 @@ impl FlexItem<'_> {
 }
 
 impl FlexItemBox {
+    /// Lay out the changed contents of this item of a row container. Returns `None` if that
+    /// could move or resize anything other than the contents.
+    fn layout_with_same_contributions(
+        &self,
+        flex_context: &FlexContext,
+    ) -> Option<Arc<BoxFragment>> {
+        let base = &self.independent_formatting_context.base;
+        let item = FlexItem::new(flex_context, self);
+        let (initial_contributions, final_contributions, used_size, used_margin) = {
+            let old = base.cached_flex_item_ignoring_changes()?;
+            if !item.has_same_used_main_size(&old.sizes, old.used_size.main) ||
+                old.containing_block_size != flex_context.containing_block.size ||
+                old.inputs != FlexItemSizesInputs::new(&flex_context.config) ||
+                old.fragment.base.flags.bits() != item.base_fragment_info().flags.bits()
+            {
+                return None;
+            }
+            (
+                old.initial_contributions,
+                old.final_contributions,
+                old.used_size,
+                old.used_margin,
+            )
+        };
+
+        // These are the same steps as in a full layout. The used sizes are still valid because
+        // they only depend on what is compared here.
+        let used_cross_size = InitialFlexLineLayout::cross_size_before_layout(flex_context)
+            .and_then(|line_cross_size| {
+                item.used_cross_size_before_layout(flex_context, used_size.main, line_cross_size)
+            });
+        let mut layout_result = item.layout(used_size.main, flex_context, used_cross_size, false);
+        if layout_result.contributions() != initial_contributions {
+            return None;
+        }
+        if item.needs_new_layout(LogicalAxis::Block, used_size.cross, &layout_result) {
+            layout_result = item.layout(used_size.main, flex_context, Some(used_size.cross), false);
+        }
+        layout_result.flex_alignment_baseline_relative_to_margin_box = Some(
+            layout_result
+                .flex_alignment_baseline_relative_to_margin_box
+                .unwrap_or_else(|| {
+                    item.synthesized_baseline_relative_to_margin_box(
+                        used_size.cross,
+                        &flex_context.config,
+                    )
+                }),
+        );
+        if layout_result.contributions() != final_contributions ||
+            !layout_result.positioning_context.is_empty()
+        {
+            return None;
+        }
+
+        let (fragments, specific_layout_info) = layout_result.contents.take()?;
+        Some(item.build_fragment(
+            fragments,
+            specific_layout_info,
+            &mut layout_result,
+            initial_contributions,
+            used_size,
+            used_margin,
+            flex_context,
+        ))
+    }
+
     fn to_flex_item(
         &self,
         layout_context: &LayoutContext,
@@ -2527,8 +2914,7 @@ impl FlexItemBox {
             is_table,
         );
 
-        FlexItem {
-            box_: self,
+        let sizes = FlexItemSizes {
             content_cross_sizes: content_cross_sizes.clone(),
             padding,
             border,
@@ -2545,6 +2931,11 @@ impl FlexItemBox {
             preferred_aspect_ratio,
             automatic_cross_size,
             automatic_cross_size_for_intrinsic_sizing,
+        };
+        FlexItem {
+            box_: self,
+            sizes,
+            sizes_are_cached: false,
         }
     }
 
@@ -2561,7 +2952,7 @@ impl FlexItemBox {
 
         // TODO: when laying out a column container with an indefinite main size,
         // we compute the base sizes of the items twice. We should consider caching.
-        let FlexItem {
+        let FlexItemSizes {
             flex_base_size,
             flex_base_size_is_definite,
             content_min_main_size,
@@ -2575,7 +2966,7 @@ impl FlexItemBox {
             containing_block,
             &content_box_sizes_and_pbm,
             config,
-        );
+        ).sizes;
 
         // Compute the min-content and max-content contributions of the item.
         // <https://drafts.csswg.org/css-flexbox/#intrinsic-item-contributions>

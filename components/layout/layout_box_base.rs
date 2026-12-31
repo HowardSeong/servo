@@ -22,6 +22,7 @@ use crate::containing_block::{
 };
 use crate::context::LayoutContext;
 use crate::dom::{LayoutBox, WeakLayoutBox};
+use crate::flexbox::CachedFlexItem;
 use crate::flow::CollapsibleWithParentStartMargin;
 use crate::formatting_contexts::Baselines;
 use crate::fragment_tree::{
@@ -194,6 +195,9 @@ impl LayoutBoxBase {
             &mut *self.cached_layout_result.borrow_mut()
         {
             cache.grid_measurements = None;
+            if !ServoArc::ptr_eq(&self.style, new_style) {
+                cache.flex_item = None;
+            }
         }
         self.style = new_style.clone();
         for fragment in self.fragments.borrow().iter() {
@@ -401,6 +405,7 @@ impl LayoutBoxBase {
         let mut result_and_inputs = IndependentFormattingContextLayoutResultAndInputs {
             grid_measurements: None,
             block_level: None,
+            flex_item: None,
             result: result.clone(),
             positioning_context: child_positioning_context.clone(),
             containing_block_for_children_size: containing_block_for_children.size.clone(),
@@ -418,6 +423,71 @@ impl LayoutBoxBase {
         *self.cached_layout_result.borrow_mut() = Some(
             LayoutResultAndInputs::IndependentFormattingContext(Box::new(result_and_inputs)),
         );
+    }
+
+    /// Get the [`CachedFlexItem`] of this box, if its last layout is still valid.
+    pub(crate) fn cached_flex_item(&self) -> Option<AtomicRef<'_, CachedFlexItem>> {
+        if self.has_dirty_layout_result() {
+            return None;
+        }
+        self.cached_flex_item_ignoring_changes()
+    }
+
+    /// Get the [`CachedFlexItem`] of this box, even if its contents have changed since.
+    pub(crate) fn cached_flex_item_ignoring_changes(
+        &self,
+    ) -> Option<AtomicRef<'_, CachedFlexItem>> {
+        AtomicRef::filter_map(self.cached_layout_result.borrow(), |cache| match cache {
+            Some(LayoutResultAndInputs::IndependentFormattingContext(cache)) => {
+                cache.flex_item.as_deref()
+            },
+            _ => None,
+        })
+    }
+
+    /// Like [`Self::cached_independent_formatting_context_layout_if_applicable`] for a box with
+    /// a [`CachedFlexItem`], but without copying the list of fragments.
+    pub(crate) fn cached_flex_item_layout_without_contents(
+        &self,
+        size: &ContainingBlockSize,
+    ) -> Option<IndependentFormattingContextLayoutResult> {
+        if self.has_dirty_layout_result() {
+            return None;
+        }
+        let cache = self.cached_layout_result.borrow();
+        let Some(LayoutResultAndInputs::IndependentFormattingContext(cache)) = &*cache else {
+            return None;
+        };
+        if cache.flex_item.is_none() || !cache.applicable_for_size(size) {
+            return None;
+        }
+        Some(IndependentFormattingContextLayoutResult {
+            fragments: FragmentChildren::default(),
+            specific_layout_info: None,
+            content_block_size: cache.result.content_block_size,
+            collapsible_margins_in_children: cache.result.collapsible_margins_in_children.clone(),
+            content_inline_size_for_table: cache.result.content_inline_size_for_table,
+            baselines: cache.result.baselines,
+            depends_on_block_constraints: cache.result.depends_on_block_constraints,
+        })
+    }
+
+    /// Keep the sizes and the fragment that this box got as a flex item, whose contents were laid
+    /// out with the given containing block size.
+    pub(crate) fn cache_flex_item(
+        &self,
+        size: &ContainingBlockSize,
+        flex_item: impl FnOnce() -> CachedFlexItem,
+    ) {
+        let is_dirty = self.has_dirty_layout_result();
+        if let Some(LayoutResultAndInputs::IndependentFormattingContext(cache)) =
+            &mut *self.cached_layout_result.borrow_mut()
+        {
+            let may_reuse = !is_dirty &&
+                cache.positioning_context.is_empty() &&
+                cache.applicable_for_size(size);
+            cache.flex_item = may_reuse.then(|| Box::new(flex_item()));
+        }
     }
 
     /// Get the fragment of this in-flow block-level box from its last layout, if that had the
@@ -629,6 +699,10 @@ pub(crate) struct IndependentFormattingContextLayoutResultAndInputs {
     /// descendants that escape it.
     block_level: Option<Box<SameFormattingContextBlockLayoutResultAndInputs>>,
 
+    /// The sizes and the fragment of this box, if it is a flex item with no positioned
+    /// descendants that escape it.
+    flex_item: Option<Box<CachedFlexItem>>,
+
     /// The [`IndependentFormattingContextLayoutResult`] for this layout.
     pub result: IndependentFormattingContextLayoutResult,
 
@@ -650,6 +724,14 @@ pub(crate) struct IndependentFormattingContextLayoutResultAndInputs {
 }
 
 impl IndependentFormattingContextLayoutResultAndInputs {
+    fn applicable_for_size(&self, size: &ContainingBlockSize) -> bool {
+        self.applicable_for_inline_size(size.inline_size) &&
+            self.applicable_for_block_size(
+                size.maybe_quirky_block_size,
+                size.has_quirky_block_size,
+            )
+    }
+
     #[inline]
     fn applicable_for_inline_size(&self, inline_size: Au) -> bool {
         self.containing_block_for_children_size.inline_size == inline_size

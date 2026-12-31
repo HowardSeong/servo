@@ -9,13 +9,13 @@ use style::properties::longhands::flex_direction::computed_value::T as FlexDirec
 
 use crate::geom::{LogicalRect, LogicalSides, LogicalVec2};
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct FlexRelativeVec2<T> {
     pub main: T,
     pub cross: T,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct FlexRelativeSides<T> {
     pub cross_start: T,
     pub main_start: T,

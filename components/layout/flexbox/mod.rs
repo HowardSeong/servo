@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use atomic_refcell::AtomicRefCell;
 use geom::{FlexAxis, MainStartCrossStart};
 use malloc_size_of_derive::MallocSizeOf;
 use script::layout_dom::ServoLayoutNode;
@@ -28,6 +29,8 @@ use crate::positioned::AbsolutelyPositionedBox;
 
 mod geom;
 mod layout;
+
+pub(crate) use layout::CachedFlexItem;
 
 /// A structure to hold the configuration of a flex container for use during layout
 /// and preferred width calculation.
@@ -99,6 +102,9 @@ pub(crate) struct FlexContainer {
 
     /// The configuration of this [`FlexContainer`].
     config: FlexContainerConfig,
+
+    /// What the last layout depended on, if a later one may keep the lines that it made.
+    last_layout: AtomicRefCell<Option<layout::FlexContainerLastLayout>>,
 }
 
 impl FlexContainer {
@@ -143,6 +149,7 @@ impl FlexContainer {
             children,
             style: info.style.clone(),
             config: FlexContainerConfig::new(&info.style),
+            last_layout: Default::default(),
         }
     }
 

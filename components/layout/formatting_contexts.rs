@@ -89,7 +89,7 @@ impl IndependentFormattingContextContents {
 
 /// The baselines of a layout or a [`crate::fragment_tree::BoxFragment`]. Some layout
 /// uses the first and some layout uses the last.
-#[derive(Clone, Copy, Default, MallocSizeOf)]
+#[derive(Clone, Copy, Default, MallocSizeOf, PartialEq)]
 pub(crate) struct Baselines {
     pub first: Option<Au>,
     pub last: Option<Au>,
@@ -645,6 +645,17 @@ impl IndependentFormattingContext {
                         previous,
                         containing_block_for_children,
                         containing_block,
+                    )
+                }),
+            IndependentFormattingContextContents::Flex(flex) if flex.may_reuse_layout() => self
+                .base
+                .take_dirty_layout_result(containing_block_for_children)
+                .and_then(|previous| {
+                    flex.layout_changed_items(
+                        layout_context,
+                        previous,
+                        containing_block_for_children,
+                        lazy_block_size,
                     )
                 }),
             _ => None,
