@@ -5,6 +5,7 @@
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
+use std::sync::LazyLock;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
@@ -18,7 +19,7 @@ use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::codegen::GenericUnionTypes::StringOrPerformanceMeasureOptions;
 use script_bindings::reflector::reflect_dom_object;
 use servo_base::cross_process_instant::CrossProcessInstant;
-use time::Duration;
+use time::{Duration, OffsetDateTime};
 
 use super::performanceentry::{EntryType, PerformanceEntry};
 use super::performancemark::PerformanceMark;
@@ -606,6 +607,20 @@ impl Performance {
     }
 }
 
+/// The time since the
+/// [estimated monotonic time of the Unix epoch](https://w3c.github.io/hr-time/#dfn-estimated-monotonic-time-of-the-unix-epoch).
+/// Changes of the system time have no effect on this after the first call.
+pub(crate) fn duration_since_unix_epoch(instant: CrossProcessInstant) -> Duration {
+    static REFERENCE: LazyLock<(CrossProcessInstant, Duration)> = LazyLock::new(|| {
+        (
+            CrossProcessInstant::now(),
+            OffsetDateTime::now_utc() - OffsetDateTime::UNIX_EPOCH,
+        )
+    });
+    let (reference, reference_since_epoch) = *REFERENCE;
+    reference_since_epoch + (instant - reference)
+}
+
 impl PerformanceMethods<crate::DomTypeHolder> for Performance {
     /// <https://w3c.github.io/navigation-timing/#dom-performance-timing>
     fn Timing(&self) -> DomRoot<PerformanceTiming> {
@@ -624,7 +639,7 @@ impl PerformanceMethods<crate::DomTypeHolder> for Performance {
 
     /// <https://www.w3.org/TR/hr-time-2/#dom-performance-timeorigin>
     fn TimeOrigin(&self) -> DOMHighResTimeStamp {
-        (self.time_origin - CrossProcessInstant::epoch()).to_dom_high_res_time_stamp()
+        duration_since_unix_epoch(self.time_origin).to_dom_high_res_time_stamp()
     }
 
     /// <https://www.w3.org/TR/performance-timeline-2/#dom-performance-getentries>
