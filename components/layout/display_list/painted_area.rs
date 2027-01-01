@@ -15,7 +15,7 @@ const REPAINT_DISTANCE: f32 = 2000.0;
 
 /// How far shadows, wide glyphs and the like can be from the box they belong to when it is left
 /// out. This has to be smaller than [`REPAINT_DISTANCE`].
-const MAXIMUM_OVERFLOW: f32 = 1000.0;
+pub(crate) const MAXIMUM_OVERFLOW: f32 = 1000.0;
 
 /// The part of a document that is in its display list. Only the contents that directly scroll
 /// with the viewport are left out: anything in other scroll frames, transforms and filters may be
@@ -51,6 +51,16 @@ impl PaintedArea {
         self.unbounded_stacking_contexts -= 1;
     }
 
+    /// Whether `rect`, in the coordinates of `scroll_node`, is outside of the painted area.
+    pub(crate) fn is_far(&self, rect: LayoutRect, scroll_node: ScrollTreeNodeId) -> bool {
+        (rect.max.x < self.rect.min.x ||
+            rect.max.y < self.rect.min.y ||
+            rect.min.x > self.rect.max.x ||
+            rect.min.y > self.rect.max.y) &&
+            scroll_node == self.scroll_node &&
+            self.unbounded_stacking_contexts == 0
+    }
+
     /// Whether to leave out something at `rect`, in the coordinates of `scroll_node`, that reaches
     /// up to `overflow` beyond it.
     pub(crate) fn leaves_out(
@@ -59,15 +69,7 @@ impl PaintedArea {
         scroll_node: ScrollTreeNodeId,
         overflow: f32,
     ) -> bool {
-        let is_far = rect.max.x < self.rect.min.x ||
-            rect.max.y < self.rect.min.y ||
-            rect.min.x > self.rect.max.x ||
-            rect.min.y > self.rect.max.y;
-        if !is_far ||
-            scroll_node != self.scroll_node ||
-            self.unbounded_stacking_contexts != 0 ||
-            overflow > MAXIMUM_OVERFLOW
-        {
+        if !self.is_far(rect, scroll_node) || overflow > MAXIMUM_OVERFLOW {
             return false;
         }
         self.left_out_contents = true;

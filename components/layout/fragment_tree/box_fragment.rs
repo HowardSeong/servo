@@ -25,7 +25,7 @@ use style::values::computed::OutlineStyle;
 
 use super::{BaseFragment, BaseFragmentInfo, CollapsedBlockMargins, Fragment, FragmentFlags};
 use crate::SharedStyle;
-use crate::display_list::{ClipId, ToWebRender};
+use crate::display_list::{ClipId, PaintedBounds, ToWebRender};
 use crate::formatting_contexts::Baselines;
 use crate::fragment_tree::debug::{PrintableRect, PrintableSides};
 use crate::fragment_tree::{CumulativeContentRectCalculation, FragmentChildren};
@@ -215,6 +215,10 @@ pub(crate) struct BoxFragment {
     scrollable_overflow: SyncPhysicalRectAu,
     scrollable_overflow_is_up_to_date: AtomicBool,
 
+    /// Where this box and its contents paint. Unlike the scrollable overflow, this includes
+    /// what cannot be reached by scrolling.
+    pub painted_bounds: PaintedBounds,
+
     pub background_mode: BackgroundMode,
 
     /// Rare data that not all kinds of [`BoxFragment`] would have.
@@ -291,6 +295,7 @@ impl BoxFragment {
             baselines: Baselines::default(),
             scrollable_overflow: Default::default(),
             scrollable_overflow_is_up_to_date: AtomicBool::new(false),
+            painted_bounds: Default::default(),
             background_mode: BackgroundMode::Normal,
             rare_data,
             block_level_layout_info: None,
@@ -477,6 +482,7 @@ impl BoxFragment {
     pub(crate) fn clear_scrollable_overflow(&self) {
         self.scrollable_overflow_is_up_to_date
             .store(false, Ordering::Release);
+        self.painted_bounds.clear();
     }
 
     #[inline]

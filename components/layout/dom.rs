@@ -25,6 +25,7 @@ use web_atoms::{local_name, ns};
 use crate::BoxTree;
 use crate::cell::{ArcRefCell, WeakRefCell};
 use crate::context::LayoutContext;
+use crate::display_list::NeedsVisit;
 use crate::dom_traversal::{Contents, NodeAndStyleInfo};
 use crate::flexbox::FlexLevelBox;
 use crate::flow::inline::text_run::TextRun;
@@ -107,6 +108,19 @@ impl InnerDOMLayoutData {
                 new_style
             };
 
+            let needs_visit = NeedsVisit::for_style(&style);
+            if !needs_visit.is_empty() {
+                // Boxes without any fragments may be painted as a part of others.
+                self.with_fragments(|fragments| {
+                    fragments
+                        .iter()
+                        .filter_map(|fragment| fragment.retrieve_box_fragment())
+                        .map(|fragment| NeedsVisit::for_style(&fragment.style.borrow()))
+                        .reduce(|first, second| first & second)
+                        .unwrap_or(NeedsVisit::empty())
+                })
+                .note_change(needs_visit);
+            }
             layout_object.repair_style(context, node, &style);
         }
 

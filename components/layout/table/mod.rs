@@ -356,7 +356,8 @@ pub struct TableTrack {
 impl TableTrack {
     fn repair_style(&mut self, new_style: &Arc<ComputedValues>) {
         self.base.repair_style(new_style);
-        self.shared_background_style = SharedStyle::new(new_style.clone());
+        // The cells share this style with the track.
+        *self.shared_background_style.borrow_mut() = new_style.clone();
     }
 }
 
@@ -392,7 +393,8 @@ impl TableTrackGroup {
 
     fn repair_style(&mut self, new_style: &Arc<ComputedValues>) {
         self.base.repair_style(new_style);
-        self.shared_background_style = SharedStyle::new(new_style.clone());
+        // The cells share this style with the track.
+        *self.shared_background_style.borrow_mut() = new_style.clone();
     }
 }
 

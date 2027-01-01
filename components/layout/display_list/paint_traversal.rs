@@ -95,7 +95,9 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
             );
         }
 
-        if let Some(root_fragment) = &root_fragment {
+        if let Some(root_fragment) = &root_fragment &&
+            !self.handler.leaves_out_contents(&state, root_fragment)
+        {
             self.traverse_stacking_context_inner(&state, root_fragment);
         }
 
@@ -154,6 +156,9 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         if old_float_length < self.floats.len() {
             for (state, float_fragment) in &self.floats.split_off(old_float_length) {
                 let float_fragment = &float_fragment.with_style();
+                if self.handler.leaves_out_contents(state, float_fragment) {
+                    continue;
+                }
                 self.handle_box(state, float_fragment);
                 self.traverse_stacking_context_inner(state, float_fragment);
             }
@@ -266,6 +271,8 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                 // Don't paint any inline boxes, but do descend into them, in case they contain floats.
                 if box_fragment.is_inline_box() {
                     saw_inline_level_or_replaced = true;
+                } else if self.handler.leaves_out_contents(state, box_fragment) {
+                    return false;
                 } else {
                     self.handle_box(state, box_fragment);
                 }
@@ -376,9 +383,13 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                 if box_fragment.stacking_context_type().is_some() {
                     return;
                 }
+                let box_fragment = &box_fragment.with_style();
+                if self.handler.leaves_out_contents(state, box_fragment) {
+                    return;
+                }
                 self.traverse_line_boxes_and_replaced_for_box(
                     state,
-                    &box_fragment.with_style(),
+                    box_fragment,
                     at_root_of_stacking_context,
                 );
             },
@@ -560,6 +571,14 @@ pub(crate) trait PaintTraversalHandler {
     );
 
     fn visit_box(&mut self, state: &TraversalState, fragment: &BoxFragmentWithStyle<'_>);
+    /// Whether nothing in this box needs to be visited, including the box itself.
+    fn leaves_out_contents(
+        &mut self,
+        _state: &TraversalState,
+        _fragment: &BoxFragmentWithStyle<'_>,
+    ) -> bool {
+        false
+    }
     fn visit_iframe(&mut self, _state: &TraversalState, _fragment: &Arc<IFrameFragment>) {}
     fn visit_image(
         &mut self,

@@ -86,6 +86,7 @@ mod mask;
 mod paint_timing_handler;
 mod paint_traversal;
 mod painted_area;
+mod painted_bounds;
 mod painted_region;
 mod stacking_context;
 
@@ -95,6 +96,7 @@ pub(crate) use effect_updates::{
 pub(crate) use hit_test::{ClosestFragmentSearch, HitTest};
 pub(crate) use mask::MaskImages;
 pub(crate) use painted_area::PaintedArea;
+pub(crate) use painted_bounds::{NeedsVisit, PaintedBounds};
 pub(crate) use paint_timing_handler::{
     ContainerTimingRootChain, ContainerTimingRoots, PaintTimingHandler,
 };
@@ -1147,6 +1149,25 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             return;
         }
         box_builder.build(self, state);
+    }
+
+    fn leaves_out_contents(
+        &mut self,
+        state: &TraversalState,
+        fragment: &BoxFragmentWithStyle<'_>,
+    ) -> bool {
+        // Only look at the contents of boxes that are far from the viewport themselves.
+        let origin = state.origin.to_vector();
+        let border_rect = fragment.border_rect().translate(origin).to_webrender();
+        self.painted_area.is_far(border_rect, state.spatial_id) &&
+            self.inspector_highlight.is_none() &&
+            painted_bounds::painted_bounds(fragment).is_some_and(|bounds| {
+                self.painted_area.leaves_out(
+                    bounds.translate(origin).to_webrender(),
+                    state.spatial_id,
+                    0.0,
+                )
+            })
     }
 
     fn visit_iframe(&mut self, state: &TraversalState, fragment: &Arc<IFrameFragment>) {
