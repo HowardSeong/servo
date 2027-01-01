@@ -1333,16 +1333,21 @@ impl ScriptThread {
         no_gc: &NoGC,
         built_any_display_lists: bool,
     ) {
+        // A rendering opportunity does nothing for a render-blocked document, but would delay the
+        // next one. Once the last blocking element is gone, the first rendering should not wait.
         let needs_rendering_update = self
             .documents
             .borrow()
             .iter()
             .any(|(_, document)| {
-                !document.window().throttled() && document.needs_rendering_update(no_gc)
+                !document.window().throttled() &&
+                    !document.is_render_blocked() &&
+                    document.needs_rendering_update(no_gc)
             });
         let running_animations = self.documents.borrow().iter().any(|(_, document)| {
             document.is_fully_active() &&
                 !document.window().throttled() &&
+                !document.is_render_blocked() &&
                 (document.animation_manager().needs_frames_from_script() ||
                     document.has_active_request_animation_frame_callbacks())
         });
