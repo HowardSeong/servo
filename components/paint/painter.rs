@@ -24,8 +24,8 @@ use paint_api::display_list::{
 use paint_api::rendering_context::RenderingContext;
 use paint_api::viewport_description::ViewportDescription;
 use paint_api::{
-    EffectUpdate, ImageUpdate, PipelineExitSource, SendableFrameTree, SerializableDisplayListPayload,
-    SerializableImageData, WebRenderExternalImageHandlers, WebRenderImageHandlerType, WebViewTrait,
+    EffectPlayback, EffectUpdate, ImageUpdate, PipelineExitSource, SendableFrameTree,
+    SerializableDisplayListPayload, SerializableImageData, WebRenderExternalImageHandlers, WebRenderImageHandlerType, WebViewTrait,
 };
 use profile_traits::time::{ProfilerCategory, ProfilerChan};
 use profile_traits::time_profile;
@@ -99,6 +99,9 @@ pub(crate) struct Painter {
 
     /// The number of frames pending to receive from WebRender.
     pub(crate) pending_frames: Cell<usize>,
+
+    /// Whether the last refresh did not generate a frame because script was about to.
+    waiting_for_frame_from_script: Cell<bool>,
 
     /// The [`BaseRefreshDriver`] which manages the painting of `WebView`s during animations.
     refresh_driver: Rc<BaseRefreshDriver>,
@@ -300,6 +303,7 @@ impl Painter {
             rendering_context,
             needs_repaint: Cell::default(),
             pending_frames: Default::default(),
+            waiting_for_frame_from_script: Default::default(),
             screenshot_taker: ScreenshotTaker::new(paint.pending_callbacks.clone()),
             refresh_driver,
             animation_refresh_driver_observer,
@@ -405,6 +409,17 @@ impl Painter {
         self.webview_renderers
             .values()
             .any(WebViewRenderer::animation_callbacks_running)
+    }
+
+    pub(crate) fn webviews_needing_animation_ticks(
+        &self,
+        now: CrossProcessInstant,
+    ) -> Vec<WebViewId> {
+        self.webview_renderers
+            .values()
+            .filter(|webview_renderer| webview_renderer.needs_animation_ticks(now))
+            .map(|webview_renderer| webview_renderer.id)
+            .collect()
     }
 
     pub(crate) fn animating_webviews(&self) -> Vec<WebViewId> {
@@ -1182,6 +1197,7 @@ impl Painter {
         pipeline_id: PipelineId,
         epoch: Epoch,
         updates: Vec<EffectUpdate>,
+        playback: Option<EffectPlayback>,
     ) {
         let Some(webview_renderer) = self.webview_renderers.get_mut(&webview_id) else {
             return warn!("Could not find WebView for effect updates");
@@ -1189,22 +1205,61 @@ impl Painter {
         let Some(details) = webview_renderer.pipelines.get_mut(&pipeline_id) else {
             return;
         };
-        for update in updates {
-            if let Some((node, transform)) = update.transform &&
-                details
-                    .scroll_tree
-                    .set_reference_frame_transform(node, transform)
-            {
-                details.changed_transforms.insert(update.key, transform);
-            }
-            if let Some(opacity) = update.opacity {
-                details.changed_opacities.insert(update.key, opacity);
-            }
-        }
+        details.apply_effect_updates(updates);
+        details.effect_playback = playback;
+        details.effect_playback_renewal_requested = false;
 
         let mut transaction = Transaction::new();
         transaction.update_epoch(pipeline_id.into(), epoch.into());
         self.add_dynamic_properties_to_transaction(&mut transaction);
+        self.send_transaction(transaction);
+    }
+
+    /// Whether the next refresh will show new values of animations without waiting for script.
+    fn is_playing_effects(&self) -> bool {
+        let now = CrossProcessInstant::now();
+        self.webview_renderers
+            .values()
+            .filter(|webview_renderer| webview_renderer.animating())
+            .flat_map(|webview_renderer| webview_renderer.pipelines.values())
+            .any(|details| {
+                details.effect_playback.is_some() && !details.needs_animation_ticks(now)
+            })
+    }
+
+    /// Show the current values of all animations that do not need script.
+    pub(crate) fn advance_effect_playbacks(&mut self, now: CrossProcessInstant) {
+        let mut advanced = false;
+        let mut waiting_for_script = false;
+        for details in self
+            .webview_renderers
+            .values_mut()
+            .filter(|webview_renderer| webview_renderer.animating())
+            .flat_map(|webview_renderer| webview_renderer.pipelines.values_mut())
+            .filter(|details| details.animating())
+        {
+            if details.effect_playback.is_some() && details.needs_animation_ticks(now) {
+                // Script is about to generate a frame. A second one in the same refresh would
+                // only make the graphics driver copy the textures that are still in use. If
+                // script does not answer in time, the following refreshes do not wait for it.
+                waiting_for_script |=
+                    !std::mem::replace(&mut details.effect_playback_renewal_requested, true);
+            }
+            if let Some(playback) = &details.effect_playback {
+                let elapsed = crate::effect_playback::elapsed(playback, now);
+                let updates = crate::effect_playback::sample(playback, elapsed);
+                details.apply_effect_updates(updates);
+                advanced = true;
+            }
+        }
+        // Script or new images will generate the next frame if they are already expected to.
+        self.waiting_for_frame_from_script.set(waiting_for_script);
+        if !advanced || waiting_for_script || !self.frame_delayer.pending_canvas_images.is_empty() {
+            return;
+        }
+        let mut transaction = Transaction::new();
+        self.add_dynamic_properties_to_transaction(&mut transaction);
+        self.generate_frame(&mut transaction, RenderReasons::ANIMATED_PROPERTY);
         self.send_transaction(transaction);
     }
 
@@ -1342,9 +1397,13 @@ impl Painter {
             return;
         }
 
-        let mut transaction = Transaction::new();
-        self.generate_frame(&mut transaction, RenderReasons::SCENE);
-        self.send_transaction(transaction);
+        // While animations are played without script, the next refresh generates a frame anyway
+        // and shows these changes too.
+        if self.waiting_for_frame_from_script.take() || !self.is_playing_effects() {
+            let mut transaction = Transaction::new();
+            self.generate_frame(&mut transaction, RenderReasons::SCENE);
+            self.send_transaction(transaction);
+        }
 
         let waiting_pipelines = self.frame_delayer.take_waiting_pipelines();
 

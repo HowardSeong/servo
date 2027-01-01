@@ -3076,15 +3076,29 @@ impl Window {
             return Default::default();
         }
 
+        let animation_timeline_value = document.current_animation_timeline_value();
+        let possible_playback = matches!(reflow_goal, ReflowGoal::UpdateTheRendering)
+            .then(|| {
+                document
+                    .animation_manager()
+                    .possible_effect_playback(&document, animation_timeline_value)
+            })
+            .flatten();
+
         // Send new document and relevant styles to layout.
         let reflow = ReflowRequest {
+            effect_playback: possible_playback.map(|duration| {
+                let start = self.navigation_start() +
+                    TimeDuration::seconds_f64(animation_timeline_value);
+                (start, duration)
+            }),
             document: document.upcast::<Node>().to_trusted_node_address(),
             epoch: document.current_rendering_epoch(),
             restyle,
             viewport_details: self.viewport_details.get(),
             origin: self.origin().immutable().clone(),
             reflow_goal,
-            animation_timeline_value: document.current_animation_timeline_value(),
+            animation_timeline_value,
             animations: document.animation_manager().sets(),
             animating_images: document.animation_manager().animating_images(),
             highlighted_dom_node: document.highlighted_dom_node().map(|node| node.to_opaque()),
@@ -3142,6 +3156,15 @@ impl Window {
         }
 
         document.update_animations_post_reflow(cx);
+        if reflow_result
+            .reflow_phases_run
+            .contains(ReflowPhasesRun::UpdatedEffects) &&
+            possible_playback.is_some()
+        {
+            document.animation_manager().set_effect_playback(
+                possible_playback.filter(|_| reflow_result.started_effect_playback),
+            );
+        }
 
         (
             reflow_result.reflow_phases_run,

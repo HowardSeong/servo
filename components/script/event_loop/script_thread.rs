@@ -1343,7 +1343,7 @@ impl ScriptThread {
         let running_animations = self.documents.borrow().iter().any(|(_, document)| {
             document.is_fully_active() &&
                 !document.window().throttled() &&
-                (document.animation_manager().needs_frames() ||
+                (document.animation_manager().needs_frames_from_script() ||
                     document.has_active_request_animation_frame_callbacks())
         });
 
@@ -1540,6 +1540,10 @@ impl ScriptThread {
     fn handle_events(&self, cx: &mut JSContext, event: MixedMessage) -> ControlFlow<()> {
         let mut sequential = VecDeque::new();
         self.gather_pending_events(cx, event, &mut sequential);
+
+        for (_, document) in self.documents.borrow().iter() {
+            document.end_effect_playback(cx.no_gc());
+        }
 
         debug!("Processing {} messages", sequential.len());
         while let Some(message) = sequential.pop_front() {

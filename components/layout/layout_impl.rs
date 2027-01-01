@@ -92,9 +92,10 @@ use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, Accessi
 use crate::context::{CachedImageOrError, ImageResolver, LayoutContext, LayoutWorkers};
 use crate::display_list::{
     DisplayListBuilder, EffectCandidates, EffectChanges, HitTest, MaskImages,
-    PaintTimingHandler, StackingContextTree, TopLayerContents,
+    PaintTimingHandler, StackingContextTree, TopLayerContents, prepare_playback,
 };
 use crate::dom::NodeExt;
+use crate::fragment_tree::BoxFragment;
 use crate::query::{
     BoxAreaInclusion, find_character_offset_in_fragment_descendants, get_the_text_steps,
     process_box_area_request, process_box_areas_request, process_client_rect_request,
@@ -217,7 +218,7 @@ pub struct LayoutThread {
     effect_candidates: RefCell<EffectCandidates>,
 
     /// New transforms and opacities that `Paint` does not know about yet, by binding key.
-    pending_effect_updates: RefCell<FxHashMap<u64, EffectUpdate>>,
+    pending_effect_updates: RefCell<FxHashMap<u64, (EffectUpdate, Arc<BoxFragment>)>>,
 
     /// The images of CSS masks that `Paint` knows about.
     mask_images: Arc<Mutex<MaskImages>>,
@@ -1478,13 +1479,16 @@ impl LayoutThread {
                     accessibility_damage.as_mut(),
                 );
 
+            let mut started_effect_playback = false;
             if self.build_stacking_context_tree_for_reflow(&reflow_request) {
                 reflow_phases_run.insert(ReflowPhasesRun::BuiltStackingContextTree);
             }
             if self.build_display_list(&reflow_request, &image_resolver, &mut reflow_statistics) {
                 reflow_phases_run.insert(ReflowPhasesRun::BuiltDisplayList);
-            } else if self.send_effect_updates(&reflow_request) {
-                reflow_phases_run.insert(ReflowPhasesRun::UpdatedEffects);
+            } else {
+                let (updated, has_playback) = self.send_effect_updates(&reflow_request);
+                reflow_phases_run.set(ReflowPhasesRun::UpdatedEffects, updated);
+                started_effect_playback = has_playback;
             }
             if self.handle_update_scroll_node_request(&reflow_request) {
                 reflow_phases_run.insert(ReflowPhasesRun::UpdatedScrollNodeOffset);
@@ -1512,6 +1516,7 @@ impl LayoutThread {
 
             Some(ReflowResult {
                 reflow_phases_run,
+                started_effect_playback,
                 pending_images,
                 pending_rasterization_images,
                 pending_svg_elements_for_serialization,
@@ -1975,12 +1980,15 @@ impl LayoutThread {
         {
             changes.remember_candidates(&mut candidates, None);
             let mut pending = self.pending_effect_updates.borrow_mut();
-            for update in updates {
-                let entry = pending.entry(update.key).or_insert(EffectUpdate {
-                    key: update.key,
-                    transform: None,
-                    opacity: None,
-                });
+            for (update, fragment) in updates {
+                let (entry, _) = pending.entry(update.key).or_insert((
+                    EffectUpdate {
+                        key: update.key,
+                        transform: None,
+                        opacity: None,
+                    },
+                    fragment,
+                ));
                 entry.transform = update.transform.or(entry.transform);
                 entry.opacity = update.opacity.or(entry.opacity);
             }
@@ -1992,23 +2000,37 @@ impl LayoutThread {
 
     /// Send effects that were updated by this or an earlier reflow, if no display list
     /// was built that contains them.
-    fn send_effect_updates(&self, reflow_request: &ReflowRequest) -> bool {
+    ///
+    /// Returns whether there were any, and whether `Paint` was also given their future values.
+    fn send_effect_updates(&self, reflow_request: &ReflowRequest) -> (bool, bool) {
         if !self.necessary_reflow_phases(&reflow_request.reflow_goal)
             .contains(ReflowPhases::DisplayListConstruction)
         {
-            return false;
+            return (false, false);
         }
         let updates = std::mem::take(&mut *self.pending_effect_updates.borrow_mut());
         if updates.is_empty() {
-            return false;
+            return (false, false);
         }
+        let playback = reflow_request.effect_playback.and_then(|(start, duration)| {
+            prepare_playback(
+                self.stacking_context_tree.borrow_mut().as_mut()?,
+                updates.values().map(|(_, fragment)| fragment),
+                &reflow_request.animations,
+                reflow_request.animation_timeline_value,
+                start,
+                duration,
+            )
+        });
+        let has_playback = playback.is_some();
         self.paint_api.update_effects(
             self.webview_id,
             self.id,
             reflow_request.epoch,
-            updates.into_values().collect(),
+            updates.into_values().map(|(update, _)| update).collect(),
+            playback,
         );
-        true
+        (true, has_playback)
     }
 
     fn build_stacking_context_tree_for_reflow(&self, reflow_request: &ReflowRequest) -> bool {

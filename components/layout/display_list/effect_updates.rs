@@ -13,14 +13,19 @@ use std::hash::Hasher;
 use std::sync::Arc;
 
 use malloc_size_of_derive::MallocSizeOf;
-use paint_api::EffectUpdate;
+use paint_api::display_list::SpatialTreeNodeInfo;
+use paint_api::{EffectPlayback, EffectTrack, EffectUpdate};
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHasher};
 use servo_arc::Arc as ServoArc;
+use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::ScrollTreeNodeId;
+use style::animation::{AnimationSetKey, DocumentAnimationSet};
 use style::properties::ComputedValues;
+use style::properties::animated_properties::AnimationValue;
+use style::values::animated::ToAnimatedValue;
 use webrender_api::PipelineId;
-use webrender_api::units::{LayoutPoint, LayoutRect};
+use webrender_api::units::{LayoutPoint, LayoutRect, LayoutTransform};
 
 use crate::display_list::conversions::ToWebRender;
 use crate::display_list::stacking_context::StackingContextTree;
@@ -29,6 +34,9 @@ use crate::fragment_tree::{
 };
 use crate::layout_box_base::LayoutBoxBase;
 use crate::style_ext::ComputedValuesExt;
+
+/// The time between two values that `Paint` interpolates.
+const PLAYBACK_INTERVAL: f64 = 1. / 60.;
 
 type SelectedStyle = Option<ServoArc<ComputedValues>>;
 
@@ -154,7 +162,7 @@ impl EffectChanges {
         &self,
         stacking_context_tree: &mut StackingContextTree,
         fragment_tree: &FragmentTree,
-    ) -> Option<Vec<EffectUpdate>> {
+    ) -> Option<Vec<(EffectUpdate, Arc<BoxFragment>)>> {
         if self.has_other_changes || self.changes.is_empty() {
             return None;
         }
@@ -217,16 +225,19 @@ impl EffectChanges {
                 visibility.push((node, rect, is_visible(stacking_context_tree, node, &rect)));
             }
             if opacity.is_some() || transform.is_some() {
-                updates.push(EffectUpdate {
-                    key: binding.key,
-                    transform,
-                    opacity,
-                });
+                updates.push((
+                    EffectUpdate {
+                        key: binding.key,
+                        transform,
+                        opacity,
+                    },
+                    fragment.clone(),
+                ));
             }
         }
 
         let scroll_tree = &mut stacking_context_tree.paint_info.scroll_tree;
-        for update in &updates {
+        for (update, _) in &updates {
             if let Some((node, transform)) = update.transform &&
                 !scroll_tree.set_reference_frame_transform(node, transform)
             {
@@ -286,6 +297,210 @@ impl EffectChanges {
             }
         }
     }
+}
+
+/// Calculate the values of all running animations from `now` on, if `Paint` can show them without
+/// any help. That's the case if every animating box has just been updated, and if none of the
+/// future values would have made [`EffectChanges::apply`] return `None`.
+pub(crate) fn prepare_playback<'a>(
+    tree: &mut StackingContextTree,
+    boxes: impl ExactSizeIterator<Item = &'a Arc<BoxFragment>>,
+    animations: &DocumentAnimationSet,
+    now: f64,
+    start: CrossProcessInstant,
+    duration: f64,
+) -> Option<EffectPlayback> {
+    struct Target {
+        track: EffectTrack,
+        current: Option<LayoutTransform>,
+        rect: LayoutRect,
+        was_visible: bool,
+    }
+
+    let sets = animations.sets.read();
+    if sets
+        .values()
+        .filter(|set| set.needs_animation_ticks())
+        .count() !=
+        boxes.len()
+    {
+        return None;
+    }
+
+    let count = (duration / PLAYBACK_INTERVAL) as usize + 1;
+    let mut targets = Vec::with_capacity(boxes.len());
+    for fragment in boxes {
+        let binding = tree.effect_bindings.get(&FragmentAddress::new(fragment))?;
+        let tag = fragment.base.tag?;
+        if binding.is_collapsed || tag.pseudo_element_chain.secondary().is_some() {
+            return None;
+        }
+        let set = sets.get(&AnimationSetKey::new(
+            tag.node,
+            tag.pseudo_element_chain.primary(),
+        ))?;
+        if !set.needs_animation_ticks() {
+            return None;
+        }
+
+        let border_rect = fragment.border_rect();
+        let fragment_style = fragment.style().clone();
+        let style_at = |time: f64| -> Option<ComputedValues> {
+            let mut style = (*fragment_style).clone();
+            for value in set.get_value_map_for_active_animations(time)?.into_values() {
+                match value {
+                    AnimationValue::Opacity(value) => style
+                        .mutate_effects()
+                        .set_opacity(ToAnimatedValue::from_animated_value(value)),
+                    AnimationValue::Transform(value) => style
+                        .mutate_box()
+                        .set_transform(ToAnimatedValue::from_animated_value(value)),
+                    AnimationValue::Rotate(value) => style
+                        .mutate_box()
+                        .set_rotate(ToAnimatedValue::from_animated_value(value)),
+                    AnimationValue::Scale(value) => style
+                        .mutate_box()
+                        .set_scale(ToAnimatedValue::from_animated_value(value)),
+                    AnimationValue::Translate(value) => style
+                        .mutate_box()
+                        .set_translate(ToAnimatedValue::from_animated_value(value)),
+                    _ => return None,
+                }
+            }
+            Some(style)
+        };
+
+        // The values could be overridden by other rules.
+        let current_style = style_at(now)?;
+        if !same_transform(&current_style, &fragment_style) ||
+            current_style.get_effects().opacity != fragment_style.get_effects().opacity
+        {
+            return None;
+        }
+
+        let mut track = EffectTrack {
+            key: binding.key,
+            node: binding.node,
+            transforms: Vec::new(),
+            opacities: Vec::new(),
+        };
+        let current =
+            BoxFragment::transform_matrix_for_style(&current_style, &border_rect);
+        for index in 0..count {
+            let style = style_at(now + index as f64 * PLAYBACK_INTERVAL)?;
+            let opacity = style.get_effects().opacity;
+            if binding.has_opacity {
+                if opacity <= 0. || opacity >= 1. {
+                    return None;
+                }
+                track.opacities.push(opacity);
+            } else if opacity != current_style.get_effects().opacity {
+                return None;
+            }
+            if binding.node.is_some() {
+                track.transforms.push(
+                    BoxFragment::transform_matrix_for_style(&style, &border_rect)
+                        .filter(|transform| transform.is_invertible())?,
+                );
+            } else if !same_transform(&current_style, &style) {
+                return None;
+            }
+        }
+
+        let mut target = Target {
+            track,
+            current,
+            rect: LayoutRect::zero(),
+            was_visible: false,
+        };
+        if let Some(node) = binding.node {
+            // Boxes in other scroll containers can change how far those scroll.
+            let scroll_tree = &tree.paint_info.scroll_tree;
+            let mut ancestor = Some(node);
+            let mut scroll_nodes = 0;
+            while let Some(id) = ancestor {
+                let node = scroll_tree.get_node(id);
+                match node.info {
+                    SpatialTreeNodeInfo::Scroll(..) => scroll_nodes += 1,
+                    SpatialTreeNodeInfo::Sticky(..) => return None,
+                    SpatialTreeNodeInfo::ReferenceFrame(..) => {},
+                }
+                ancestor = node.parent;
+            }
+            if scroll_nodes > 1 {
+                return None;
+            }
+
+            let rect = border_rect.union(&fragment.with_style().scrollable_overflow());
+            target.rect = fragment
+                .offset_by_cumulative_content_offset(
+                    &rect,
+                    CumulativeContentRectCalculation::AlreadyDoneWithStackingContextTree,
+                )
+                .to_webrender();
+            target.was_visible = is_visible(tree, node, &target.rect);
+        }
+        targets.push(target);
+    }
+
+    // The box does not determine the size of the scrollable area while it's inside of it.
+    let root = tree.paint_info.root_scroll_node_id;
+    let scroll_area = tree.scrollable_overflow.to_webrender();
+    let is_inside = |tree: &StackingContextTree, target: &Target| {
+        let Some(node) = target.track.node else {
+            return true;
+        };
+        let scroll_tree = &tree.paint_info.scroll_tree;
+        let to_viewport = scroll_tree.cumulative_node_to_root_transform(node);
+        let scroll_offset = scroll_tree
+            .cumulative_node_to_root_transform(root)
+            .to_transform()
+            .transform_point2d(LayoutPoint::zero());
+        to_viewport
+            .to_transform()
+            .outer_transformed_box2d(&target.rect)
+            .zip(scroll_offset)
+            .is_some_and(|(rect, offset)| {
+                let rect = rect.translate(-offset.to_vector());
+                rect.min.x > scroll_area.min.x &&
+                    rect.min.y > scroll_area.min.y &&
+                    rect.max.x < scroll_area.max.x &&
+                    rect.max.y < scroll_area.max.y
+            })
+    };
+    let set_transforms = |tree: &mut StackingContextTree, index: Option<usize>| {
+        for target in &targets {
+            let transform = index.map_or(target.current, |index| {
+                target.track.transforms.get(index).copied()
+            });
+            if let (Some(node), Some(transform)) = (target.track.node, transform) {
+                tree.paint_info
+                    .scroll_tree
+                    .set_reference_frame_transform(node, transform);
+            }
+        }
+    };
+    let mut possible = targets.iter().all(|target| is_inside(tree, target));
+    for index in 0..count {
+        if !possible {
+            break;
+        }
+        set_transforms(tree, Some(index));
+        possible = targets.iter().all(|target| {
+            is_inside(tree, target) &&
+                target.track.node.is_none_or(|node| {
+                    is_visible(tree, node, &target.rect) == target.was_visible
+                })
+        });
+    }
+    set_transforms(tree, None);
+
+    possible.then(|| EffectPlayback {
+        start,
+        interval: PLAYBACK_INTERVAL,
+        count,
+        tracks: targets.into_iter().map(|target| target.track).collect(),
+    })
 }
 
 fn is_visible(tree: &StackingContextTree, node: ScrollTreeNodeId, rect: &LayoutRect) -> bool {

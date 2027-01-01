@@ -15,6 +15,7 @@ use malloc_size_of_derive::MallocSizeOf;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use servo_base::Epoch;
+use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{PainterId, PipelineId, ScrollTreeNodeId, WebViewId};
 use smallvec::SmallVec;
 use strum::IntoStaticStr;
@@ -56,6 +57,30 @@ pub struct EffectUpdate {
     /// The node of the reference frame in the scroll tree and its new transform.
     pub transform: Option<(ScrollTreeNodeId, LayoutTransform)>,
     pub opacity: Option<f32>,
+}
+
+/// The future values of a box in an [`EffectPlayback`]. Values that do not change are empty.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct EffectTrack {
+    /// The key of the property bindings for this box in the current display list.
+    pub key: u64,
+    /// The node of the reference frame in the scroll tree, if there are any transforms.
+    pub node: Option<ScrollTreeNodeId>,
+    pub transforms: Vec<LayoutTransform>,
+    pub opacities: Vec<f32>,
+}
+
+/// Values of animations that `Paint` can show on its own for a while, until script changes
+/// anything or they come to an end.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct EffectPlayback {
+    /// The time of the first value of every track.
+    pub start: CrossProcessInstant,
+    /// The time between two values.
+    pub interval: f64,
+    /// The number of values in every track that is not empty.
+    pub count: usize,
+    pub tracks: Vec<EffectTrack>,
 }
 
 /// Sends messages to `Paint`.
@@ -165,7 +190,13 @@ pub enum PaintMessage {
         display_list_data_receiver: GenericReceiver<SerializableDisplayListPayload>,
     },
     /// Change transforms and opacities in the current display list of a pipeline.
-    UpdateEffects(WebViewId, PipelineId, Epoch, Vec<EffectUpdate>),
+    UpdateEffects(
+        WebViewId,
+        PipelineId,
+        Epoch,
+        Vec<EffectUpdate>,
+        Option<EffectPlayback>,
+    ),
     /// Ask the renderer to generate a frame for the current set of display lists
     /// from the given `PainterId`s that have been sent to the renderer.
     GenerateFrame(Vec<PainterId>),
@@ -416,12 +447,14 @@ impl CrossProcessPaintApi {
         pipeline_id: PipelineId,
         epoch: Epoch,
         updates: Vec<EffectUpdate>,
+        playback: Option<EffectPlayback>,
     ) {
         if let Err(error) = self.0.send(PaintMessage::UpdateEffects(
             webview_id,
             pipeline_id,
             epoch,
             updates,
+            playback,
         )) {
             warn!("Error updating effects: {error}");
         }

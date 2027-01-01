@@ -1495,7 +1495,14 @@ impl BoxFragment {
         &self,
         border_rect: &Rect<Au, CSSPixel>,
     ) -> Option<LayoutTransform> {
-        let style = self.style();
+        Self::transform_matrix_for_style(&self.style(), border_rect)
+    }
+
+    /// Returns the 4D matrix that a fragment with this style and size would have.
+    pub(crate) fn transform_matrix_for_style(
+        style: &ComputedValues,
+        border_rect: &Rect<Au, CSSPixel>,
+    ) -> Option<LayoutTransform> {
         let list = &style.get_box().transform;
         let length_rect = au_rect_to_length_rect(border_rect);
         // https://drafts.csswg.org/css-transforms-2/#individual-transforms

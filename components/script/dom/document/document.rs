@@ -5920,6 +5920,24 @@ impl Document {
         &self.animation_manager
     }
 
+    /// If `Paint` showed animations on its own, let script see their current values from now on.
+    pub(crate) fn end_effect_playback(&self, no_gc: &NoGC) {
+        if self.animation_manager.take_effect_playback() {
+            self.timeline.update(self.window());
+            self.maybe_mark_animating_nodes_as_dirty(no_gc);
+        }
+    }
+
+    /// Whether any of these nodes contains or is the target of an [`IntersectionObserver`].
+    /// Frames also observe whether they intersect the viewport.
+    pub(crate) fn observes_intersections_within(&self, nodes: &FxHashSet<OpaqueNode>) -> bool {
+        self.iframes.iter().next().is_some() ||
+            self.intersection_observers
+                .borrow()
+                .iter()
+                .any(|observer| observer.observes_within(nodes))
+    }
+
     pub(crate) fn update_animations_post_reflow(&self, cx: &mut JSContext) {
         let current_timeline_value = self.current_animation_timeline_value();
         self.animation_manager

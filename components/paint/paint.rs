@@ -518,9 +518,9 @@ impl Paint {
                     );
                 }
             },
-            PaintMessage::UpdateEffects(webview_id, pipeline_id, epoch, updates) => {
+            PaintMessage::UpdateEffects(webview_id, pipeline_id, epoch, updates, playback) => {
                 if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
-                    painter.update_effects(webview_id, pipeline_id, epoch, updates);
+                    painter.update_effects(webview_id, pipeline_id, epoch, updates, playback);
                 }
             },
             PaintMessage::GenerateFrame(painter_ids) => {

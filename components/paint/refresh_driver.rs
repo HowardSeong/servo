@@ -12,6 +12,7 @@ use std::time::Duration;
 use crossbeam_channel::{RecvTimeoutError, Sender};
 use embedder_traits::{EventLoopWaker, RefreshDriver};
 use log::warn;
+use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::threadboost::{BoostAffinity, ThreadPriority, boost_thread};
 use servo_constellation_traits::EmbedderToConstellationMessage;
 use timers::{BoxedTimerCallback, TimerEventRequest, TimerScheduler};
@@ -180,6 +181,13 @@ impl RefreshDriverObserver for AnimationRefreshDriverObserver {
         if animating_webviews.is_empty() {
             self.animating.set(false);
             return false;
+        }
+
+        let now = CrossProcessInstant::now();
+        painter.advance_effect_playbacks(now);
+        let animating_webviews = painter.webviews_needing_animation_ticks(now);
+        if animating_webviews.is_empty() {
+            return true;
         }
 
         // Request new animation frames from all animating WebViews.

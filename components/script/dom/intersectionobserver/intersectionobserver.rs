@@ -15,8 +15,10 @@ use script_bindings::callback::{RootedCallback, TracedCallback};
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 use layout_api::BoxAreaType;
+use rustc_hash::FxHashSet;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_geometry::f32_rect_to_au_rect;
+use style::dom::OpaqueNode;
 use style::parser::Parse;
 use style::stylesheets::CssRuleType;
 use style::values::computed::Overflow;
@@ -43,6 +45,7 @@ use crate::dom::document::{Document, RenderingUpdateReason};
 use crate::dom::domrectreadonly::DOMRectReadOnly;
 use crate::dom::element::Element;
 use crate::dom::intersectionobserverentry::IntersectionObserverEntry;
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::svg::svgsvgelement::SVGSVGElement;
 use crate::dom::window::Window;
@@ -315,6 +318,16 @@ impl IntersectionObserver {
     }
 
     /// <https://w3c.github.io/IntersectionObserver/#observe-target-element>
+    /// Whether any target is one of these nodes or is inside of them.
+    pub(crate) fn observes_within(&self, nodes: &FxHashSet<OpaqueNode>) -> bool {
+        self.observation_targets.borrow().iter().any(|target| {
+            target
+                .upcast::<Node>()
+                .inclusive_ancestors(ShadowIncluding::Yes)
+                .any(|node| nodes.contains(&node.to_opaque()))
+        })
+    }
+
     fn observe_target_element(&self, target: &Element, no_gc: &NoGC) {
         // Step 1
         // > If target is in observer’s internal [[ObservationTargets]] slot, return.

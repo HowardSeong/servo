@@ -91,7 +91,7 @@ mod painted_region;
 mod stacking_context;
 
 pub(crate) use effect_updates::{
-    EffectBinding, EffectCandidates, EffectChanges, FragmentAddress,
+    EffectBinding, EffectCandidates, EffectChanges, FragmentAddress, prepare_playback,
 };
 pub(crate) use hit_test::{ClosestFragmentSearch, HitTest};
 pub(crate) use mask::MaskImages;

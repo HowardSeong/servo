@@ -57,6 +57,11 @@ use crate::event_loop::script_thread::with_script_thread;
 /// How often to check whether images outside of the viewport came close to it.
 const DISTANT_IMAGE_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 
+/// The range of seconds for which `Paint` is given values of animations in advance.
+const MINIMUM_EFFECT_PLAYBACK: f64 = 0.2;
+const MAXIMUM_EFFECT_PLAYBACK: f64 = 1.;
+const EFFECT_PLAYBACK_RETRY_DELAY: Duration = Duration::from_millis(500);
+
 /// The set of animations for a document.
 #[derive(Default, JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
@@ -83,6 +88,12 @@ pub(crate) struct AnimationManager {
 
     /// Whether any animations finished that were not marked as dirty since then.
     has_newly_finished_animations: Cell<bool>,
+
+    /// Until when `Paint` shows all animations without any help from script, if it does.
+    effect_playback_end: Cell<Option<Instant>>,
+
+    /// When to ask layout again, if it could not prepare such a playback.
+    next_effect_playback_attempt: Cell<Option<Instant>>,
 
     /// A map of nodes with in-progress CSS transitions or pending events.
     rooted_animation_nodes: DomRefCell<FxHashMap<NoTrace<OpaqueNode>, Dom<Node>>>,
@@ -120,6 +131,8 @@ impl AnimationManager {
             scroll_timelines_may_have_changed: Cell::new(false),
             scroll_timelines_are_settled: Cell::new(false),
             has_newly_finished_animations: Cell::new(false),
+            effect_playback_end: Cell::new(None),
+            next_effect_playback_attempt: Cell::new(None),
             rooted_animation_nodes: Default::default(),
             rooted_image_nodes: Default::default(),
             pending_events: Default::default(),
@@ -689,8 +702,68 @@ impl AnimationManager {
             })
     }
 
+    /// For how many seconds `Paint` may show all animations on its own, if it can. Nothing that
+    /// script can notice may happen during this time, such as the end of an iteration.
+    pub(crate) fn possible_effect_playback(&self, document: &Document, now: f64) -> Option<f64> {
+        if !self.has_running_animations.get() ||
+            document.has_active_request_animation_frame_callbacks() ||
+            self.next_effect_playback_attempt
+                .get()
+                .is_some_and(|time| Instant::now() < time)
+        {
+            return None;
+        }
+
+        let mut end = now + MAXIMUM_EFFECT_PLAYBACK;
+        let sets = self.sets.sets.read();
+        let mut nodes = FxHashSet::default();
+        for (key, set) in sets.iter().filter(|(_, set)| set.needs_animation_ticks()) {
+            if !set.transitions.is_empty() {
+                return None;
+            }
+            for animation in &set.animations {
+                if animation.state != AnimationState::Running ||
+                    !animation.timeline.is_auto() ||
+                    animation.script_controlled ||
+                    animation.duration < MINIMUM_EFFECT_PLAYBACK
+                {
+                    return None;
+                }
+                end = end.min(animation.started_at + animation.current_iteration_duration());
+            }
+            nodes.insert(key.node);
+        }
+        drop(sets);
+
+        let duration = end - now;
+        (duration >= MINIMUM_EFFECT_PLAYBACK && !document.observes_intersections_within(&nodes))
+            .then_some(duration)
+    }
+
+    pub(crate) fn set_effect_playback(&self, duration: Option<f64>) {
+        let now = Instant::now();
+        self.effect_playback_end
+            .set(duration.map(|duration| now + Duration::from_secs_f64(duration)));
+        self.next_effect_playback_attempt
+            .set(duration.is_none().then(|| now + EFFECT_PLAYBACK_RETRY_DELAY));
+    }
+
+    /// `Paint` is ahead of the animation timeline while it shows the animations on its own.
+    /// Returns whether it did, so that the timeline has to be updated before script runs.
+    pub(crate) fn take_effect_playback(&self) -> bool {
+        self.effect_playback_end.take().is_some()
+    }
+
+    /// Whether script has to produce the next frame of any animation.
+    pub(crate) fn needs_frames_from_script(&self) -> bool {
+        self.needs_frames() &&
+            self.effect_playback_end
+                .get()
+                .is_none_or(|end| Instant::now() >= end)
+    }
+
     /// Whether any animation can change in the next frame if nothing else happens.
-    pub(crate) fn needs_frames(&self) -> bool {
+    fn needs_frames(&self) -> bool {
         self.sets
             .sets
             .read()

@@ -777,6 +777,8 @@ pub struct ReflowResult {
     pub clamped_scroll_frames: Vec<ExternalScrollId>,
     /// The phases that were run during this reflow.
     pub reflow_phases_run: ReflowPhasesRun,
+    /// Whether `Paint` was given the values for the requested playback of animations.
+    pub started_effect_playback: bool,
     pub reflow_statistics: ReflowStatistics,
     /// The list of images that were encountered that are in progress.
     pub pending_images: Vec<PendingImage>,
@@ -903,6 +905,9 @@ pub struct ReflowRequest {
     pub animation_timeline_value: f64,
     /// The set of animations for this document.
     pub animations: DocumentAnimationSet,
+    /// If `Paint` may show the animations on its own after this reflow, the time of the
+    /// current animation timeline value and for how many seconds.
+    pub effect_playback: Option<(CrossProcessInstant, f64)>,
     /// An [`AnimatingImages`] struct used to track images that are animating.
     pub animating_images: Arc<RwLock<AnimatingImages>>,
     /// The node highlighted by the devtools, if any

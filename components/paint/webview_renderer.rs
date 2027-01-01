@@ -21,6 +21,7 @@ use paint_api::viewport_description::{
 };
 use paint_api::{PipelineExitSource, SendableFrameTree, WebViewTrait};
 use rustc_hash::FxHashMap;
+use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{PipelineId, WebViewId};
 use servo_constellation_traits::{
     EmbedderToConstellationMessage, ScrollStateUpdate, WindowSizeType,
@@ -192,6 +193,14 @@ impl WebViewRenderer {
     /// are never considered to be animating.
     pub(crate) fn animating(&self) -> bool {
         self.animating && !self.hidden()
+    }
+
+    /// Whether the script of any pipeline has to be asked for every frame of its animations.
+    pub(crate) fn needs_animation_ticks(&self, now: CrossProcessInstant) -> bool {
+        self.animating() &&
+            self.pipelines
+                .values()
+                .any(|details| details.needs_animation_ticks(now))
     }
 
     pub(crate) fn hidden(&self) -> bool {
