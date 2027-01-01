@@ -18,6 +18,7 @@ use net_traits::{
 };
 use pixels::CorsStatus;
 use servo_arc::Arc;
+use servo_base::threadpool::ThreadPool;
 use servo_config::pref;
 use servo_url::ServoUrl;
 use style::context::QuirksMode;
@@ -591,7 +592,9 @@ impl ElementStylesheetLoader<'_> {
                 if let Some(thread_pool) = thread_pool.as_ref() {
                     thread_pool.spawn(parse_stylesheet);
                 } else {
-                    parse_stylesheet();
+                    // There is no style thread pool if styles are computed on the script thread.
+                    // Stylesheets can still be parsed while the script thread does other work.
+                    ThreadPool::global().spawn(parse_stylesheet);
                 }
             },
         };
