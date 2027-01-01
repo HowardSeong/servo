@@ -543,6 +543,9 @@ pub(crate) struct Document {
     current_script: MutNullableDom<HTMLScriptElement>,
     #[no_trace]
     current_the_end_loading_phase: Cell<TheEndLoadingPhase>,
+    /// The number of queued tasks that could be followed by the `load` event without having to
+    /// wait for anything else.
+    queued_load_completion_tasks: Cell<usize>,
     /// <https://html.spec.whatwg.org/multipage/#pending-parsing-blocking-script>
     pending_parsing_blocking_script: DomRefCell<Option<PendingScript>>,
     /// <https://html.spec.whatwg.org/multipage/#script-blocking-style-sheet-set>
@@ -2589,12 +2592,22 @@ impl Document {
         }
 
         // Step 8. Spin the event loop until there is nothing that delays the load event in the Document.
+        let may_complete = self.current_the_end_loading_phase.get() ==
+            TheEndLoadingPhase::WaitingForLoadEventBlockers &&
+            !self.loader.borrow().is_blocked();
+        if may_complete {
+            self.note_queued_load_completion_task();
+        }
         let document = Trusted::new(self);
         self.owner_global()
             .task_manager()
             .dom_manipulation_task_source()
             .queue(task!(wait_for_load_blockers: move |cx| {
-                document.root().wait_until_load_blockers_have_resolved(cx);
+                let document = document.root();
+                if may_complete {
+                    document.note_started_load_completion_task();
+                }
+                document.wait_until_load_blockers_have_resolved(cx);
             }));
     }
 
@@ -2798,12 +2811,14 @@ impl Document {
         // Step 9. Queue a global task on the DOM manipulation task source given
         // the Document's relevant global object to run the following steps:
         debug!("Document loads are complete.");
+        self.note_queued_load_completion_task();
         let document = Trusted::new(self);
         self.owner_global()
             .task_manager()
             .dom_manipulation_task_source()
             .queue(task!(fire_load_event: move |cx| {
                 let document = document.root();
+                document.note_started_load_completion_task();
                 // Step 9.3. Let window be the Document's relevant global object.
                 let window = document.window();
                 if !window.is_alive() || document.window_detached() {
@@ -3156,6 +3171,26 @@ impl Document {
         self.wait_until_asap_scripts_have_executed();
     }
 
+    fn note_queued_load_completion_task(&self) {
+        self.queued_load_completion_tasks
+            .set(self.queued_load_completion_tasks.get() + 1);
+    }
+
+    fn note_started_load_completion_task(&self) {
+        self.queued_load_completion_tasks
+            .set(self.queued_load_completion_tasks.get().saturating_sub(1));
+    }
+
+    /// Whether to run the queued tasks that complete the load before the next rendering update.
+    /// This never delays the first contentful paint.
+    pub(crate) fn should_complete_load_before_rendering(&self) -> bool {
+        self.queued_load_completion_tasks.get() > 0 &&
+            self.interactive_time
+                .borrow()
+                .first_contentful_paint()
+                .is_some()
+    }
+
     fn has_finished_all_asap_scripts(&self) -> bool {
         self.asap_scripts_set.borrow().is_empty() && self.asap_in_order_scripts_list.is_empty()
     }
@@ -3170,12 +3205,14 @@ impl Document {
         // Step 7. Spin the event loop until the set of scripts that will execute as soon as possible
         // and the list of scripts that will execute in order as soon as possible are empty.
         if self.has_finished_all_asap_scripts() {
+            self.note_queued_load_completion_task();
             let document = Trusted::new(self);
             self.owner_global()
                 .task_manager()
                 .dom_manipulation_task_source()
                 .queue(task!(transition_away_from_asap_scripts: move |cx| {
                     let document = document.root();
+                    document.note_started_load_completion_task();
                     // Ensure that if this task is fired multiple times, we only progress the
                     // end of loading phase once.
                     if document.current_the_end_loading_phase.get() !=
@@ -4770,6 +4807,7 @@ impl Document {
             ready_state: Cell::new(DocumentReadyState::Complete),
             current_script: Default::default(),
             current_the_end_loading_phase: Default::default(),
+            queued_load_completion_tasks: Default::default(),
             pending_parsing_blocking_script: Default::default(),
             script_blocking_stylesheet_set: Default::default(),
             preferred_style_set: Default::default(),

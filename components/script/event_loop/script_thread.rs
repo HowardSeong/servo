@@ -1549,18 +1549,13 @@ impl ScriptThread {
         None
     }
 
-    /// Handle incoming messages from other tasks and the task queue.
-    fn handle_messages(&self, cx: &mut JSContext) -> ControlFlow<()> {
+    /// Handle this event and all others that are pending by now.
+    fn handle_events(&self, cx: &mut JSContext, event: MixedMessage) -> ControlFlow<()> {
         // Prioritize rendering tasks and others, and gather all other events as `sequential`.
         let mut sequential: SmallVec<[MixedMessage; 10]> = SmallVec::new();
 
-        // Notify the background-hang-monitor we are waiting for an event.
-        self.background_hang_monitor.notify_wait();
-
-        // Receive at least one message so we don't spinloop.
-        debug!("Waiting for event.");
         let fully_active = self.get_fully_active_document_ids();
-        let mut next = self.receive_task_or_run_idle_callback(cx, &fully_active);
+        let mut next = Some(event);
 
         while let Some(event) = next {
             debug!("Handling event: {event:?}");
@@ -1613,7 +1608,43 @@ impl ScriptThread {
                 return result;
             }
         }
+        ControlFlow::Continue(())
+    }
+
+    /// Handle incoming messages from other tasks and the task queue.
+    fn handle_messages(&self, cx: &mut JSContext) -> ControlFlow<()> {
+        // Notify the background-hang-monitor we are waiting for an event.
+        self.background_hang_monitor.notify_wait();
+
+        // Receive at least one message so we don't spinloop.
+        debug!("Waiting for event.");
+        let fully_active = self.get_fully_active_document_ids();
+        let event = self.receive_task_or_run_idle_callback(cx, &fully_active);
+        if let Some(event) = event &&
+            self.handle_events(cx, event).is_break()
+        {
+            return ControlFlow::Break(());
+        }
         debug!("Done processing messages");
+
+        // A rendering update in between each of the last few tasks of a load would delay the `load`
+        // event for no reason. The event loop can choose when there is a rendering opportunity.
+        for _ in 0..3 {
+            let should_wait = self.needs_rendering_update.load(Ordering::Relaxed) &&
+                self.documents.borrow().iter().any(|(_, document)| {
+                    document.should_complete_load_before_rendering() && document.is_fully_active()
+                });
+            if !should_wait {
+                break;
+            }
+            let fully_active = self.get_fully_active_document_ids();
+            let Some(event) = self.receivers.try_recv(&self.task_queue, &fully_active) else {
+                break;
+            };
+            if self.handle_events(cx, event).is_break() {
+                return ControlFlow::Break(());
+            }
+        }
 
         for (_, doc) in self.documents.borrow().iter() {
             let window = doc.window();
