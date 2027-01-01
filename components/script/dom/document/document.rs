@@ -6008,6 +6008,8 @@ impl Document {
         self.animation_manager
             .update_for_new_timeline_value(&self.window, current_timeline_value);
         self.maybe_mark_animating_nodes_as_dirty(cx.no_gc());
+        self.animation_manager
+            .update_presence_after_sampling(&self.window);
 
         let timing = current_timeline_value * 1000.;
         self.run_animation_callbacks(cx, timing, |callback| {

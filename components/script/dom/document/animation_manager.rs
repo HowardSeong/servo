@@ -74,6 +74,16 @@ pub(crate) struct AnimationManager {
     /// Whether or not we have animations that are running.
     has_running_animations: Cell<bool>,
 
+    /// Whether there was a reflow since the scroll timelines were last sampled. Scrolling always
+    /// leads to a rendering update, so nothing else can make animations on them progress.
+    scroll_timelines_may_have_changed: Cell<bool>,
+
+    /// Whether there was no reflow between the last two samples of the scroll timelines.
+    scroll_timelines_are_settled: Cell<bool>,
+
+    /// Whether any animations finished that were not marked as dirty since then.
+    has_newly_finished_animations: Cell<bool>,
+
     /// A map of nodes with in-progress CSS transitions or pending events.
     rooted_animation_nodes: DomRefCell<FxHashMap<NoTrace<OpaqueNode>, Dom<Node>>>,
 
@@ -107,6 +117,9 @@ impl AnimationManager {
             sets: Default::default(),
             animating_images: Default::default(),
             has_running_animations: Cell::new(false),
+            scroll_timelines_may_have_changed: Cell::new(false),
+            scroll_timelines_are_settled: Cell::new(false),
+            has_newly_finished_animations: Cell::new(false),
             rooted_animation_nodes: Default::default(),
             rooted_image_nodes: Default::default(),
             pending_events: Default::default(),
@@ -147,11 +160,26 @@ impl AnimationManager {
         self.timeline_value_at_last_dirty
             .set(current_timeline_value);
 
+        let has_newly_finished = self.has_newly_finished_animations.replace(false);
         let sets = self.sets.sets.read();
         let rooted_nodes = self.rooted_animation_nodes.borrow();
         for node in sets
-            .keys()
-            .filter_map(|key| rooted_nodes.get(&NoTrace(key.node)))
+            .iter()
+            .filter(|(_, set)| {
+                // Animations on scroll timelines are marked when they are sampled, and those that
+                // script controls when it does. Others only change while they are running.
+                !set.transitions.is_empty()
+                    || set.animations.iter().any(|animation| {
+                        animation.timeline.is_auto()
+                            && !animation.script_controlled
+                            && (matches!(
+                                animation.state,
+                                AnimationState::Pending | AnimationState::Running
+                            ) || has_newly_finished
+                                && animation.state == AnimationState::Finished)
+                    })
+            })
+            .filter_map(|(key, _)| rooted_nodes.get(&NoTrace(key.node)))
         {
             node.dirty(no_gc, NodeDamage::Style);
         }
@@ -161,6 +189,8 @@ impl AnimationManager {
 
     /// Geometry queries may flush layout. Never hold the animation lock across them.
     pub(crate) fn sample_scroll_timelines(&self, cx: &mut js::context::JSContext) {
+        self.scroll_timelines_are_settled
+            .set(!self.scroll_timelines_may_have_changed.replace(false));
         self.sample_scroll_progress(cx, false);
     }
 
@@ -348,6 +378,7 @@ impl AnimationManager {
         window: &Window,
         now: f64,
     ) {
+        self.scroll_timelines_may_have_changed.set(true);
         let mut canceled = Vec::new();
         let mut sets = self.sets.sets.write();
         {
@@ -397,7 +428,7 @@ impl AnimationManager {
         // up space as soon as we are no longer tracking any animations for
         // a node.
         sets.retain(|_, state| !state.is_empty());
-        let have_running_animations = sets.values().any(|state| state.needs_animation_ticks());
+        let have_running_animations = sets.values().any(|set| self.needs_frames_for_set(set));
         drop(sets);
 
         // Cancel reflected effects after dropping the Stylo lock. This also
@@ -643,6 +674,41 @@ impl AnimationManager {
         }
     }
 
+    fn needs_frames_for_set(&self, set: &ElementAnimationSet) -> bool {
+        let is_active =
+            |state: &AnimationState| matches!(state, AnimationState::Pending | AnimationState::Running);
+        set.transitions
+            .iter()
+            .any(|transition| is_active(&transition.state))
+            || set.animations.iter().any(|animation| {
+                // Script requests its own frames for the animations that it controls.
+                is_active(&animation.state)
+                    && !animation.script_controlled
+                    && (animation.timeline.is_auto()
+                        || self.scroll_timelines_may_have_changed.get())
+            })
+    }
+
+    /// Whether any animation can change in the next frame if nothing else happens.
+    pub(crate) fn needs_frames(&self) -> bool {
+        self.sets
+            .sets
+            .read()
+            .values()
+            .any(|set| self.needs_frames_for_set(set))
+    }
+
+    /// Stop requesting frames if no animation needs them any more. Pages that change something
+    /// in every frame need frames again after each of them, so wait for one without a reflow.
+    pub(crate) fn update_presence_after_sampling(&self, window: &Window) {
+        if self.has_running_animations.get() &&
+            self.scroll_timelines_are_settled.get() &&
+            !self.needs_frames()
+        {
+            self.update_running_animations_presence(window, false);
+        }
+    }
+
     fn update_running_animations_presence(&self, window: &Window, new_value: bool) {
         let had_running_animations = self.has_running_animations.get();
         if new_value == had_running_animations {
@@ -732,6 +798,7 @@ impl AnimationManager {
                 && animation.has_ended(now)
             {
                 animation.state = AnimationState::Finished;
+                self.has_newly_finished_animations.set(true);
                 self.add_animation_event(
                     key,
                     animation,
