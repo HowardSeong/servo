@@ -95,12 +95,13 @@ impl SameFormattingContextBlock {
         layout_context: &LayoutContext<'_>,
         positioning_context: &mut PositioningContext,
         containing_block: &ContainingBlock<'_>,
-        sequential_layout_state: Option<&mut SequentialLayoutState>,
+        mut sequential_layout_state: Option<&mut SequentialLayoutState>,
         collapsible_with_parent_start_margin: Option<CollapsibleWithParentStartMargin>,
         ignore_block_margins_for_stretch: LogicalSides1D<bool>,
         has_inline_parent: bool,
     ) -> WithLogicalRect<Arc<BoxFragment>> {
-        let mut allows_caching = sequential_layout_state.is_none();
+        // The floats inside this block would have to be placed again.
+        let mut allows_caching = sequential_layout_state.is_none() || !self.contains_floats;
 
         if allows_caching &&
             let Some(cached_result) = self
@@ -110,10 +111,16 @@ impl SameFormattingContextBlock {
                     collapsible_with_parent_start_margin,
                     ignore_block_margins_for_stretch,
                     has_inline_parent,
+                    sequential_layout_state.as_deref_mut(),
                 )
         {
             return cached_result;
         };
+
+        let recording = sequential_layout_state
+            .as_deref()
+            .filter(|_| allows_caching)
+            .map(SequentialLayoutState::start_recording);
 
         let positioning_context_length = positioning_context.len();
         let fragment = positioning_context
@@ -126,7 +133,7 @@ impl SameFormattingContextBlock {
                         layout_context,
                         positioning_context,
                         containing_block,
-                        sequential_layout_state,
+                        sequential_layout_state.as_deref_mut(),
                         collapsible_with_parent_start_margin,
                         ignore_block_margins_for_stretch,
                         has_inline_parent,
@@ -134,6 +141,9 @@ impl SameFormattingContextBlock {
                 },
             )
             .map_fragment(Arc::new);
+        let record = sequential_layout_state
+            .zip(recording)
+            .map(|(state, recording)| state.finish_recording(recording));
 
         // We currently do not allow caching `SameFormattingContextBlock` box layout results if they
         // contain absolutely positioned children.
@@ -151,6 +161,7 @@ impl SameFormattingContextBlock {
                 ignore_block_margins_for_stretch,
                 has_inline_parent,
                 fragment.clone(),
+                record,
             );
         }
 

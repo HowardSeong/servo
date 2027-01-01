@@ -24,6 +24,7 @@ use crate::context::LayoutContext;
 use crate::dom::{LayoutBox, WeakLayoutBox};
 use crate::flexbox::CachedFlexItem;
 use crate::flow::CollapsibleWithParentStartMargin;
+use crate::flow::float::{SequentialLayoutRecord, SequentialLayoutState};
 use crate::formatting_contexts::Baselines;
 use crate::fragment_tree::{
     BaseFragmentInfo, BoxFragment, CollapsedBlockMargins, Fragment, FragmentChildren,
@@ -515,6 +516,7 @@ impl LayoutBoxBase {
         collapsible_with_parent_start_margin: Option<CollapsibleWithParentStartMargin>,
         ignore_block_margins_for_stretch: LogicalSides1D<bool>,
         has_inline_parent: bool,
+        sequential_layout_state: Option<&mut SequentialLayoutState>,
     ) -> Option<WithLogicalRect<Arc<BoxFragment>>> {
         if self.cached_layout_result_dirty.load(Ordering::Relaxed) {
             return None;
@@ -539,6 +541,14 @@ impl LayoutBoxBase {
             result.has_inline_parent != has_inline_parent
         {
             return None;
+        }
+
+        match (sequential_layout_state, &result.sequential_layout_record) {
+            (Some(state), Some(record)) if state.matches_record(record) => {
+                state.apply_record(record)
+            },
+            (None, None) => {},
+            _ => return None,
         }
 
         let fragment = result.result.box_fragment.clone();
@@ -571,6 +581,7 @@ impl LayoutBoxBase {
                     ignore_block_margins_for_stretch,
                     has_inline_parent,
                     fragment,
+                    None,
                 )
             });
         }
@@ -583,6 +594,7 @@ impl LayoutBoxBase {
         ignore_block_margins_for_stretch: LogicalSides1D<bool>,
         has_inline_parent: bool,
         fragment: WithLogicalRect<Arc<BoxFragment>>,
+        sequential_layout_record: Option<SequentialLayoutRecord>,
     ) {
         self.cached_layout_result_dirty
             .store(false, Ordering::Relaxed);
@@ -594,6 +606,7 @@ impl LayoutBoxBase {
                     ignore_block_margins_for_stretch,
                     has_inline_parent,
                     fragment,
+                    sequential_layout_record,
                 ),
             ));
     }
@@ -605,6 +618,7 @@ impl LayoutBoxBase {
         ignore_block_margins_for_stretch: LogicalSides1D<bool>,
         has_inline_parent: bool,
         fragment: WithLogicalRect<Arc<BoxFragment>>,
+        sequential_layout_record: Option<SequentialLayoutRecord>,
     ) -> Box<SameFormattingContextBlockLayoutResultAndInputs> {
         let mut original_logical_rect = fragment.logical_rect;
         if self.style.get_box().position == Position::Relative {
@@ -629,6 +643,7 @@ impl LayoutBoxBase {
             collapsible_with_parent_start_margin,
             ignore_block_margins_for_stretch,
             has_inline_parent,
+            sequential_layout_record: sequential_layout_record.map(Box::new),
         })
     }
 
@@ -800,4 +815,6 @@ pub(crate) struct SameFormattingContextBlockLayoutResultAndInputs {
     ignore_block_margins_for_stretch: LogicalSides1D<bool>,
     /// Whether or not this block had an inline parent.
     has_inline_parent: bool,
+    /// How the layout depended on floats, if the block formatting context had any.
+    sequential_layout_record: Option<Box<SequentialLayoutRecord>>,
 }

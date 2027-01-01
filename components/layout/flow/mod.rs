@@ -1528,6 +1528,7 @@ impl IndependentFormattingContext {
                 None, /* collapsible_with_parent_start_margin */
                 ignore_block_margins_for_stretch,
                 has_inline_parent,
+                None, /* sequential_layout_state */
             )
         {
             return cached;

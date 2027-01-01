@@ -6,6 +6,7 @@
 //!
 //! See CSS 2.1 § 9.5.1: <https://www.w3.org/TR/CSS2/visuren.html#float-position>
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::mem;
@@ -15,6 +16,7 @@ use app_units::{Au, MAX_AU, MIN_AU};
 use euclid::num::Zero;
 use malloc_size_of_derive::MallocSizeOf;
 use servo_arc::Arc;
+use smallvec::SmallVec;
 use style::computed_values::float::T as FloatProperty;
 use style::computed_values::position::T as Position;
 use style::logical_geometry::WritingMode;
@@ -27,7 +29,7 @@ use crate::context::LayoutContext;
 use crate::dom_traversal::{Contents, NodeAndStyleInfo};
 use crate::formatting_contexts::IndependentFormattingContext;
 use crate::fragment_tree::{BoxFragment, CollapsedMargin, WithLogicalRect};
-use crate::geom::{LogicalRect, LogicalSides, LogicalVec2};
+use crate::geom::{LogicalRect, LogicalSides, LogicalSides1D, LogicalVec2};
 use crate::positioned::{PositioningContext, relative_adjustement};
 use crate::style_ext::{DisplayInside, PaddingBorderMargin};
 
@@ -104,6 +106,7 @@ impl<'a> PlacementAmongFloats<'a> {
         object_size: LogicalVec2<Au>,
         pbm: &PaddingBorderMargin,
     ) -> Self {
+        float_context.note_query(ceiling);
         let mut ceiling_band = float_context.bands.find(ceiling).unwrap();
         let (current_bands, next_band) = if ceiling == MAX_AU {
             (VecDeque::new(), ceiling_band)
@@ -330,6 +333,9 @@ pub struct FloatContext {
     pub clear_inline_start_position: Au,
     /// The (logically) lowest margin edge of the last inline-end float.
     pub clear_inline_end_position: Au,
+    /// The (logically) highest position whose floats have affected the layout since the start of
+    /// the current [`SequentialLayoutRecording`].
+    first_query: Cell<Au>,
 }
 
 impl FloatContext {
@@ -357,7 +363,42 @@ impl FloatContext {
             ),
             clear_inline_start_position: Au::zero(),
             clear_inline_end_position: Au::zero(),
+            first_query: Cell::new(MAX_AU),
         }
+    }
+
+    /// Note that the layout depends on the floats that reach below this position.
+    fn note_query(&self, block_position: Au) {
+        self.first_query
+            .set(self.first_query.get().min(block_position));
+    }
+
+    /// The bands from this position on, and the ends of the floats on both sides if they are
+    /// below it. Everything is relative to `origin`.
+    fn floats_below(
+        &self,
+        block_position: Au,
+        origin: LogicalVec2<Au>,
+    ) -> (impl Iterator<Item = FloatBand>, LogicalSides1D<Option<Au>>) {
+        let first = self.bands.find(block_position).map(|mut band| {
+            band.top = block_position;
+            band
+        });
+        let bands = std::iter::successors(first, |band| self.bands.find_next(band.top))
+            .take_while(|band| band.top != MAX_AU)
+            .map(move |band| FloatBand {
+                top: band.top - origin.block,
+                inline_start: band.inline_start.map(|position| position - origin.inline),
+                inline_end: band.inline_end.map(|position| position - origin.inline),
+            });
+        let end = |position: Au| (position > block_position).then(|| position - origin.block);
+        (
+            bands,
+            LogicalSides1D::new(
+                end(self.clear_inline_start_position),
+                end(self.clear_inline_end_position),
+            ),
+        )
     }
 
     /// (Logically) lowers the ceiling to at least `new_ceiling` units.
@@ -920,6 +961,28 @@ impl FloatBox {
     }
 }
 
+/// The state at the start of a block whose layout is recorded as a [`SequentialLayoutRecord`].
+pub(crate) struct SequentialLayoutRecording {
+    block_position: Au,
+    margin: CollapsedMargin,
+    /// The first query of the surrounding block so far.
+    outer_first_query: Au,
+}
+
+/// How the layout of a block that contains no floats depended on the [`SequentialLayoutState`],
+/// and how it changed the state. Positions are relative to the block position at the start of the
+/// block and to the inline start of its containing block, so that the layout can be used again
+/// after the block has moved.
+#[derive(MallocSizeOf)]
+pub(crate) struct SequentialLayoutRecord {
+    margin: CollapsedMargin,
+    /// The first position where floats could have affected the layout, and the floats below it.
+    #[ignore_malloc_size_of = "Few blocks are next to floats"]
+    floats: Option<(Au, SmallVec<[FloatBand; 1]>, LogicalSides1D<Option<Au>>)>,
+    advance: Au,
+    margin_after: CollapsedMargin,
+}
+
 /// Layout state that we maintain when doing sequential traversals of the box tree in document
 /// order.
 ///
@@ -1022,6 +1085,7 @@ impl SequentialLayoutState {
         // Calculate the hypothetical position where the element's top border edge
         // would have been if the element's `clear` property had been `none`.
         let hypothetical_block_position = self.position_without_clearance(block_start_margin);
+        self.floats.note_query(hypothetical_block_position);
 
         // Check if the hypothetical position is past the relevant floats,
         // in that case we don't need to add clearance.
@@ -1056,6 +1120,67 @@ impl SequentialLayoutState {
     ) -> Option<Au> {
         self.calculate_clear_position(clear, block_start_margin)
             .map(|offset| offset - self.position_with_zero_clearance(block_start_margin))
+    }
+
+    /// Start to record how the layout of a block without floats depends on this state.
+    pub(crate) fn start_recording(&self) -> SequentialLayoutRecording {
+        SequentialLayoutRecording {
+            block_position: self.bfc_relative_block_position,
+            margin: self.current_margin,
+            outer_first_query: self.floats.first_query.replace(MAX_AU),
+        }
+    }
+
+    /// Finish the recording after the layout of the block.
+    pub(crate) fn finish_recording(
+        &self,
+        recording: SequentialLayoutRecording,
+    ) -> SequentialLayoutRecord {
+        let first_query = self.floats.first_query.get();
+        self.floats.note_query(recording.outer_first_query);
+        let floats = (first_query != MAX_AU).then(|| {
+            let origin = LogicalVec2 {
+                inline: self.floats.containing_block_info.inline_start,
+                block: recording.block_position,
+            };
+            let (bands, ends) = self.floats.floats_below(first_query, origin);
+            (first_query - origin.block, bands.collect(), ends)
+        });
+        SequentialLayoutRecord {
+            margin: recording.margin,
+            floats,
+            advance: self.bfc_relative_block_position - recording.block_position,
+            margin_after: self.current_margin,
+        }
+    }
+
+    /// Whether the layout of a block would be the same as the recorded one, apart from its
+    /// position in the block formatting context.
+    pub(crate) fn matches_record(&self, record: &SequentialLayoutRecord) -> bool {
+        if self.current_margin != record.margin {
+            return false;
+        }
+        let Some((first_query, bands, ends)) = &record.floats else {
+            return true;
+        };
+        let origin = LogicalVec2 {
+            inline: self.floats.containing_block_info.inline_start,
+            block: self.bfc_relative_block_position,
+        };
+        let (current_bands, current_ends) = self
+            .floats
+            .floats_below(origin.block + *first_query, origin);
+        current_ends == *ends && current_bands.eq(bands.iter().copied())
+    }
+
+    /// Change this state like the recorded layout.
+    pub(crate) fn apply_record(&mut self, record: &SequentialLayoutRecord) {
+        if let Some((first_query, ..)) = &record.floats {
+            self.floats
+                .note_query(self.bfc_relative_block_position + *first_query);
+        }
+        self.advance_block_position(record.advance);
+        self.current_margin = record.margin_after;
     }
 
     /// Adds a new adjoining margin.
