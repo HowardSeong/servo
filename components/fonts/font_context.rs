@@ -370,6 +370,14 @@ impl FontContext {
             return font;
         }
 
+        // The data of a web font goes away with its last rule, but a font group from before that can
+        // still refer to it. Don't remember this, as the same font could be added again.
+        if !matches!(&*font_template.identifier(), FontIdentifier::Local(..)) &&
+            self.get_font_data(&font_template.identifier()).is_none()
+        {
+            return None;
+        }
+
         // Use a shared system font cache, but only when this `FontTemplate` doesn't have a font-face
         // rule (isn't a `font-face: local()` font).
         let is_shareable_system_font =
