@@ -8,14 +8,12 @@ use std::ffi::CStr;
 use std::fs::read_to_string;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use dom_struct::dom_struct;
 use encoding_rs::Encoding;
 use html5ever::{LocalName, Prefix, local_name};
 use js::context::JSContext;
-use js::offthread::compile_to_stencil_offthread;
 use js::rust::HandleObject;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::request::{
@@ -66,9 +64,13 @@ use crate::dom::window::Window;
 use crate::event_loop::document_loader::{LoadBlocker, LoadType};
 use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request_with_claim};
 use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
+use crate::realms::enter_auto_realm;
 use crate::runtime::script_runtime::IntroductionType;
 use crate::scripting::fetching_options::ScriptFetchOptions;
 use crate::scripting::import_map::{ImportMap, parse_an_import_map_string, register_import_map};
+use crate::scripting::offthread_compilation::{
+    MINIMUM_OFF_THREAD_SOURCE_LENGTH, SourceKind, compile_off_thread,
+};
 use crate::scripting::script_execution::{
     ClassicScript, RethrowErrors, ScriptOptions, fill_compile_options,
 };
@@ -422,7 +424,12 @@ impl FetchResponseListener for ClassicContext {
 
         let fetch_options = self.fetch_options.clone();
 
-        if pref!(dom_script_asynch) {
+        // The parser waits for the script if it is blocking, so that another thread only adds the
+        // time until its result is handled.
+        if !matches!(self.kind, ExternalScriptKind::ParsingBlocking) &&
+            source_text.len() >= MINIMUM_OFF_THREAD_SOURCE_LENGTH &&
+            !global.unminify_javascript()
+        {
             let options = fill_compile_options(
                 cx,
                 final_url.as_str(),
@@ -430,36 +437,33 @@ impl FetchResponseListener for ClassicContext {
                 Some(IntroductionType::SRC_SCRIPT),
                 1,
             );
-
-            let src = Arc::new(source_text.to_string());
-
             let task_source = global
                 .task_manager()
                 .dom_manipulation_task_source()
                 .to_sendable();
-
-            let trusted = self.elem.clone();
-
-            let _offthread_token = compile_to_stencil_offthread(options.ptr, src, move |result| {
-                task_source.queue(task!(instantiate_stencil: move |cx| {
-                    let script_element = trusted.root();
-
-                    let script = ClassicScript::from_stencil(
-                        cx,
-                        result,
-                        final_url,
-                        script_options,
-                        fetch_options,
-                    );
-
-                    let load = Script::Classic(script);
-                    *script_element.result.borrow_mut() = Some(Ok(load.into()));
-                    script_element.finish_fetching_a_script(cx, self.kind);
-                }));
-
-                None
-            });
-
+            let (trusted, kind) = (self.elem.clone(), self.kind);
+            compile_off_thread(
+                SourceKind::Classic,
+                options.ptr,
+                source_text.into_owned(),
+                move |result| {
+                    task_source.queue(task!(instantiate_stencil: move |cx| {
+                        let script_element = trusted.root();
+                        let global = script_element.global();
+                        let mut realm = enter_auto_realm(cx, &*global);
+                        let cx = &mut realm.current_realm();
+                        let script = ClassicScript::from_stencil(
+                            cx,
+                            result,
+                            final_url,
+                            script_options,
+                            fetch_options,
+                        );
+                        *script_element.result.borrow_mut() = Some(Ok(Script::Classic(script).into()));
+                        script_element.finish_fetching_a_script(cx, kind);
+                    }));
+                },
+            );
             return;
         }
 

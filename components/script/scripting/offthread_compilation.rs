@@ -2,11 +2,13 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Compiling module scripts without blocking the script thread.
+//! Compiling scripts without blocking the script thread.
 
 use std::marker::PhantomData;
+use std::mem::MaybeUninit;
 use std::sync::LazyLock;
 
+use js::glue::CompileGlobalScriptToStencil_C;
 use js::jsapi::JS::{
     CompileModuleScriptToStencil2, FrontendContext as RawFrontendContext, PrepareForInstantiate,
     ReadOnlyCompileOptions, SourceText, Stencil as RawStencil,
@@ -54,9 +56,16 @@ type CompileModule = unsafe extern "C" fn(
     *mut SourceText<mozilla::Utf8Unit>,
 ) -> ReturnedStencil;
 
-/// Compile a module and call the callback with the result, usually on another thread.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum SourceKind {
+    Classic,
+    Module,
+}
+
+/// Compile a script and call the callback with the result, usually on another thread.
 #[expect(unsafe_code)]
-pub(crate) fn compile_module_off_thread(
+pub(crate) fn compile_off_thread(
+    kind: SourceKind,
     options: *const ReadOnlyCompileOptions,
     source: String,
     callback: impl FnOnce(CompilationResult) + Send + 'static,
@@ -71,13 +80,24 @@ pub(crate) fn compile_module_off_thread(
         let mut source = transform_str_to_source_text(&source);
         // Safety: See `ReturnedStencil`. The source and the options outlive this call.
         let stencil = unsafe {
-            let compile_module: CompileModule =
-                std::mem::transmute(CompileModuleScriptToStencil2 as *const ());
-            let returned = compile_module(*fc, compile_options.read_only(), &mut source);
-            Stencil::from_raw(already_AddRefed {
-                _phantom_0: PhantomData,
-                mRawPtr: returned.pointer,
-            })
+            if kind == SourceKind::Classic {
+                let mut stencil = MaybeUninit::uninit();
+                CompileGlobalScriptToStencil_C(
+                    *fc,
+                    compile_options.read_only(),
+                    &mut source,
+                    stencil.as_mut_ptr(),
+                );
+                Stencil::from_raw(stencil.assume_init())
+            } else {
+                let compile_module: CompileModule =
+                    std::mem::transmute(CompileModuleScriptToStencil2 as *const ());
+                let returned = compile_module(*fc, compile_options.read_only(), &mut source);
+                Stencil::from_raw(already_AddRefed {
+                    _phantom_0: PhantomData,
+                    mRawPtr: returned.pointer,
+                })
+            }
         };
         let is_ready = !stencil.is_null() &&
             unsafe { PrepareForInstantiate(*fc, *stencil, storage.as_mut_ptr()) };

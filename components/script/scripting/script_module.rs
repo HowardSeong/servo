@@ -80,7 +80,7 @@ use crate::scripting::module_loading::{
     LoadState, host_load_imported_module, load_requested_modules,
 };
 use crate::scripting::offthread_compilation::{
-    MINIMUM_OFF_THREAD_SOURCE_LENGTH, compile_module_off_thread,
+    MINIMUM_OFF_THREAD_SOURCE_LENGTH, SourceKind, compile_off_thread,
 };
 use crate::scripting::script_execution::{ScriptOptions, fill_compile_options};
 use crate::tasks::task::NonSendTaskBox;
@@ -250,7 +250,7 @@ impl ModuleTree {
     }
 
     /// Step 7 of <https://html.spec.whatwg.org/multipage/#creating-a-javascript-module-script>
-    /// for a source that has been compiled by [`compile_module_off_thread`].
+    /// for a source that has been compiled by [`compile_off_thread`].
     #[expect(unsafe_code)]
     fn create_a_javascript_module_script_from_stencil(
         cx: &mut CurrentRealm,
@@ -625,7 +625,8 @@ impl FetchResponseListener for ModuleContext {
                         .to_sendable();
                     let trusted_global = Trusted::new(global);
                     let (module_request, options) = (self.module_request, self.options);
-                    compile_module_off_thread(
+                    compile_off_thread(
+                        SourceKind::Module,
                         compile_options.ptr,
                         source_text.into_owned(),
                         move |result| {
