@@ -7,13 +7,14 @@ use std::collections::HashSet;
 use std::collections::hash_map::{Entry, HashMap};
 use std::convert::TryFrom;
 use std::error::Error;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::ops::Deref;
 use std::sync::{Arc, LazyLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use std::{fmt, io};
 
+use futures::future::{BoxFuture, FutureExt, Shared};
 use futures::task::{Context, Poll};
 use futures::{Future, TryFutureExt};
 use http::uri::{Authority, Scheme, Uri as Destination};
@@ -24,6 +25,7 @@ use hyper::body::{Body, Bytes, Incoming};
 use hyper::rt::Executor;
 use hyper_rustls::{HttpsConnector as HyperRustlsHttpsConnector, MaybeHttpsStream};
 use hyper_util::client::legacy::{Client, ConnectionOrigin, Error as ClientError, UseOtherConnection};
+use hyper_util::client::legacy::connect::dns::Name;
 use hyper_util::client::legacy::connect::proxy::Tunnel;
 use hyper_util::client::legacy::connect::{
     Connected, Connection, HttpConnector as HyperHttpConnector,
@@ -55,14 +57,76 @@ pub const ALPN_H2: &str = "h2";
 
 const HTTP2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
 
+/// How long the addresses of a host and the verification of a certificate are used again. This is
+/// only meant for the connections that a page opens at about the same time.
+const CONNECTION_SETUP_LIFETIME: Duration = Duration::from_secs(10);
+
+type AddressLookup = Shared<BoxFuture<'static, Result<Arc<[SocketAddr]>, Arc<io::Error>>>>;
+
+/// Looks up every host only once for all connections that are opened at about the same time. The
+/// system can take much longer for several identical lookups than for a single one.
+#[derive(Clone, Default)]
+struct Resolver {
+    lookups: Arc<Mutex<HashMap<String, (Instant, AddressLookup)>>>,
+}
+
+static RESOLVER: LazyLock<Resolver> = LazyLock::new(Default::default);
+
+impl Resolver {
+    async fn lookup(self, host: String) -> io::Result<Arc<[SocketAddr]>> {
+        let (start, lookup) = {
+            let mut lookups = self.lookups.lock();
+            lookups.retain(|_, (start, _)| start.elapsed() < CONNECTION_SETUP_LIFETIME);
+            lookups
+                .entry(host.clone())
+                .or_insert_with(|| {
+                    let host = host.clone();
+                    let lookup = async move {
+                        tokio::net::lookup_host((&*host, 0))
+                            .await
+                            .map(Iterator::collect)
+                            .map_err(Arc::new)
+                    };
+                    (Instant::now(), lookup.boxed().shared())
+                })
+                .clone()
+        };
+        lookup.await.map_err(|error| {
+            // Try again with the next connection.
+            let mut lookups = self.lookups.lock();
+            if lookups.get(&host).is_some_and(|(other, _)| *other == start) {
+                lookups.remove(&host);
+            }
+            io::Error::new(error.kind(), error)
+        })
+    }
+}
+
+impl Service<Name> for Resolver {
+    type Response = std::vec::IntoIter<SocketAddr>;
+    type Error = io::Error;
+    type Future = BoxFuture<'static, io::Result<Self::Response>>;
+
+    fn call(&mut self, name: Name) -> Self::Future {
+        self.clone()
+            .lookup(name.as_str().to_owned())
+            .map_ok(|addresses| addresses.to_vec().into_iter())
+            .boxed()
+    }
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
 #[derive(Clone)]
 pub struct ServoHttpConnector {
-    inner: HyperHttpConnector,
+    inner: HyperHttpConnector<Resolver>,
 }
 
 impl ServoHttpConnector {
     fn new() -> ServoHttpConnector {
-        let mut inner = HyperHttpConnector::new();
+        let mut inner = HyperHttpConnector::new_with_resolver(RESOLVER.clone());
         inner.enforce_http(false);
         inner.set_happy_eyeballs_timeout(None);
         // Requests are small. Without this the system holds them back until the server has
@@ -842,9 +906,20 @@ pub fn prewarm_tls() -> Option<JoinHandle<()>> {
     }
 }
 
+/// Everything that the verification of a server depends on, except for the time.
+#[derive(Debug, Eq, Hash, PartialEq)]
+struct VerifiedServer {
+    name: ServerName<'static>,
+    certificates: Vec<CertificateDer<'static>>,
+    ocsp_response: Vec<u8>,
+}
+
 #[derive(Debug)]
 struct CertificateVerificationOverrideVerifier {
     main_verifier: Arc<dyn ServerCertVerifier>,
+    /// When servers were successfully verified. The lock of each entry is held during the
+    /// verification, so that other connections to the same server wait for its result.
+    verified_servers: Mutex<HashMap<VerifiedServer, (Instant, Arc<Mutex<bool>>)>>,
     ignore_certificate_errors: bool,
     override_manager: CertificateErrorOverrideManager,
 }
@@ -905,9 +980,53 @@ impl CertificateVerificationOverrideVerifier {
 
         Self {
             main_verifier,
+            verified_servers: Default::default(),
             ignore_certificate_errors,
             override_manager,
         }
+    }
+}
+
+impl CertificateVerificationOverrideVerifier {
+    /// Verify a server, unless the same certificates were accepted for it a moment ago.
+    fn verify_once(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let server = VerifiedServer {
+            name: server_name.to_owned(),
+            certificates: std::iter::once(end_entity)
+                .chain(intermediates)
+                .map(|certificate| certificate.clone().into_owned())
+                .collect(),
+            ocsp_response: ocsp_response.to_vec(),
+        };
+        let verified = {
+            let mut servers = self.verified_servers.lock();
+            servers.retain(|_, (start, _)| start.elapsed() < CONNECTION_SETUP_LIFETIME);
+            servers
+                .entry(server)
+                .or_insert_with(|| (Instant::now(), Default::default()))
+                .1
+                .clone()
+        };
+        let mut verified = verified.lock();
+        if *verified {
+            return Ok(rustls::client::danger::ServerCertVerified::assertion());
+        }
+        let result = self.main_verifier.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        );
+        *verified = result.is_ok();
+        result
     }
 }
 
@@ -944,7 +1063,7 @@ impl rustls::client::danger::ServerCertVerifier for CertificateVerificationOverr
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        let error = match self.main_verifier.verify_server_cert(
+        let error = match self.verify_once(
             end_entity,
             intermediates,
             server_name,
@@ -1183,9 +1302,12 @@ impl ServoClient {
             return None;
         }
 
-        let addresses: Vec<_> = tokio::net::lookup_host((&*replace_host(host), port))
+        let addresses: Vec<_> = RESOLVER
+            .clone()
+            .lookup(replace_host(host).into_owned())
             .await
             .ok()?
+            .iter()
             .map(|address| address.ip())
             .collect();
         let origin = servers
