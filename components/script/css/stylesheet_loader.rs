@@ -313,6 +313,8 @@ impl StylesheetContext {
 
         if let Some(ref shadow_root) = self.shadow_root {
             shadow_root.root().invalidate_stylesheets(cx.no_gc());
+        } else if matches!(self.source, StylesheetContextSource::LinkElement) {
+            document.stylesheet_list_changed(cx.no_gc());
         } else {
             document.invalidate_stylesheets(cx.no_gc());
         }

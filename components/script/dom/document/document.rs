@@ -534,6 +534,9 @@ pub(crate) struct Document {
     /// List of stylesheets associated with nodes in this document. |None| if the list needs to be refreshed.
     #[custom_trace]
     stylesheets: DomRefCell<DocumentStylesheetSet<ServoStylesheetInDocument>>,
+    /// Whether stylesheets themselves have changed since the last reflow, such as their rules or
+    /// whether they are disabled, and not only the list of stylesheets.
+    stylesheet_contents_changed: Cell<bool>,
     stylesheet_list: MutNullableDom<StyleSheetList>,
     ready_state: Cell<DocumentReadyState>,
     /// The script element that is currently executing.
@@ -2193,7 +2196,16 @@ impl Document {
         // TODO
     }
 
+    /// Restyle the whole document, because a stylesheet has changed in a way that layout does not
+    /// know about.
     pub(crate) fn invalidate_stylesheets(&self, no_gc: &NoGC) {
+        self.stylesheet_contents_changed.set(true);
+        self.stylesheet_list_changed(no_gc);
+    }
+
+    /// Update the styles after stylesheets were added or removed. Layout already has them, and only
+    /// restyles the elements that their selectors might match.
+    pub(crate) fn stylesheet_list_changed(&self, no_gc: &NoGC) {
         self.stylesheets.borrow_mut().force_dirty(OriginSet::all());
 
         // Mark the document element dirty so a reflow will be performed.
@@ -4751,6 +4763,7 @@ impl Document {
             shared_style_locks,
             inline_style_cache: Default::default(),
             stylesheets: DomRefCell::new(DocumentStylesheetSet::new()),
+            stylesheet_contents_changed: Default::default(),
             stylesheet_list: MutNullableDom::new(None),
             // https://html.spec.whatwg.org/multipage/#current-document-readiness
             // > Each Document has a current document readiness, a string, initially "complete".
@@ -5395,14 +5408,15 @@ impl Document {
     pub(crate) fn flush_stylesheets_for_reflow(&self) -> bool {
         // NOTE(emilio): The invalidation machinery is used on the replicated
         // list in layout.
-        //
-        // FIXME(emilio): This really should differentiate between CSSOM changes
-        // and normal stylesheets additions / removals, because in the last case
-        // layout already has that information and we could avoid dirtying the whole thing.
         let mut stylesheets = self.stylesheets.borrow_mut();
         let have_changed = stylesheets.has_changed();
         stylesheets.flush_without_invalidation();
         have_changed
+    }
+
+    /// Whether to restyle the whole document in this reflow because of changed stylesheets.
+    pub(crate) fn take_stylesheet_contents_changed(&self) -> bool {
+        self.stylesheet_contents_changed.take()
     }
 
     pub(crate) fn salvageable(&self) -> bool {

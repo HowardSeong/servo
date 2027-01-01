@@ -3012,6 +3012,12 @@ impl Window {
             }
 
             let stylesheets_changed = document.flush_stylesheets_for_reflow();
+            let stylesheet_contents_changed = document.take_stylesheet_contents_changed();
+            // Start at the document element, and make sure that the traversal still finds the
+            // elements that are already dirty.
+            if stylesheets_changed && let Some(root) = document.GetDocumentElement() {
+                document.note_dirty_element(cx.no_gc(), &root);
+            }
             let pending_restyles = document.drain_pending_restyles(cx.no_gc());
             let dirty_root = document
                 .take_dirty_root()
@@ -3023,6 +3029,7 @@ impl Window {
                 reason: restyle_reason,
                 dirty_root,
                 stylesheets_changed,
+                stylesheet_contents_changed,
                 pending_restyles,
             })
         } else {

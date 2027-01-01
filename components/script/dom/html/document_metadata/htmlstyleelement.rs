@@ -369,7 +369,7 @@ pub(crate) trait StyleBlockOwner {
                 StylesheetSource::Element(Dom::from_ref(self.style_element().upcast())),
                 &s,
             );
-            owner.invalidate_stylesheets(no_gc);
+            owner.stylesheet_list_changed(no_gc);
             let _ = self
                 .style_block()
                 .stylesheetcontents_cache_key

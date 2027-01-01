@@ -863,6 +863,9 @@ pub struct ReflowRequestRestyle {
     pub dirty_root: Option<TrustedNodeAddress>,
     /// Whether the document's stylesheets have changed since the last script reflow.
     pub stylesheets_changed: bool,
+    /// Whether stylesheets have changed in other ways than being added or removed. This requires
+    /// restyling the whole document.
+    pub stylesheet_contents_changed: bool,
     /// Restyle snapshot map.
     pub pending_restyles: Vec<(TrustedNodeAddress, PendingRestyle)>,
 }
@@ -928,6 +931,12 @@ impl ReflowRequest {
         self.restyle
             .as_ref()
             .is_some_and(|restyle| restyle.stylesheets_changed)
+    }
+
+    pub fn stylesheet_contents_changed(&self) -> bool {
+        self.restyle
+            .as_ref()
+            .is_some_and(|restyle| restyle.stylesheet_contents_changed)
     }
 }
 

@@ -949,6 +949,8 @@ impl Layout for LayoutThread {
 
     fn set_quirks_mode(&mut self, quirks_mode: QuirksMode) {
         self.stylist.set_quirks_mode(quirks_mode);
+        // Stylesheet invalidation takes the mode from the device.
+        self.stylist.device_mut().media_data_mut().quirks_mode = quirks_mode;
     }
 
     fn can_skip_clean_query(&self, goal: &ReflowGoal) -> bool {
@@ -1594,7 +1596,8 @@ impl LayoutThread {
             self.have_added_user_agent_stylesheets = true;
         }
 
-        if reflow_request.stylesheets_changed() {
+        // The stylist itself keeps track of added and removed stylesheets.
+        if reflow_request.stylesheet_contents_changed() {
             self.stylist
                 .force_stylesheet_origins_dirty(Origin::Author.into());
         }
