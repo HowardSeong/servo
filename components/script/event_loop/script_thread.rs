@@ -25,7 +25,7 @@ use std::option::Option;
 use std::rc::{Rc, Weak};
 use std::result::Result;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -114,7 +114,6 @@ use storage_traits::StorageThreads;
 use storage_traits::webstorage_thread::WebStorageType;
 use style::context::QuirksMode;
 use style::error_reporting::RustLogReporter;
-use style::global_style_data::STYLE_THREAD_POOL;
 use style::media_queries::MediaList;
 use style::shared_lock::SharedRwLock;
 use style::stylesheets::{AllowImportRules, DocumentStyleSheet, Origin, Stylesheet};
@@ -502,18 +501,6 @@ impl Drop for ScriptMemoryFailsafe<'_> {
     }
 }
 
-/// The style threads are started by a crate that does not know about thread priorities.
-fn boost_style_threads() {
-    static BOOSTED: Once = Once::new();
-    BOOSTED.call_once(|| {
-        if let Some(pool) = STYLE_THREAD_POOL.pool().as_ref() {
-            pool.spawn_broadcast(|_| {
-                servo_base::threadboost::boost_thread(ThreadPriority::Elevated, BoostAffinity::No)
-            });
-        }
-    });
-}
-
 impl ScriptThreadFactory for ScriptThread {
     fn create_shared_worker_manager(
         senders: servo_constellation_traits::SharedWorkerManagerSenders,
@@ -564,7 +551,6 @@ impl ScriptThreadFactory for ScriptThread {
                     ThreadPriority::Critical,
                     BoostAffinity::Boost,
                 );
-                boost_style_threads();
                 let mut failsafe = ScriptMemoryFailsafe::new(&script_thread);
 
                 memory_profiler_sender.run_with_memory_reporting(
