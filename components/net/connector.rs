@@ -827,7 +827,9 @@ pub fn create_tls_config(
     );
     // TODO: After <https://github.com/rustls/rustls-platform-verifier/pull/204> is merged,
     // `dangerous` can be removed.
-    rustls::ClientConfig::builder()
+    rustls::ClientConfig::builder_with_provider(TLS_CONFIG_PROVIDER.clone())
+        .with_safe_default_protocol_versions()
+        .expect("Could not use the default TLS versions")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth()
@@ -862,6 +864,28 @@ static CRYPTO_PROVIDER_CACHE: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| {
             }
         })
 });
+
+static TLS_CONFIG_PROVIDER: LazyLock<Arc<CryptoProvider>> =
+    LazyLock::new(|| Arc::new(prefer_x25519(CRYPTO_PROVIDER_CACHE.as_ref().clone())));
+
+/// Prefer X25519 to the other key exchange groups that are not secure against quantum computers,
+/// like other browsers.
+///
+/// The first message to a server contains a key share for the most preferred group of both kinds.
+/// Servers that support neither of them have to request another one, which takes a round trip.
+fn prefer_x25519(mut provider: CryptoProvider) -> CryptoProvider {
+    let groups = &mut provider.kx_groups;
+    let classical = groups
+        .iter()
+        .position(|group| !group.name().post_quantum_secure());
+    let x25519 = groups
+        .iter()
+        .position(|group| group.name() == NamedGroup::X25519);
+    if let (Some(classical), Some(x25519)) = (classical, x25519) {
+        groups[classical..=x25519].rotate_right(1);
+    }
+    provider
+}
 
 /// A cache for the default rustls platform verifier.
 ///
