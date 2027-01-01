@@ -88,6 +88,8 @@ pub(crate) struct Animation {
     // Script sampling and overriding animation-play-state are independent.
     ignore_css_play_state: Cell<bool>,
     last_css_paused: Cell<bool>,
+    /// The start time that the style system had at the last synchronization, in seconds.
+    last_css_start: Cell<f64>,
     css_index: Cell<usize>,
     needs_free_order: Cell<bool>,
     id: DomRefCell<DOMString>,
@@ -116,6 +118,7 @@ impl Animation {
             last_interval_end: Cell::new(0.),
             ignore_css_play_state: Cell::new(false),
             last_css_paused: Cell::new(false),
+            last_css_start: Cell::new(0.),
             css_index: Cell::new(0),
             needs_free_order: Cell::new(false),
             id: Default::default(),

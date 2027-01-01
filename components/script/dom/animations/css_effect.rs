@@ -285,6 +285,7 @@ impl Animation {
                 }
             }
             let changed = animation.last_css_paused.replace(paused) != paused;
+            let start_moved = (animation.last_css_start.replace(css.start) - css.start).abs() > 0.001;
             if animation.css_controlled.get() && changed && !animation.ignore_css_play_state.get() {
                 // Resuming a CSS animation on a script-assigned scroll
                 // timeline must align with the scroller on the ready frame.
@@ -349,10 +350,26 @@ impl Animation {
                 } else if is_new {
                     animation.start_time.set(Some(css.start * 1000.));
                     animation.hold_time.set(None);
-                } else if animation.start_time.get().is_none()
-                    && animation.hold_time.get().is_some()
+                } else if let (None, Some(hold)) =
+                    (animation.start_time.get(), animation.hold_time.get())
                 {
-                    animation.queue_action(true);
+                    // Script may only look at the animation some time after it was resumed.
+                    let now = document.current_animation_timeline_value() * 1000.;
+                    if animation.uses_scroll_clock()
+                        || animation.has_pending_action()
+                        || now - (css.start * 1000. + hold) < 1.
+                    {
+                        animation.queue_action(true);
+                    } else {
+                        animation.start_time.set(Some(css.start * 1000.));
+                        animation.hold_time.set(None);
+                    }
+                } else if start_moved
+                    && !animation.uses_scroll_clock()
+                    && !animation.has_pending_action()
+                {
+                    // It was paused and resumed in the meantime.
+                    animation.start_time.set(Some(css.start * 1000.));
                 }
                 if animation.uses_scroll_clock() {
                     animation.update_scroll_hold();
