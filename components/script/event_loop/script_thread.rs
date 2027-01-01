@@ -18,7 +18,7 @@
 //! loop.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::default::Default;
 use std::ops::ControlFlow;
 use std::option::Option;
@@ -176,6 +176,7 @@ use crate::runtime::script_runtime::{
 use crate::scripting::fetching_options::ScriptFetchOptions;
 use crate::scripting::script_execution::{RethrowErrors, ScriptOptions};
 use crate::tasks::task_queue::TaskQueue;
+use crate::tasks::task_source::TaskSourceName;
 
 pub(crate) struct RealmPrerequisites {
     pub(crate) user_scripts: Rc<Vec<UserScript>>,
@@ -1551,9 +1552,75 @@ impl ScriptThread {
 
     /// Handle this event and all others that are pending by now.
     fn handle_events(&self, cx: &mut JSContext, event: MixedMessage) -> ControlFlow<()> {
-        // Prioritize rendering tasks and others, and gather all other events as `sequential`.
-        let mut sequential: SmallVec<[MixedMessage; 10]> = SmallVec::new();
+        let mut sequential = VecDeque::new();
+        self.gather_pending_events(cx, event, &mut sequential);
 
+        debug!("Processing {} messages", sequential.len());
+        while let Some(message) = sequential.pop_front() {
+            let result = match message
+                .pipeline_id()
+                .and_then(|id| self.documents.borrow().find_global(id))
+            {
+                Some(global) => {
+                    let mut realm = enter_auto_realm(cx, &*global);
+                    let cx = &mut realm.current_realm();
+                    self.handle_message(cx, message)
+                },
+                None => self.handle_message(cx, message),
+            };
+
+            if result.is_break() {
+                return result;
+            }
+            self.prioritize_load_completion(cx, &mut sequential);
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// If a document only has to run a few tasks to finish its load, choose its message ports and
+    /// timers last. Otherwise, their tasks could take long or add content that delays the `load`
+    /// event again. All other tasks keep their order, because the load can depend on them.
+    fn prioritize_load_completion(
+        &self,
+        cx: &mut JSContext,
+        sequential: &mut VecDeque<MixedMessage>,
+    ) {
+        let completing: SmallVec<[PipelineId; 1]> = self
+            .documents
+            .borrow()
+            .iter()
+            .filter(|(_, document)| {
+                document.has_queued_load_completion_tasks() && document.is_fully_active()
+            })
+            .map(|(pipeline_id, _)| pipeline_id)
+            .collect();
+        if completing.is_empty() {
+            return;
+        }
+        let fully_active = self.get_fully_active_document_ids();
+        if let Some(event) = self.receivers.try_recv(&self.task_queue, &fully_active) {
+            self.gather_pending_events(cx, event, sequential);
+        }
+        sequential.make_contiguous().sort_by_key(|message| {
+            matches!(
+                message,
+                MixedMessage::FromScript(MainThreadScriptMsg::Common(CommonScriptMsg::Task(
+                    _,
+                    _,
+                    Some(pipeline_id),
+                    TaskSourceName::PortMessage | TaskSourceName::Timer,
+                ))) if completing.contains(pipeline_id)
+            )
+        });
+    }
+
+    /// Prioritize rendering tasks and others, and gather all other events as `sequential`.
+    fn gather_pending_events(
+        &self,
+        cx: &mut JSContext,
+        event: MixedMessage,
+        sequential: &mut VecDeque<MixedMessage>,
+    ) {
         let fully_active = self.get_fully_active_document_ids();
         let mut next = Some(event);
 
@@ -1580,7 +1647,7 @@ impl ScriptThread {
                     // Continue without adding it to "sequential".
                 },
                 _ => {
-                    sequential.push(event);
+                    sequential.push_back(event);
                 },
             }
 
@@ -1589,26 +1656,6 @@ impl ScriptThread {
             // on and execute the sequential events.
             next = self.receivers.try_recv(&self.task_queue, &fully_active);
         }
-
-        debug!("Processing {} messages", sequential.len());
-        for message in sequential.drain(..) {
-            let result = match message
-                .pipeline_id()
-                .and_then(|id| self.documents.borrow().find_global(id))
-            {
-                Some(global) => {
-                    let mut realm = enter_auto_realm(cx, &*global);
-                    let cx = &mut realm.current_realm();
-                    self.handle_message(cx, message)
-                },
-                None => self.handle_message(cx, message),
-            };
-
-            if result.is_break() {
-                return result;
-            }
-        }
-        ControlFlow::Continue(())
     }
 
     /// Handle incoming messages from other tasks and the task queue.

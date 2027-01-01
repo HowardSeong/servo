@@ -543,8 +543,8 @@ pub(crate) struct Document {
     current_script: MutNullableDom<HTMLScriptElement>,
     #[no_trace]
     current_the_end_loading_phase: Cell<TheEndLoadingPhase>,
-    /// The number of queued tasks that could be followed by the `load` event without having to
-    /// wait for anything else.
+    /// The number of queued tasks that bring the document closer to its `load` event: those that
+    /// fire `DOMContentLoaded` and `load`, and those in between that may not have to wait.
     queued_load_completion_tasks: Cell<usize>,
     /// <https://html.spec.whatwg.org/multipage/#pending-parsing-blocking-script>
     pending_parsing_blocking_script: DomRefCell<Option<PendingScript>>,
@@ -3139,6 +3139,7 @@ impl Document {
 
         // Step 6. Queue a global task on the DOM manipulation task source given the Document's
         // relevant global object to run the following substeps:
+        self.note_queued_load_completion_task();
         let document = Trusted::new(self);
         self.owner_global()
             .task_manager()
@@ -3147,6 +3148,7 @@ impl Document {
                 // Step 6.1. Set the Document's load timing info's DOM content loaded event start time to
                 // the current high resolution time given the Document's relevant global object.
                 let document = document.root();
+                document.note_started_load_completion_task();
                 update_with_current_instant(&document.navigation_timing.dom_content_loaded_event_start);
                 // Step 6.2. Fire an event named DOMContentLoaded at the Document object, with its bubbles attribute initialized to true.
                 document.upcast::<EventTarget>().fire_bubbling_event(cx, atom!("DOMContentLoaded"));
@@ -3181,10 +3183,14 @@ impl Document {
             .set(self.queued_load_completion_tasks.get().saturating_sub(1));
     }
 
+    pub(crate) fn has_queued_load_completion_tasks(&self) -> bool {
+        self.queued_load_completion_tasks.get() > 0
+    }
+
     /// Whether to run the queued tasks that complete the load before the next rendering update.
     /// This never delays the first contentful paint.
     pub(crate) fn should_complete_load_before_rendering(&self) -> bool {
-        self.queued_load_completion_tasks.get() > 0 &&
+        self.has_queued_load_completion_tasks() &&
             self.interactive_time
                 .borrow()
                 .first_contentful_paint()
@@ -3368,6 +3374,7 @@ impl Document {
         self.loader.borrow_mut().abort();
         self.current_the_end_loading_phase
             .set(TheEndLoadingPhase::Done);
+        self.queued_load_completion_tasks.set(0);
 
         // Step 1. Assert: this is running as part of a task queued on document's relevant agent's event loop.
         // TODO
