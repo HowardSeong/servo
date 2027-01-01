@@ -151,6 +151,10 @@ pub struct FontContext {
 
     web_fonts: CrossThreadFontStore,
 
+    /// The names of all families that were looked up in the web fonts, whether they exist or not.
+    /// A change to any other family cannot affect text that was already shaped.
+    used_families: RwLock<HashSet<LowercaseFontFamilyName>>,
+
     /// A collection of WebRender [`FontKey`]s generated for the web fonts that this
     /// [`FontContext`] controls.
     webrender_font_keys: RwLock<HashMap<FontIdentifier, FontKey>>,
@@ -268,6 +272,7 @@ impl FontContext {
             paint_api: Mutex::new(paint_api),
             fonts: Default::default(),
             resolved_font_groups: Default::default(),
+            used_families: Default::default(),
             web_fonts: Default::default(),
             webrender_font_keys: RwLock::default(),
             webrender_font_instance_keys: RwLock::default(),
@@ -396,6 +401,17 @@ impl FontContext {
         font
     }
 
+    fn note_used_family(&self, family: &LowercaseFontFamilyName) {
+        if !self.is_used_family(family) {
+            self.used_families.write().insert(family.clone());
+        }
+    }
+
+    /// Whether text that was already shaped may depend on the web fonts of this family.
+    pub fn is_used_family(&self, family: &LowercaseFontFamilyName) -> bool {
+        self.used_families.read().contains(family)
+    }
+
     // A font group resolves its best style once, but different characters
     // can select different unicode-range subsets of that style.
     pub(crate) fn match_stylesheet_faces(
@@ -410,6 +426,7 @@ impl FontContext {
             return Vec::new();
         };
         let family: LowercaseFontFamilyName = name.name.clone().into();
+        self.note_used_family(&family);
         let mut best = f32::MAX;
         let mut matches = Vec::new();
         for face in self
@@ -498,10 +515,12 @@ impl FontContext {
             return None;
         };
 
+        let family_name = family_name.name.clone().into();
+        self.note_used_family(&family_name);
         self.web_fonts
             .read()
             .families
-            .get(&family_name.name.clone().into())
+            .get(&family_name)
             .map(|templates| {
                 let mut matching_templates =
                     templates.find_for_descriptor(Some(descriptor_to_match));
@@ -928,7 +947,9 @@ impl FontContextWebFontMethods for Arc<FontContext> {
         let difference = self
             .known_font_face_rules
             .lock()
-            .diff_old_and_new_font_face_rules(stylist, guards);
+            .diff_old_and_new_font_face_rules(stylist, guards, |family| {
+                self.is_used_family(&family.clone().into())
+            });
 
         // Remove the old rule first, then load the new rule to avoid removing the overriden rule
         for removed_rule in &difference.removed_font_faces {
@@ -1761,6 +1782,7 @@ impl KnownFontFaceRules {
         &mut self,
         stylist: &Stylist,
         guards: &StylesheetGuards<'_>,
+        is_used_family: impl Fn(&Atom) -> bool,
     ) -> WebFontSetDifference {
         let mut difference = WebFontSetDifference::default();
         self.generation = !self.generation;
@@ -1774,6 +1796,9 @@ impl KnownFontFaceRules {
 
         // First, find any *new* font families that were not defined previously
         let mut number_of_unchanged_rules = 0;
+        // New stylesheets usually move all rules before them, but fonts are only matched by the
+        // order of the rules in the same family.
+        let mut last_previous_cascade_indices = FxHashMap::default();
         let number_of_previously_known_rules: usize = self
             .contents
             .values()
@@ -1857,6 +1882,12 @@ impl KnownFontFaceRules {
                         .swap(cascade_index, Ordering::SeqCst);
                     difference.cascade_index_of_any_rule_changed |=
                         previous_cascade_index_of_this_rule != cascade_index;
+                    if last_previous_cascade_indices
+                        .insert(font_family.name.clone(), previous_cascade_index_of_this_rule)
+                        .is_some_and(|last| last > previous_cascade_index_of_this_rule)
+                    {
+                        difference.changes_used_families |= is_used_family(&font_family.name);
+                    }
                     known_font_faces_for_family[index_of_existing_entry_for_this_rule].generation =
                         self.generation;
                 }
@@ -1881,10 +1912,20 @@ impl KnownFontFaceRules {
             }
         }
 
+        let note_changed_rules = |difference: &mut WebFontSetDifference| {
+            difference.changes_used_families = difference.changes_used_families ||
+                difference
+                    .added_font_faces
+                    .iter()
+                    .chain(&difference.removed_font_faces)
+                    .filter_map(|rule| rule.descriptors.font_family.as_ref())
+                    .any(|family| is_used_family(&family.name));
+        };
         if number_of_unchanged_rules == number_of_previously_known_rules {
             // This is the common case, where the new set of known @font-face rules is a superset of
             // the old one after applying the cascade. In this case there is nothing more to do,
             // because all old @font-face rules are still present.
+            note_changed_rules(&mut difference);
             return difference;
         }
 
@@ -1901,6 +1942,7 @@ impl KnownFontFaceRules {
             !known_font_faces_for_family.is_empty()
         });
 
+        note_changed_rules(&mut difference);
         difference
     }
 }

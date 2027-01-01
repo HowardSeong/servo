@@ -4217,7 +4217,10 @@ impl Window {
         changed_web_fonts: WebFontSetDifference,
     ) {
         let requested = self.font_context().requested_faces();
-        if changed_web_fonts.is_empty() && requested.is_empty() {
+        if changed_web_fonts.is_empty()
+            && !changed_web_fonts.changes_used_families
+            && requested.is_empty()
+        {
             return;
         }
 
@@ -4227,10 +4230,8 @@ impl Window {
             fonts.notify_font_face_rules_removed(cx, &changed_web_fonts.removed_font_faces);
         }
 
-        if !changed_web_fonts.added_font_faces.is_empty()
-            || !changed_web_fonts.removed_font_faces.is_empty()
-            || changed_web_fonts.cascade_index_of_any_rule_changed
-        {
+        // The reflow already used the new rules for everything that it laid out.
+        if changed_web_fonts.changes_used_families {
             // Previously shaped runs may now match a new or removed face.
             document.dirty_all_nodes(cx.no_gc());
         }

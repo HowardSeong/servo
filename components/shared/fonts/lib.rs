@@ -253,6 +253,9 @@ pub struct WebFontSetDifference {
     ///
     /// This can cause different fonts to be selected during font matching.
     pub cascade_index_of_any_rule_changed: bool,
+    /// Whether any of this can select different fonts for families that were already looked up.
+    /// Otherwise, nothing that was laid out before this update depends on it.
+    pub changes_used_families: bool,
 }
 
 impl WebFontSetDifference {
