@@ -218,7 +218,9 @@ impl Painter {
         // Use same texture upload method as Gecko with ANGLE:
         // https://searchfox.org/mozilla-central/source/gfx/webrender_bindings/src/bindings.rs#1215-1219
         let gl_renderer = webrender_gl.get_string(RENDERER);
-        let upload_method = if gl_renderer.starts_with("ANGLE") {
+        // The OpenGL driver of macOS keeps about 85 MiB more while an application that uploads
+        // from pixel buffers keeps drawing.
+        let upload_method = if gl_renderer.starts_with("ANGLE") || cfg!(target_os = "macos") {
             UploadMethod::Immediate
         } else {
             UploadMethod::PixelBuffer(ONE_TIME_USAGE_HINT)
