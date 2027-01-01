@@ -10,6 +10,7 @@ use std::convert::Infallible;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::{Bytes, Incoming};
@@ -48,6 +49,11 @@ impl Server {
     /// Start a server that only answers requests for `refused.test` on connections that started
     /// with this host.
     fn start(protocol: &'static str) -> Self {
+        Self::start_slow(protocol, Duration::ZERO)
+    }
+
+    /// Like `start`, but wait before each handshake.
+    fn start_slow(protocol: &'static str, delay: Duration) -> Self {
         // This also starts the runtime.
         create_generic_embedder_proxy::<NetToEmbedderMsg>();
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -74,6 +80,7 @@ impl Server {
                 server_accepted.fetch_add(1, Ordering::Relaxed);
                 let (acceptor, log) = (acceptor.clone(), server_log.clone());
                 spawn_task(async move {
+                    tokio::time::sleep(delay).await;
                     let Ok(stream) = acceptor.accept(stream).await else {
                         return;
                     };
@@ -308,12 +315,28 @@ fn send_together(server: &Server, client: &ServoClient, count: usize) -> Vec<usi
 }
 
 #[test]
-fn simultaneous_requests_wait_for_the_first_connection() {
-    let server = Server::start("h2");
+fn simultaneous_requests_share_the_first_connection() {
+    for delay in [0, 200] {
+        let server = Server::start_slow("h2", Duration::from_millis(delay));
+        let client = client(Some(Default::default()), true);
+        let connections = send_together(&server, &client, 20);
+        assert_eq!(connections, [connections[0]; 20]);
+        // Only some of the requests have tried to connect.
+        assert!(server.accepted.load(Ordering::Relaxed) <= 6);
+    }
+}
+
+#[test]
+fn http1_requests_do_not_wait_for_the_first_handshake() {
+    let server = Server::start_slow("http/1.1", Duration::from_millis(1000));
     let client = client(Some(Default::default()), true);
-    assert_eq!(send_together(&server, &client, 20), [0; 20]);
-    // The connection attempts of the other requests have not reached the server either.
-    assert_eq!(server.accepted.load(Ordering::Relaxed), 1);
+    std::thread::scope(|scope| {
+        let requests = scope.spawn(|| send_together(&server, &client, 6));
+        // No handshake has started yet.
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(server.accepted.load(Ordering::Relaxed), 6);
+        assert_eq!(requests.join().unwrap().len(), 6);
+    });
 }
 
 #[test]

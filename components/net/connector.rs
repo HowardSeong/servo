@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::collections::hash_map::HashMap;
+use std::collections::hash_map::{Entry, HashMap};
 use std::convert::TryFrom;
 use std::error::Error;
 use std::net::IpAddr;
@@ -135,6 +135,10 @@ const SHARED_CONNECTION_LIFETIME: Duration = Duration::from_secs(60);
 /// How long requests wait to see whether they can use the connection of an earlier request.
 const FIRST_CONNECTION_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// How many requests connect at the same time while it is unknown whether a server supports
+/// HTTP/2. Without it they need their own connections, and a handshake can take a long time.
+const MAXIMUM_FIRST_CONNECTIONS: usize = 6;
+
 /// The number of servers without HTTP/2 to remember.
 const MAXIMUM_HTTP1_SERVERS: usize = 256;
 
@@ -157,7 +161,7 @@ struct Connections {
     /// Which connections can be used for the requests to an origin.
     shared: HashMap<ServerKey, SharedConnection>,
     /// The first connections to servers that might use HTTP/2, while they are established.
-    first_connections: HashMap<ServerKey, watch::Receiver<Option<FirstConnection>>>,
+    first_connections: HashMap<ServerKey, FirstConnections>,
     /// The servers that need a connection for each concurrent request.
     http1_servers: HashSet<ServerKey>,
 }
@@ -170,23 +174,62 @@ enum FirstConnection {
     Other,
 }
 
-/// The entry in [`Connections::first_connections`] of the request that connects.
+/// The requests that are connecting to a server that might use HTTP/2.
+struct FirstConnections {
+    outcome: Arc<watch::Sender<Option<FirstConnection>>>,
+    connecting: usize,
+}
+
+/// One of the requests in [`FirstConnections`].
 struct FirstConnectionGuard {
     connections: Arc<Mutex<Connections>>,
     key: ServerKey,
-    outcome: watch::Sender<Option<FirstConnection>>,
+    outcome: Arc<watch::Sender<Option<FirstConnection>>>,
 }
 
-impl Drop for FirstConnectionGuard {
-    /// If there is no outcome, for example because the request was canceled, the next request
-    /// that notices connects instead.
-    fn drop(&mut self) {
-        self.connections.lock().first_connections.remove(&self.key);
+impl FirstConnectionGuard {
+    /// Tell the other requests, unless one of them has already done so. Returns false if another
+    /// request has an HTTP/2 connection.
+    fn finish(&self, outcome: FirstConnection) -> bool {
+        let mut connections = self.connections.lock();
+        if let Entry::Occupied(entry) = connections.first_connections.entry(self.key.clone()) &&
+            Arc::ptr_eq(&entry.get().outcome, &self.outcome)
+        {
+            entry.remove();
+            self.outcome.send_replace(Some(outcome));
+            return true;
+        }
+        !matches!(*self.outcome.borrow(), Some(FirstConnection::Http2))
+    }
+
+    /// Wait until another request has an HTTP/2 connection.
+    async fn wait_for_http2(&self) {
+        let mut receiver = self.outcome.subscribe();
+        let http2 = receiver.wait_for(|outcome| matches!(outcome, Some(FirstConnection::Http2)));
+        if http2.await.is_err() {
+            std::future::pending().await
+        }
     }
 }
 
-/// Wait for another request that is connecting to the same server. Returns an error if its
-/// connection can be used, and otherwise a guard for the first request.
+impl Drop for FirstConnectionGuard {
+    /// If there is no outcome, for example because all requests were canceled, the next request
+    /// that notices connects instead.
+    fn drop(&mut self) {
+        let mut connections = self.connections.lock();
+        if let Entry::Occupied(mut entry) = connections.first_connections.entry(self.key.clone()) &&
+            Arc::ptr_eq(&entry.get().outcome, &self.outcome)
+        {
+            entry.get_mut().connecting -= 1;
+            if entry.get().connecting == 0 {
+                entry.remove();
+            }
+        }
+    }
+}
+
+/// Wait for other requests that are connecting to the same server. Returns an error if one of
+/// their connections can be used, and otherwise a guard for the first requests.
 ///
 /// With HTTP/2 one connection is enough for all requests, but it is unknown before the end of the
 /// handshake whether the server supports it. A page often starts dozens of requests until then.
@@ -204,18 +247,23 @@ async fn wait_for_first_connection(
             if locked.http1_servers.contains(&key) {
                 return Ok(None);
             }
-            match locked.first_connections.get(&key) {
-                Some(receiver) => receiver.clone(),
-                None => {
-                    let (outcome, receiver) = watch::channel(None);
-                    locked.first_connections.insert(key.clone(), receiver);
-                    return Ok(Some(FirstConnectionGuard {
-                        connections: connections.clone(),
-                        key,
-                        outcome,
-                    }));
-                },
+            let first = locked
+                .first_connections
+                .entry(key.clone())
+                .or_insert_with(|| FirstConnections {
+                    outcome: Arc::new(watch::channel(None).0),
+                    connecting: 0,
+                });
+            if first.connecting < MAXIMUM_FIRST_CONNECTIONS {
+                first.connecting += 1;
+                let outcome = first.outcome.clone();
+                return Ok(Some(FirstConnectionGuard {
+                    connections: connections.clone(),
+                    key,
+                    outcome,
+                }));
             }
+            first.outcome.subscribe()
         };
         let outcome = tokio::time::timeout_at(deadline, receiver.wait_for(Option::is_some))
             .await
@@ -223,7 +271,7 @@ async fn wait_for_first_connection(
         match outcome {
             Ok(Some(FirstConnection::Http2)) => return Err(UseOtherConnection),
             Ok(Some(FirstConnection::Other)) | Err(_) => return Ok(None),
-            // The other request is gone.
+            // The other requests are gone.
             Ok(None) => {},
         }
     }
@@ -575,18 +623,24 @@ where
                 let mut connections = connections.lock();
                 connections.preconnections.get_mut(&key)?.stream.take()
             });
-            let start = CrossProcessInstant::now();
-            let preconnected = match preconnection {
-                Some(preconnection) => preconnection.await.ok(),
-                None => None,
-            };
-            let result = match preconnected {
-                Some(mut stream) => {
+            let connecting = async move {
+                let start = CrossProcessInstant::now();
+                if let Some(preconnection) = preconnection &&
+                    let Ok(mut stream) = preconnection.await
+                {
                     // Nothing that happened before the request is part of its timing.
                     stream.connection_timing_info.connection_start_time = Some(start);
-                    Ok(stream)
+                    return Ok(stream);
+                }
+                connect(connector, dst).await
+            };
+            let result = match &first_connection {
+                Some(first_connection) => tokio::select! {
+                    biased;
+                    _ = first_connection.wait_for_http2() => return Err(UseOtherConnection.into()),
+                    result = connecting => result,
                 },
-                None => connect(connector, dst).await,
+                None => connecting.await,
             };
             let server = result
                 .as_ref()
@@ -606,7 +660,9 @@ where
                     }
                     http1_servers.insert(first_connection.key.clone());
                 }
-                first_connection.outcome.send_replace(Some(outcome));
+                if !first_connection.finish(outcome) && server.is_some() {
+                    return Err(UseOtherConnection.into());
+                }
             }
             let stream = result?;
             if let Some(server) = server {
