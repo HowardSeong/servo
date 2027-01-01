@@ -875,9 +875,12 @@ static TLS_CONFIG_PROVIDER: LazyLock<Arc<CryptoProvider>> =
 /// Servers that support neither of them have to request another one, which takes a round trip.
 fn prefer_x25519(mut provider: CryptoProvider) -> CryptoProvider {
     let groups = &mut provider.kx_groups;
-    let classical = groups
-        .iter()
-        .position(|group| !group.name().post_quantum_secure());
+    let classical = groups.iter().position(|group| {
+        matches!(
+            group.name(),
+            NamedGroup::secp256r1 | NamedGroup::secp384r1 | NamedGroup::X25519
+        )
+    });
     let x25519 = groups
         .iter()
         .position(|group| group.name() == NamedGroup::X25519);
@@ -1400,5 +1403,110 @@ pub fn create_http_client(
         connector,
         proxy_matcher,
         override_manager,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified};
+    use rustls::{DigitallySignedStruct, SignatureScheme};
+
+    use super::*;
+
+    /// Accepts `valid.test` only, and counts how often it is asked.
+    #[derive(Debug, Default)]
+    struct CountingVerifier(AtomicUsize);
+
+    impl ServerCertVerifier for CountingVerifier {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            server_name: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(50));
+            if server_name.to_str() == "valid.test" {
+                Ok(ServerCertVerified::assertion())
+            } else {
+                Err(rustls::Error::General("invalid".into()))
+            }
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            unreachable!()
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            unreachable!()
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            vec![]
+        }
+    }
+
+    #[test]
+    fn only_accepted_certificates_are_not_verified_again() {
+        let counter = Arc::new(CountingVerifier::default());
+        let verifier = CertificateVerificationOverrideVerifier {
+            main_verifier: counter.clone(),
+            verified_servers: Default::default(),
+            ignore_certificate_errors: false,
+            override_manager: Default::default(),
+        };
+        let verify = |host: &'static str, certificate: &'static [u8]| {
+            verifier
+                .verify_once(
+                    &CertificateDer::from(certificate),
+                    &[],
+                    &ServerName::try_from(host).unwrap(),
+                    &[],
+                    UnixTime::now(),
+                )
+                .is_ok()
+        };
+        let count = || counter.0.swap(0, Ordering::Relaxed);
+
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| assert!(verify("valid.test", b"first")));
+            }
+        });
+        assert_eq!(count(), 1);
+        assert!(verify("valid.test", b"second"));
+        assert_eq!(count(), 1);
+        for _ in 0..2 {
+            assert!(!verify("other.test", b"first"));
+        }
+        assert_eq!(count(), 2);
+    }
+
+    #[test]
+    fn only_successful_lookups_are_used_again() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let resolver = Resolver::default();
+        let lookup = |host: &str| runtime.block_on(resolver.clone().lookup(host.to_owned()));
+        let first = lookup("localhost").unwrap();
+        assert!(!first.is_empty());
+        assert!(Arc::ptr_eq(&first, &lookup("localhost").unwrap()));
+        assert!(lookup("host.invalid").is_err());
+        assert_eq!(resolver.lookups.lock().len(), 1);
     }
 }

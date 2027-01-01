@@ -37,7 +37,7 @@ devtools_traits = { workspace = true, optional = true }
 embedder_traits = { workspace = true }
 fst = { workspace = true }
 fonts = { workspace = true }
-futures = { workspace = true }
+futures = { workspace = true, features = ["std"] }
 futures-core = { workspace = true }
 futures-util = { workspace = true }
 headers = { workspace = true }
