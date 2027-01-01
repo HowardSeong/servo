@@ -47,7 +47,9 @@ use crate::dom::bindings::inheritance::{
     CharacterDataTypeId, DocumentFragmentTypeId, ElementTypeId, HTMLElementTypeId, NodeTypeId,
 };
 use crate::dom::bindings::root::LayoutDom;
-use crate::dom::element::Element;
+use crate::dom::element::{
+    Element, HAS_RELATIVE_SIBLING_SELECTOR, flags_for_shadow_root_children,
+};
 use crate::dom::html::htmlslotelement::HTMLSlotElement;
 use crate::dom::node::{Node, NodeFlags};
 use crate::layout_dom::{
@@ -1044,25 +1046,24 @@ impl<'dom> ::selectors::Element for ServoDangerousStyleElement<'dom> {
         }
 
         // Handle flags that apply to the parent.
+        let mut parent_flags = flags.for_parent();
         // Inserting or removing a sibling may change what a relative
         // selector can see, even when there was no next sibling to mark.
-        if flags.intersects(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING) &&
-            let Some(parent) = self.as_node().parent_element()
-        {
-            parent.element.insert_selector_flags(ElementSelectorFlags::HAS_SLOW_SELECTOR);
+        if flags.intersects(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING) {
+            parent_flags.insert(HAS_RELATIVE_SIBLING_SELECTOR);
         }
-        let parent_flags = flags.for_parent();
-        if !parent_flags.is_empty() &&
-            let Some(p) = self.as_node().parent_element()
-        {
-            p.element.insert_selector_flags(flags);
-        } else if parent_flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR) &&
-            self.parent_node_is_shadow_root() &&
+        if parent_flags.is_empty() {
+            return;
+        }
+        if let Some(parent) = self.as_node().parent_element() {
+            parent.element.insert_selector_flags(parent_flags);
+        } else if self.parent_node_is_shadow_root() &&
             let Some(host) = self.containing_shadow_host()
         {
             // A ShadowRoot has no element selector flags. Track structural
             // dependencies of its direct children on the host instead.
-            host.element.insert_selector_flags(ElementSelectorFlags::HAS_SLOW_SELECTOR);
+            host.element
+                .insert_selector_flags(flags_for_shadow_root_children(parent_flags));
         }
     }
 

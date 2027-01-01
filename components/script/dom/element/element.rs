@@ -218,6 +218,19 @@ use crate::realms::enter_auto_realm;
 // and when the element enters or leaves a browsing context container.
 // https://html.spec.whatwg.org/multipage/#selector-focus
 
+/// A child of this element was matched against a `:has()` that looks at its later siblings. This
+/// is not one of the flags of the style system, which only uses the lower bits.
+pub(crate) const HAS_RELATIVE_SIBLING_SELECTOR: ElementSelectorFlags =
+    ElementSelectorFlags::from_bits_retain(1 << 15);
+
+/// A shadow root cannot have selector flags. Those that would be on the parent of its children
+/// are in the upper bits of the flags of its host.
+const SHADOW_ROOT_SELECTOR_FLAGS_SHIFT: u32 = 16;
+
+pub(crate) fn flags_for_shadow_root_children(flags: ElementSelectorFlags) -> ElementSelectorFlags {
+    ElementSelectorFlags::from_bits_retain(flags.bits() << SHADOW_ROOT_SELECTOR_FLAGS_SHIFT)
+}
+
 /// <https://dom.spec.whatwg.org/#element>
 #[dom_struct]
 pub struct Element {
@@ -431,7 +444,16 @@ impl Element {
                 Flags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING |
                     Flags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT,
             );
-            let parent = affects_other_elements.then(|| node.GetParentElement()).flatten();
+            let parent = affects_other_elements
+                .then(|| {
+                    node.GetParentElement().or_else(|| {
+                        // The siblings are direct children of a shadow root.
+                        node.GetParentNode()
+                            .and_then(DomRoot::downcast::<ShadowRoot>)
+                            .map(|shadow_root| shadow_root.Host())
+                    })
+                })
+                .flatten();
             if let Some(target) = parent.as_deref().or_else(|| {
                 flags.intersects(
                     Flags::ANCHORS_RELATIVE_SELECTOR | Flags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT,
@@ -453,10 +475,115 @@ impl Element {
         }
     }
 
-    pub(crate) fn restyle_changed_children(&self, no_gc: &NoGC, parent: &Node) {
-        if !self.get_selector_flags().intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR) {
+    /// Restyle the children whose `:has()` looks at their later siblings, after a child was
+    /// added or removed. Restyles the whole subtree if more than those could be affected.
+    fn restyle_relative_sibling_anchors(
+        &self,
+        no_gc: &NoGC,
+        parent: &Node,
+        flags: ElementSelectorFlags,
+    ) {
+        use selectors::matching::ElementSelectorFlags as Flags;
+        const MAXIMUM_CHILDREN: usize = 128;
+
+        if !self.node.is_connected() {
             return;
         }
+        // The anchor can also be this element, or decide which siblings an `:nth-child(of)` counts.
+        let mut needs_subtree = flags.intersects(
+            Flags::ANCHORS_RELATIVE_SELECTOR |
+                Flags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT |
+                Flags::HAS_SLOW_SELECTOR_NTH_OF,
+        );
+        if !needs_subtree {
+            for (index, child) in parent.children_unrooted(no_gc).enumerate() {
+                let flags = child
+                    .downcast::<Element>()
+                    .map_or(Flags::empty(), Element::get_selector_flags);
+                if index == MAXIMUM_CHILDREN ||
+                    flags.intersects(Flags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT)
+                {
+                    needs_subtree = true;
+                    break;
+                }
+            }
+        }
+        if needs_subtree {
+            self.restyle_structural_subtree(no_gc);
+            return;
+        }
+        let document = self.node.owner_document_unrooted(no_gc);
+        for child in parent.children_unrooted(no_gc) {
+            if let Some(element) = child.downcast::<Element>() &&
+                element
+                    .get_selector_flags()
+                    .intersects(Flags::ANCHORS_RELATIVE_SELECTOR)
+            {
+                document
+                    .ensure_pending_restyle(element)
+                    .hint
+                    .insert(RestyleHint::RESTYLE_SELF);
+                document.note_dirty_element(no_gc, element);
+            }
+        }
+    }
+
+    /// Restyle what could match other selectors after the children of this element changed.
+    fn restyle_after_children_changed(&self, no_gc: &NoGC, mutation: &ChildrenMutation) {
+        self.restyle_siblings_after_children_changed(
+            no_gc,
+            &self.node,
+            self.get_selector_flags(),
+            mutation,
+        );
+    }
+
+    /// The same for the children of the shadow root of this element.
+    pub(crate) fn restyle_after_shadow_root_children_changed(
+        &self,
+        no_gc: &NoGC,
+        shadow_root: &Node,
+        mutation: &ChildrenMutation,
+    ) {
+        let flags = ElementSelectorFlags::from_bits_retain(
+            self.get_selector_flags().bits() >> SHADOW_ROOT_SELECTOR_FLAGS_SHIFT,
+        );
+        self.restyle_siblings_after_children_changed(no_gc, shadow_root, flags, mutation);
+    }
+
+    fn restyle_siblings_after_children_changed(
+        &self,
+        no_gc: &NoGC,
+        parent: &Node,
+        flags: ElementSelectorFlags,
+        mutation: &ChildrenMutation,
+    ) {
+        if flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR) {
+            // All children of this node need to be restyled when any child changes.
+            self.restyle_changed_children(no_gc, parent);
+            return;
+        }
+        if flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS) &&
+            let Some(next_child) = mutation.next_child()
+        {
+            for child in next_child.inclusively_following_siblings_unrooted(no_gc) {
+                if let Some(element) = child.downcast::<Element>() {
+                    element.restyle_structural_subtree(no_gc);
+                }
+            }
+        }
+        if flags.intersects(ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR) &&
+            let Some(child) = mutation.modified_edge_element(no_gc) &&
+            let Some(element) = child.downcast::<Element>()
+        {
+            element.restyle_structural_subtree(no_gc);
+        }
+        if flags.intersects(HAS_RELATIVE_SIBLING_SELECTOR) {
+            self.restyle_relative_sibling_anchors(no_gc, parent, flags);
+        }
+    }
+
+    fn restyle_changed_children(&self, no_gc: &NoGC, parent: &Node) {
         self.restyle_structural_subtree(no_gc);
         if self.node.is_connected() &&
             pref!(layout_css_tree_counting_functions_enabled) &&
@@ -6260,27 +6387,7 @@ impl VirtualMethods for Element {
         }
 
         self.invalidate_relative_selectors(cx.no_gc());
-        let flags = self.get_selector_flags();
-        if flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR) {
-            // All children of this node need to be restyled when any child changes.
-            self.restyle_changed_children(cx.no_gc(), &self.node);
-        } else {
-            if flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS) &&
-                let Some(next_child) = mutation.next_child()
-            {
-                for child in next_child.inclusively_following_siblings_unrooted(cx.no_gc()) {
-                    if let Some(element) = child.downcast::<Element>() {
-                        element.restyle_structural_subtree(cx.no_gc());
-                    }
-                }
-            }
-            if flags.intersects(ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR) &&
-                let Some(child) = mutation.modified_edge_element(cx.no_gc()) &&
-                let Some(element) = child.downcast::<Element>()
-            {
-                element.restyle_structural_subtree(cx.no_gc());
-            }
-        }
+        self.restyle_after_children_changed(cx.no_gc(), mutation);
     }
 
     fn adopting_steps(&self, cx: &mut JSContext, old_doc: &Document) {

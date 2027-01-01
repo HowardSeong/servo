@@ -720,7 +720,12 @@ impl VirtualMethods for ShadowRoot {
         if let Some(parent) = self.super_type() {
             parent.children_changed(cx, mutation);
         }
-        self.host_unrooted(cx.no_gc()).restyle_changed_children(cx.no_gc(), self.upcast::<Node>());
+        self.host_unrooted(cx.no_gc())
+            .restyle_after_shadow_root_children_changed(
+                cx.no_gc(),
+                self.upcast::<Node>(),
+                mutation,
+            );
     }
 
     fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
