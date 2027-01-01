@@ -929,6 +929,9 @@ pub struct ReflowRequest {
     pub accessibility: Option<ReflowRequestAccessibility>,
     /// The nodes in the top layer in painting order.
     pub new_top_layer: Vec<OpaqueNode>,
+    /// Starts to load an image before this reflow is done. This is only called on the thread of
+    /// the reflow, and must not use layout.
+    pub request_image: fn(PendingImage),
 }
 
 impl ReflowRequest {

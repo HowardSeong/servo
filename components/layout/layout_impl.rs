@@ -1464,6 +1464,7 @@ impl LayoutThread {
                 document_url: self.url.clone(),
                 resolved_images_cache: self.resolved_images_cache.clone(),
                 pending_images: Mutex::default(),
+                images_of_new_styles: Mutex::default(),
                 pending_rasterization_images: Mutex::default(),
                 pending_svg_elements_for_serialization: Mutex::default(),
                 animating_images: reflow_request.animating_images.clone(),
@@ -1771,6 +1772,11 @@ impl LayoutThread {
                 };
                 dirty_root =
                     driver::traverse_dom(&recalc_style_traversal, token, style_pool).as_node();
+
+                // Building the boxes of a new page takes a while. Its images can load meanwhile.
+                for image in std::mem::take(&mut *image_resolver.images_of_new_styles.lock()) {
+                    (reflow_request.request_image)(image);
+                }
             }
 
             let root_node = root_element.as_node();

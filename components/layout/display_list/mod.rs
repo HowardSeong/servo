@@ -94,7 +94,7 @@ pub(crate) use effect_updates::{
     EffectBinding, EffectCandidates, EffectChanges, FragmentAddress, prepare_playback,
 };
 pub(crate) use hit_test::{ClosestFragmentSearch, HitTest};
-pub(crate) use mask::MaskImages;
+pub(crate) use mask::{MaskImages, has_supported_mask_layer};
 pub(crate) use painted_area::PaintedArea;
 pub(crate) use painted_bounds::{NeedsVisit, PaintedBounds};
 pub(crate) use paint_timing_handler::{

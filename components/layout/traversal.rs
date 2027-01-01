@@ -11,9 +11,12 @@ use layout_api::{
 use script::layout_dom::ServoLayoutNode;
 use smallvec::SmallVec;
 use style::context::{SharedStyleContext, StyleContext};
-use style::dom::{NodeInfo, TElement, TNode};
+use style::data::ElementStyles;
+use style::dom::{NodeInfo, OpaqueNode, TElement, TNode};
+use style::properties::ComputedValues;
 use style::selector_parser::{PseudoElement, RestyleDamage};
 use style::traversal::{DomTraversal, recalc_style_at};
+use style::values::computed::Display;
 
 use crate::BoxTree;
 use crate::context::LayoutContext;
@@ -39,6 +42,31 @@ impl<'a> RecalcStyle<'a> {
 
     pub(crate) fn context(&self) -> &LayoutContext<'a> {
         self.context
+    }
+
+    /// Note which images the boxes of an element will need.
+    fn collect_images(&self, node: OpaqueNode, styles: &ElementStyles) {
+        let has_box = |style: &ComputedValues| {
+            !matches!(style.get_box().display, Display::None | Display::Contents)
+        };
+        let Some(primary) = styles.get_primary() else {
+            return;
+        };
+        if primary.get_box().display == Display::None {
+            return;
+        }
+        let image_resolver = &self.context.image_resolver;
+        if has_box(primary) {
+            image_resolver.collect_images_of_new_style(node, primary);
+        }
+        for pseudo in [PseudoElement::Before, PseudoElement::After] {
+            if let Some(style) = styles.pseudos.get(&pseudo) &&
+                has_box(style) &&
+                !style.ineffective_content_property()
+            {
+                image_resolver.collect_images_of_new_style(node, style);
+            }
+        }
     }
 }
 
@@ -111,6 +139,11 @@ where
                 }
                 ancestor = parent.traversal_parent();
             }
+        }
+        if (!had_style_data || !element_data.damage.is_empty()) &&
+            !dangerous_style_element.is_svg_element()
+        {
+            self.collect_images(layout_element.as_node().opaque(), &element_data.styles);
         }
         if let Some(style) = element_data.styles.get_primary() {
             let data = layout_element.as_node().layout_data().unwrap();

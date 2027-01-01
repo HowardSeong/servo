@@ -24,6 +24,7 @@ use servo_base::id::PainterId;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use style::context::SharedStyleContext;
 use style::dom::OpaqueNode;
+use style::properties::ComputedValues;
 use style::values::computed::color::Color;
 use style::values::computed::image::{Gradient, Image};
 use style_traits::DevicePixel;
@@ -31,7 +32,7 @@ use uuid::Uuid;
 use webrender_api::ImageKey;
 use webrender_api::units::{DeviceIntSize, DeviceSize};
 
-use crate::display_list::{EffectChanges, MaskImages};
+use crate::display_list::{EffectChanges, MaskImages, has_supported_mask_layer};
 
 pub(crate) type CachedImageOrError = Result<CachedImage, ResolveImageError>;
 
@@ -191,6 +192,10 @@ pub(crate) struct ImageResolver {
     /// A list of in-progress image loads to be shared with the script thread.
     pub pending_images: Mutex<Vec<PendingImage>>,
 
+    /// Images of new styles which nothing has requested yet. They are only collected while
+    /// styling, and requested right after it, so that they load during the rest of the reflow.
+    pub images_of_new_styles: Mutex<Vec<PendingImage>>,
+
     /// A list of fully loaded vector images that need to be rasterized to a specific
     /// size determined by layout. This will be shared with the script thread.
     pub pending_rasterization_images: Mutex<Vec<PendingRasterizationImage>>,
@@ -221,6 +226,7 @@ impl Drop for ImageResolver {
     fn drop(&mut self) {
         if !std::thread::panicking() {
             assert!(self.pending_images.lock().is_empty());
+            assert!(self.images_of_new_styles.lock().is_empty());
             assert!(self.pending_rasterization_images.lock().is_empty());
             assert!(
                 self.pending_svg_elements_for_serialization
@@ -374,6 +380,54 @@ impl ImageResolver {
         self.pending_svg_elements_for_serialization
             .lock()
             .insert(element.into());
+    }
+
+    /// Collect the images that painting a box with this style needs, if nothing has requested
+    /// them yet. Display list construction asks for them again, and then waits for them.
+    pub(crate) fn collect_images_of_new_style(&self, node: OpaqueNode, style: &ComputedValues) {
+        for image in style.get_background().background_image.0.iter() {
+            self.collect_image_of_new_style(node, image);
+        }
+        self.collect_image_of_new_style(node, &style.get_border().border_image_source);
+        let masks = &style.get_svg().mask_image.0;
+        if has_supported_mask_layer(masks, &self.document_url) {
+            for image in masks.iter() {
+                self.collect_image_of_new_style(node, image);
+            }
+        }
+    }
+
+    fn collect_image_of_new_style(&self, node: OpaqueNode, image: &Image) {
+        let url = match image {
+            Image::Url(url) => url.url(),
+            Image::ImageSet(image_set) => {
+                if let Some(item) = image_set.items.get(image_set.selected_index) {
+                    self.collect_image_of_new_style(node, &item.image);
+                }
+                return;
+            },
+            _ => return,
+        };
+        let Some(url) = url else {
+            return;
+        };
+        let url: ServoUrl = url.clone().into();
+        if self.resolved_images_cache.read().contains_key(&url) {
+            return;
+        }
+        if let ImageCacheResult::ReadyForRequest(id) =
+            self.image_cache
+                .get_cached_image_status(url.clone(), &self.origin, None)
+        {
+            self.images_of_new_styles.lock().push(PendingImage {
+                state: PendingImageState::Unrequested(url),
+                node: node.into(),
+                id,
+                origin: self.origin.clone(),
+                destination: LayoutImageDestination::DisplayListBuilding,
+                is_internal_request: InternalRequest::No,
+            });
+        }
     }
 
     pub(crate) fn resolve_image<'a>(

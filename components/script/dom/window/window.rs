@@ -546,6 +546,27 @@ pub(crate) struct Window {
     toolbar: MutNullableDom<BarProp>,
 }
 
+fn request_image_if_needed(image: &PendingImage, node: &Node, image_cache: &Arc<dyn ImageCache>) {
+    if let PendingImageState::Unrequested(ref url) = image.state {
+        fetch_image_for_layout(
+            url.clone(),
+            node,
+            image.id,
+            image.is_internal_request,
+            image_cache.clone(),
+        );
+    }
+}
+
+/// Load an image that layout knows to be needed. If a box really uses it, the end of the reflow
+/// reports it again and the node is then updated when it arrives.
+#[expect(unsafe_code)]
+fn request_image_during_reflow(image: PendingImage) {
+    let node = unsafe { from_untrusted_node_address(image.node) };
+    let image_cache = node.owner_window().image_cache();
+    request_image_if_needed(&image, &node, &image_cache);
+}
+
 impl Window {
     pub(crate) fn script_thread(&self) -> Rc<ScriptThread> {
         Weak::upgrade(&self.weak_script_thread)
@@ -3110,6 +3131,7 @@ impl Window {
             paint_timing_info: document.paint_timing_info(),
             accessibility,
             new_top_layer: document.overlay_handler().top_layer_opaque_nodes(),
+            request_image: request_image_during_reflow,
         };
 
         let Some(reflow_result) = self.layout.borrow_mut().reflow(reflow) else {
@@ -4334,15 +4356,7 @@ impl Window {
             let id = image.id;
             let node = unsafe { from_untrusted_node_address(image.node) };
 
-            if let PendingImageState::Unrequested(ref url) = image.state {
-                fetch_image_for_layout(
-                    url.clone(),
-                    &node,
-                    id,
-                    image.is_internal_request,
-                    image_cache.clone(),
-                );
-            }
+            request_image_if_needed(&image, &node, &image_cache);
 
             let mut images = self.pending_layout_images.borrow_mut();
             if !images.contains_key(&id) {

@@ -132,7 +132,7 @@ pub(super) enum BoxMask {
 
 /// Whether some layer is an image. References to `<mask>` elements are not supported, and
 /// ignoring them is better than hiding the box.
-fn has_supported_layer(images: &[Image], document_url: &ServoUrl) -> bool {
+pub(crate) fn has_supported_mask_layer(images: &[Image], document_url: &ServoUrl) -> bool {
     images.iter().any(|image| match image {
         Image::None => false,
         Image::Url(url) => url.url().is_none_or(|url| {
@@ -150,7 +150,7 @@ pub(super) fn build(
 ) -> BoxMask {
     let svg = style.get_svg();
     let images = &svg.mask_image.0;
-    if !has_supported_layer(images, &builder.image_resolver.document_url) {
+    if !has_supported_mask_layer(images, &builder.image_resolver.document_url) {
         return BoxMask::None;
     }
     let border_rect = fragment_builder.border_rect;
