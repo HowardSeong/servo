@@ -131,7 +131,9 @@ impl FontFaceSet {
                 if let Some(face) = font_face.template() {
                     global.font_context().add_script_font(&face);
                     if let Some(window) = global.downcast::<Window>() {
-                        window.Document().dirty_all_nodes(cx.no_gc());
+                        window
+                            .Document()
+                            .dirty_nodes_using_font_families(cx.no_gc(), &[face.family().clone()]);
                     }
                 }
                 self.maybe_switch_worker_set_to_loaded(cx);
@@ -252,7 +254,10 @@ impl FontFaceSet {
         let global = self.global();
         global.font_context().remove_script_fonts(faces);
         if let Some(window) = global.downcast::<Window>() {
-            window.Document().dirty_all_nodes(cx.no_gc());
+            let families: Vec<_> = faces.iter().map(|face| face.family().clone()).collect();
+            window
+                .Document()
+                .dirty_nodes_using_font_families(cx.no_gc(), &families);
         }
     }
 

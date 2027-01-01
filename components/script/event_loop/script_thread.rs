@@ -48,7 +48,7 @@ use embedder_traits::{
     MediaSessionActionType, ViewportDetails, WebDriverScriptCommand,
 };
 use encoding_rs::Encoding;
-use fonts::{FontContext, SystemFontServiceProxy, WebFontLoadEvent};
+use fonts::{FontContext, LowercaseFontFamilyName, SystemFontServiceProxy, WebFontLoadEvent};
 use headers::{HeaderMapExt, LastModified, ReferrerPolicy as ReferrerPolicyHeader};
 use http::header::REFRESH;
 use hyper_serde::Serde;
@@ -2203,7 +2203,7 @@ impl ScriptThread {
                 // A successful download also invalidates shaped text. Every stylesheet
                 // request, including a failed or cancelled one, releases a load blocker.
                 if event == WebFontLoadEvent::LoadedSuccessfully {
-                    self.handle_web_font_loaded(cx.no_gc(), pipeline_id);
+                    self.handle_web_font_loaded(pipeline_id);
                 }
                 let document = self.documents.borrow().find_document(pipeline_id);
                 if let Some(document) = document {
@@ -3844,20 +3844,26 @@ impl ScriptThread {
             return;
         }
 
+        // The message for some of these fonts may still be on its way, but they are in use already.
+        let families: Vec<LowercaseFontFamilyName> = finished_loads
+            .iter()
+            .filter(|load| load.succeeded)
+            .filter_map(|load| load.font_face_rule.descriptors.font_family.as_ref())
+            .map(|family| family.name.clone().into())
+            .collect();
+        document.dirty_nodes_using_font_families(cx.no_gc(), &families);
+
         document
             .Fonts(cx)
             .handle_finished_web_font_loads(cx, finished_loads);
     }
 
     /// Handles a Web font being loaded. Does nothing if the page no longer exists.
-    fn handle_web_font_loaded(&self, no_gc: &NoGC, pipeline_id: PipelineId) {
+    fn handle_web_font_loaded(&self, pipeline_id: PipelineId) {
         let Some(document) = self.documents.borrow().find_document(pipeline_id) else {
             warn!("Web font loaded in closed pipeline {}.", pipeline_id);
             return;
         };
-
-        // TODO: This should only dirty nodes that are waiting for a web font to finish loading!
-        document.dirty_all_nodes(no_gc);
 
         document
             .window()

@@ -29,6 +29,7 @@ use embedder_traits::{
     AllowOrDeny, AnimationState, CustomHandlersAutomationMode, EmbedderMsg, Image, Theme,
 };
 use encoding_rs::{Encoding, UTF_8};
+use fonts::LowercaseFontFamilyName;
 use html5ever::{LocalName, QualName, local_name, ns};
 use hyper_serde::Serde;
 use indexmap::IndexSet;
@@ -81,16 +82,20 @@ use servo_constellation_traits::{
 use servo_media::{ClientContextId, ServoMedia};
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use style::attr::AttrValue;
+use style::computed_value_flags::ComputedValueFlags;
 use style::context::QuirksMode;
 use style::dom::OpaqueNode;
 use style::invalidation::element::restyle_hints::RestyleHint;
-use style::selector_parser::Snapshot;
+use style::properties::ComputedValues;
+use style::properties::style_structs::Font;
+use style::selector_parser::{PseudoElement, Snapshot};
 use style::servo::selector_parser::SnapshotFlags;
 use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
 use style::str::{split_html_space_chars, str_join};
 use style::stylesheet_set::DocumentStylesheetSet;
 use style::stylesheets::{Origin, OriginSet, Stylesheet};
 use style::stylist::Stylist;
+use style::values::computed::font::SingleFontFamily;
 use stylo_atoms::Atom;
 use time::Duration as TimeDuration;
 use url::{Host, Position};
@@ -1857,6 +1862,86 @@ impl Document {
                 svg.invalidate_text_fonts(no_gc);
             }
             node.dirty(no_gc, NodeDamage::Other)
+        }
+    }
+
+    /// Mark the nodes that may have to use another font or other font metrics because the web
+    /// fonts of these families changed.
+    pub(crate) fn dirty_nodes_using_font_families(
+        &self,
+        no_gc: &NoGC,
+        families: &[LowercaseFontFamilyName],
+    ) {
+        let Some(root) = self.GetDocumentElement() else {
+            return;
+        };
+        if families.is_empty() {
+            return;
+        }
+
+        // Most elements share the inherited font of another one. Styles are not dropped while
+        // nodes are only marked, so that the address identifies a font.
+        let fonts: RefCell<FxHashMap<*const Font, bool>> = Default::default();
+        let uses_families = |style: &ComputedValues| {
+            let font = style.get_font();
+            *fonts.borrow_mut().entry(font as *const _).or_insert_with(|| {
+                font.font_family.families.iter().any(|family| match family {
+                    SingleFontFamily::FamilyName(family) => {
+                        families.contains(&LowercaseFontFamilyName::from(&*family.name))
+                    },
+                    SingleFontFamily::Generic(_) => false,
+                })
+            })
+        };
+
+        // All elements can have lengths that depend on the font of the root element.
+        if root.check_style_on_self_or_eager_pseudos(uses_families) {
+            return self.dirty_all_nodes(no_gc);
+        }
+
+        for node in root
+            .upcast::<Node>()
+            .traverse_preorder_unrooted(no_gc, ShadowIncluding::Yes)
+        {
+            if let Some(svg) = node.downcast::<crate::dom::types::SVGSVGElement>() &&
+                svg.invalidate_text_fonts(no_gc)
+            {
+                node.dirty(no_gc, NodeDamage::Other);
+            }
+
+            if node.is::<Text>() {
+                if let FlatTreeParent::Parent(parent) = node.parent_in_flat_tree(no_gc) &&
+                    parent.downcast::<Element>().is_some_and(|parent| {
+                        parent.check_style_on_self_or_eager_pseudos(uses_families)
+                    })
+                {
+                    node.dirty(no_gc, NodeDamage::Other);
+                }
+                continue;
+            }
+
+            let Some(element) = node.downcast::<Element>() else {
+                continue;
+            };
+            let metrics_of_other_elements = ComputedValueFlags::DEPENDS_ON_INHERITED_FONT_METRICS |
+                ComputedValueFlags::USES_FONT_OR_WM_RELATIVE_UNITS_ON_CONTAINER_QUERIES;
+            if element.check_style_on_self_or_eager_pseudos(|style| {
+                style.flags.intersects(metrics_of_other_elements) || uses_families(style)
+            }) {
+                node.dirty(no_gc, NodeDamage::Other);
+            }
+
+            // These pseudo-elements can contain the text of any descendant.
+            let text_pseudo_uses_families =
+                [PseudoElement::FirstLetter, PseudoElement::FirstLine]
+                    .into_iter()
+                    .filter_map(|pseudo| element.pseudo_style_without_reflow(pseudo))
+                    .any(|style| uses_families(&style));
+            if text_pseudo_uses_families {
+                for descendant in node.traverse_preorder_unrooted(no_gc, ShadowIncluding::Yes) {
+                    descendant.dirty(no_gc, NodeDamage::Other);
+                }
+            }
         }
     }
 

@@ -207,10 +207,13 @@ impl SVGSVGElement {
         }
     }
 
-    pub(crate) fn invalidate_text_fonts(&self, no_gc: &NoGC) {
-        if self.uses_text_fonts.get() {
+    /// Returns whether this image contains text.
+    pub(crate) fn invalidate_text_fonts(&self, no_gc: &NoGC) -> bool {
+        let uses_text_fonts = self.uses_text_fonts.get();
+        if uses_text_fonts {
             self.invalidate_cached_descendants(no_gc);
         }
+        uses_text_fonts
     }
 
     // The standalone SVG rasterizer cannot see custom properties

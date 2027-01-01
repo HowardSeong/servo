@@ -125,6 +125,12 @@ pub struct ScriptFont {
     data: Option<FontData>,
 }
 
+impl ScriptFont {
+    pub fn family(&self) -> &LowercaseFontFamilyName {
+        &self.family
+    }
+}
+
 /// The FontContext represents the per-thread/thread state necessary for
 /// working with fonts. It is the public API used by the layout and
 /// paint code. It talks directly to the system font service where
