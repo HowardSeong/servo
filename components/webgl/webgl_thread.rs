@@ -108,9 +108,109 @@ pub struct GLState {
     // True when the default framebuffer is bound to DRAW_FRAMEBUFFER
     drawing_to_default_framebuffer: bool,
     default_vao: Option<NativeVertexArray>,
+    /// Whether a texture of this context got a format that needs [`GLState::set_swizzle`].
+    uses_legacy_formats: bool,
+}
+
+/// The formats that core profiles of OpenGL dropped, but that are part of WebGL.
+#[derive(Clone, Copy, PartialEq)]
+enum LegacyFormat {
+    Alpha,
+    Luminance,
+    LuminanceAlpha,
+}
+
+impl LegacyFormat {
+    fn new(format: u32) -> Option<Self> {
+        match format {
+            gl::ALPHA => Some(Self::Alpha),
+            gl::LUMINANCE => Some(Self::Luminance),
+            gl::LUMINANCE_ALPHA => Some(Self::LuminanceAlpha),
+            _ => None,
+        }
+    }
 }
 
 impl GLState {
+    /// Returns the legacy format that `format` stands for, if this context does not know it.
+    fn missing_format(&self, gl: &Gl, format: u32) -> Option<LegacyFormat> {
+        if self.webgl_version != WebGLVersion::WebGL2 || gl.version().is_embedded {
+            return None;
+        }
+        LegacyFormat::new(format)
+    }
+
+    /// Returns the format to hand over the pixels with. They are stored in the first components.
+    fn upload_format(&self, gl: &Gl, format: TexFormat) -> u32 {
+        let format = format.as_gl_constant();
+        match self.missing_format(gl, format) {
+            Some(LegacyFormat::Alpha | LegacyFormat::Luminance) => gl::RED,
+            Some(LegacyFormat::LuminanceAlpha) => gl::RG,
+            None => format,
+        }
+    }
+
+    /// Returns the format to store an image in, and makes shaders see its components in the right
+    /// places. This must be called for each image, as textures can change their format.
+    fn internal_format(&mut self, gl: &Gl, target: u32, format: u32) -> u32 {
+        let legacy = self.missing_format(gl, format);
+        self.set_swizzle(
+            gl,
+            target,
+            legacy.map(|legacy| match legacy {
+                LegacyFormat::Alpha => [gl::ZERO, gl::ZERO, gl::ZERO, gl::RED],
+                LegacyFormat::Luminance => [gl::RED, gl::RED, gl::RED, gl::ONE],
+                LegacyFormat::LuminanceAlpha => [gl::RED, gl::RED, gl::RED, gl::GREEN],
+            }),
+        );
+        match legacy {
+            Some(LegacyFormat::Alpha | LegacyFormat::Luminance) => gl::R8,
+            Some(LegacyFormat::LuminanceAlpha) => gl::RG8,
+            None => format,
+        }
+    }
+
+    /// Like [`Self::internal_format`], for images that are copied from a framebuffer. The
+    /// components stay where they are in the framebuffer.
+    fn copied_internal_format(&mut self, gl: &Gl, target: u32, format: u32) -> u32 {
+        let legacy = self.missing_format(gl, format);
+        self.set_swizzle(
+            gl,
+            target,
+            legacy.map(|legacy| match legacy {
+                LegacyFormat::Alpha => [gl::ZERO, gl::ZERO, gl::ZERO, gl::ALPHA],
+                LegacyFormat::Luminance => [gl::RED, gl::RED, gl::RED, gl::ONE],
+                LegacyFormat::LuminanceAlpha => [gl::RED, gl::RED, gl::RED, gl::ALPHA],
+            }),
+        );
+        if legacy.is_some() { gl::RGBA8 } else { format }
+    }
+
+    fn set_swizzle(&mut self, gl: &Gl, target: u32, swizzle: Option<[u32; 4]>) {
+        self.uses_legacy_formats |= swizzle.is_some();
+        if !self.uses_legacy_formats {
+            return;
+        }
+        let target = match target {
+            gl::TEXTURE_CUBE_MAP_POSITIVE_X..=gl::TEXTURE_CUBE_MAP_NEGATIVE_Z => {
+                gl::TEXTURE_CUBE_MAP
+            },
+            target => target,
+        };
+        let swizzle = swizzle.unwrap_or([gl::RED, gl::GREEN, gl::BLUE, gl::ALPHA]);
+        for (component, source) in [
+            gl::TEXTURE_SWIZZLE_R,
+            gl::TEXTURE_SWIZZLE_G,
+            gl::TEXTURE_SWIZZLE_B,
+            gl::TEXTURE_SWIZZLE_A,
+        ]
+        .into_iter()
+        .zip(swizzle)
+        {
+            unsafe { gl.tex_parameter_i32(target, component, source as i32) };
+        }
+    }
+
     // Are we faking having no alpha / depth / stencil?
     fn fake_no_alpha(&self) -> bool {
         self.drawing_to_default_framebuffer &
@@ -217,6 +317,7 @@ impl Default for GLState {
             depth_test_enabled: false,
             depth_clear_value: 1.,
             default_vao: None,
+            uses_legacy_formats: false,
             drawing_to_default_framebuffer: true,
         }
     }
@@ -1181,6 +1282,7 @@ impl WebGLImpl {
                 height,
                 border,
             ) => unsafe {
+                let internal_format = state.copied_internal_format(gl, target, internal_format);
                 gl.copy_tex_image_2d(target, level, internal_format, x, y, width, height, border)
             },
             WebGLCommand::CopyTexSubImage2D(
@@ -1743,12 +1845,12 @@ impl WebGLImpl {
                     gl.tex_image_3d(
                         target,
                         level as i32,
-                        internal_format.as_gl_constant() as i32,
+                        state.internal_format(gl, target, internal_format.as_gl_constant()) as i32,
                         size.width as i32,
                         size.height as i32,
                         depth as i32,
                         0,
-                        format.as_gl_constant(),
+                        state.upload_format(gl, format),
                         effective_data_type,
                         PixelUnpackData::Slice(Some(&pixels)),
                     );
@@ -1784,11 +1886,11 @@ impl WebGLImpl {
                     gl.tex_image_2d(
                         target,
                         level as i32,
-                        internal_format.as_gl_constant() as i32,
+                        state.internal_format(gl, target, internal_format.as_gl_constant()) as i32,
                         size.width as i32,
                         size.height as i32,
                         0,
-                        format.as_gl_constant(),
+                        state.upload_format(gl, format),
                         effective_data_type,
                         PixelUnpackData::Slice(Some(&pixels)),
                     );
@@ -1809,11 +1911,11 @@ impl WebGLImpl {
                 gl.tex_image_2d(
                     target,
                     level as i32,
-                    internal_format.as_gl_constant() as i32,
+                    state.internal_format(gl, target, internal_format.as_gl_constant()) as i32,
                     size.width as i32,
                     size.height as i32,
                     0,
-                    format.as_gl_constant(),
+                    state.upload_format(gl, format),
                     effective_data_type,
                     PixelUnpackData::BufferOffset(offset as u32),
                 );
@@ -1853,7 +1955,7 @@ impl WebGLImpl {
                         yoffset,
                         size.width as i32,
                         size.height as i32,
-                        format.as_gl_constant(),
+                        state.upload_format(gl, format),
                         effective_data_type,
                         glow::PixelUnpackData::Slice(Some(&pixels)),
                     );
@@ -1900,6 +2002,7 @@ impl WebGLImpl {
                 };
             },
             WebGLCommand::TexStorage2D(target, levels, internal_format, width, height) => unsafe {
+                state.set_swizzle(gl, target, None);
                 gl.tex_storage_2d(
                     target,
                     levels as i32,
@@ -1919,6 +2022,7 @@ impl WebGLImpl {
                 );
             },
             WebGLCommand::TexStorage3D(target, levels, internal_format, width, height, depth) => unsafe {
+                state.set_swizzle(gl, target, None);
                 gl.tex_storage_3d(
                     target,
                     levels as i32,
