@@ -32,7 +32,7 @@ use crate::dom::document::FireMouseEventType;
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::inputevent::HitTestResult;
-use crate::dom::node::Node;
+use crate::dom::node::{Node, NodeTraits};
 use crate::dom::pointerevent::{PointerEvent, PointerId};
 use crate::dom::uievent::UIEvent;
 use crate::dom::window::Window;
@@ -83,6 +83,10 @@ pub(crate) struct MouseEvent {
 
     #[no_trace]
     point_in_target: Cell<Option<Point2D<f32, CSSPixel>>>,
+
+    /// The point relative to the padding edge of the target, once a script has asked for it.
+    #[no_trace]
+    offset_point: Cell<Option<Point2D<i32, CSSPixel>>>,
 }
 
 impl MouseEvent {
@@ -96,6 +100,38 @@ impl MouseEvent {
             button: Cell::new(MouseButton::Primary),
             buttons: Cell::new(MouseButtons::empty()),
             point_in_target: Cell::new(None),
+            offset_point: Cell::new(None),
+        }
+    }
+
+    /// <https://drafts.csswg.org/cssom-view/#dom-mouseevent-offsetx>
+    fn offset_point(&self, cx: &mut JSContext) -> Point2D<i32, CSSPixel> {
+        if let Some(point) = self.offset_point.get() {
+            return point;
+        }
+        // > 1. If the event’s dispatch flag is set, return the coordinate of the position where
+        // >    the event occurred relative to the origin of the padding edge of the target node,
+        // >    ignoring the transforms that apply to the element and its ancestors.
+        // Like in other browsers, the values stay the same once the event has been dispatched,
+        // and what is inside of an `<svg>` uses the box of that element.
+        let point = self.upcast::<Event>().GetTarget().and_then(|target| {
+            let node = target.downcast::<Node>()?;
+            let svg = node.outer_svg_viewport();
+            let node = svg.as_deref().map_or(node, |svg| svg.upcast());
+            node.owner_window().point_in_padding_box_query(
+                cx,
+                node,
+                self.client_point.get().to_f32(),
+            )
+        });
+        match point {
+            Some(point) => {
+                let point = point.round().to_i32();
+                self.offset_point.set(Some(point));
+                point
+            },
+            // > 2. Return the value of the event’s pageX or pageY attribute.
+            None => Point2D::new(self.PageX(cx), self.PageY(cx)),
         }
     }
 
@@ -579,46 +615,12 @@ impl MouseEventMethods<crate::DomTypeHolder> for MouseEvent {
 
     /// <https://drafts.csswg.org/cssom-view/#dom-mouseevent-offsetx>
     fn OffsetX(&self, cx: &mut JSContext) -> i32 {
-        // > The offsetX attribute must follow these steps:
-        // > 1. If the event’s dispatch flag is set, return the x-coordinate of the position
-        // >    where the event occurred relative to the origin of the padding edge of the
-        // >    target node, ignoring the transforms that apply to the element and its
-        // >    ancestors, and terminate these steps.
-        let event = self.upcast::<Event>();
-        if event.dispatching() {
-            let Some(target) = event.GetTarget() else {
-                return 0;
-            };
-            let Some(node) = target.downcast::<Node>() else {
-                return 0;
-            };
-            return self.ClientX() - node.client_rect(cx).origin.x;
-        }
-
-        // > 2. Return the value of the event’s pageX attribute.
-        self.PageX(cx)
+        self.offset_point(cx).x
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-mouseevent-offsety>
     fn OffsetY(&self, cx: &mut JSContext) -> i32 {
-        // > The offsetY attribute must follow these steps:
-        // > 1. If the event’s dispatch flag is set, return the y-coordinate of the
-        // >    position where the event occurred relative to the origin of the padding edge of
-        // >    the target node, ignoring the transforms that apply to the element and its
-        // >    ancestors, and terminate these steps.
-        let event = self.upcast::<Event>();
-        if event.dispatching() {
-            let Some(target) = event.GetTarget() else {
-                return 0;
-            };
-            let Some(node) = target.downcast::<Node>() else {
-                return 0;
-            };
-            return self.ClientY() - node.client_rect(cx).origin.y;
-        }
-
-        // 2. Return the value of the event’s pageY attribute.
-        self.PageY(cx)
+        self.offset_point(cx).y
     }
 
     /// <https://w3c.github.io/pointerevents/#dom-mouseevent-ctrlkey>

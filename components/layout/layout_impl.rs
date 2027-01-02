@@ -484,15 +484,16 @@ impl Layout for LayoutThread {
     /// to implement `getBoundingClientRect()` and support many other API where the such query is
     /// required.
     ///
-    fn query_content_transform(
+    fn query_box_transform(
         &self,
         node: TrustedNodeAddress,
+        area: BoxAreaType,
     ) -> Option<euclid::default::Transform3D<f32>> {
         with_layout_state(|| {
             let tree = self.stacking_context_tree.borrow();
             let tree = tree.as_ref()?;
             let node = unsafe { ServoLayoutNode::new(&node) };
-            crate::query::process_content_transform(self, tree, node)
+            crate::query::process_box_transform(self, tree, node, area)
         })
     }
 
@@ -565,10 +566,10 @@ impl Layout for LayoutThread {
     }
 
     #[servo_tracing::instrument(skip_all)]
-    fn query_client_rect(&self, node: TrustedNodeAddress) -> Rect<i32, CSSPixel> {
+    fn query_client_rect(&self, node: TrustedNodeAddress, unzoomed: bool) -> Rect<i32, CSSPixel> {
         with_layout_state(|| {
             let node = unsafe { ServoLayoutNode::new(&node) };
-            process_client_rect_request(node)
+            process_client_rect_request(node, unzoomed)
         })
     }
 
@@ -591,7 +592,7 @@ impl Layout for LayoutThread {
     fn query_offset_size(&self, node: TrustedNodeAddress) -> Size2D<Au, CSSPixel> {
         with_layout_state(|| {
             let node = unsafe { ServoLayoutNode::new(&node) };
-            process_offset_size_query(self, node)
+            crate::query::unzoomed_offset_size(node, process_offset_size_query(self, node))
         })
     }
 
@@ -603,6 +604,7 @@ impl Layout for LayoutThread {
                 let tree = self.fragment_tree.borrow();
                 let target = unsafe { ServoLayoutNode::new(&node) };
                 crate::query::in_flow_offset_parent(tree.as_ref()?, target)
+                    .map(|response| crate::query::unzoomed_offset_parent_response(target, response))
             })
         {
             return response;
@@ -621,6 +623,7 @@ impl Layout for LayoutThread {
             let stacking_context_tree = self.stacking_context_tree.borrow();
             let stacking_context_tree = stacking_context_tree.as_ref()?;
             process_offset_parent_query(self, &stacking_context_tree.paint_info.scroll_tree, node)
+                .map(|response| crate::query::unzoomed_offset_parent_response(node, response))
         })
         .unwrap_or_default()
     }
@@ -831,10 +834,19 @@ impl Layout for LayoutThread {
     }
 
     #[servo_tracing::instrument(skip_all)]
-    fn query_scrolling_area(&self, node: Option<TrustedNodeAddress>) -> Rect<i32, CSSPixel> {
+    fn query_scrolling_area(
+        &self,
+        node: Option<TrustedNodeAddress>,
+        unzoomed: bool,
+    ) -> Rect<i32, CSSPixel> {
         with_layout_state(|| {
             let node = node.map(|node| unsafe { ServoLayoutNode::new(&node) });
-            process_node_scroll_area_request(self, node, self.fragment_tree.borrow().clone())
+            process_node_scroll_area_request(
+                self,
+                node,
+                self.fragment_tree.borrow().clone(),
+                unzoomed,
+            )
         })
     }
 

@@ -2310,7 +2310,8 @@ impl<'a> BuilderForBoxFragment<'a> {
                     // FIXME: https://drafts.csswg.org/css-images-4/#the-image-resolution
                     let dppx = 1.0;
                     let intrinsic =
-                        NaturalSizes::from_width_and_height(size.width / dppx, size.height / dppx);
+                        NaturalSizes::from_width_and_height(size.width / dppx, size.height / dppx)
+                            .zoomed(self.fragment.style());
                     let layer =
                         background::layout_layer(self, painter, builder, state, index, intrinsic);
 

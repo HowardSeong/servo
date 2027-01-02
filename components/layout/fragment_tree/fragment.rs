@@ -395,7 +395,7 @@ impl Fragment {
         }
     }
 
-    pub(crate) fn client_rect(&self) -> Rect<i32, CSSPixel> {
+    pub(crate) fn client_rect(&self, scale: f32) -> Rect<i32, CSSPixel> {
         let Some(fragment) = self.retrieve_box_fragment() else {
             return Rect::zero();
         };
@@ -426,7 +426,7 @@ impl Fragment {
             Point2D::new(rect.origin.x.to_f32_px(), rect.origin.y.to_f32_px()),
             Size2D::new(rect.size.width.to_f32_px(), rect.size.height.to_f32_px()),
         );
-        rect.round().to_i32()
+        rect.scale(scale, scale).round().to_i32()
     }
 
     pub(crate) fn children(&self) -> Option<RefOrAtomicRef<'_, Vec<Fragment>>> {

@@ -85,6 +85,10 @@ pub fn set(preferences: Preferences) {
         preferences.layout_css_columns_enabled
     );
     stylo_static_prefs::set_pref!(
+        "layout.css.text-box.enabled",
+        preferences.layout_css_text_box_enabled
+    );
+    stylo_static_prefs::set_pref!(
         "layout.css.column-rule.enabled",
         preferences.layout_css_columns_enabled
     );
@@ -413,6 +417,8 @@ pub struct Preferences {
     pub layout_css_backdrop_filter_enabled: bool,
     // feature: CSS Multicol | #22397 | Web/CSS/Guides/Multicol_layout
     pub layout_css_columns_enabled: bool,
+    /// Enable `text-box-trim` and `text-box-edge`.
+    pub layout_css_text_box_enabled: bool,
     pub layout_css_contain_enabled: bool,
     pub layout_css_container_queries_enabled: bool,
     pub layout_css_scroll_driven_animations_enabled: bool,
@@ -688,6 +694,7 @@ impl Preferences {
             layout_css_aspect_ratio_enabled: true,
             layout_css_backdrop_filter_enabled: false,
             layout_css_columns_enabled: false,
+            layout_css_text_box_enabled: false,
             layout_css_contain_enabled: true,
             layout_css_container_queries_enabled: true,
             layout_css_scroll_driven_animations_enabled: false,

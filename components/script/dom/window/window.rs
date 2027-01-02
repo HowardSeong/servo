@@ -2820,7 +2820,7 @@ impl Window {
         // the x-coordinate x of the viewport scrolling area with the left of the viewport
         // and aligning the y-coordinate y of the viewport scrolling area with the top of
         // the viewport.
-        let scrolling_area = self.scrolling_area_query(cx, None).to_f32();
+        let scrolling_area = self.scrolling_area_query(cx, None, false).to_f32();
         let scroll_range = scroll_range_for_scrolling_area_and_scrollport(
             &scrolling_area.to_box2d().cast_unit(),
             &LayoutRect::from_size(LayoutSize::new(viewport.width, viewport.height)),
@@ -3473,7 +3473,25 @@ impl Window {
     ) -> Option<euclid::default::Transform3D<f32>> {
         let layout = self.layout.borrow();
         layout.ensure_stacking_context_tree(self.viewport_details.get());
-        layout.query_content_transform(node.to_trusted_node_address())
+        layout.query_box_transform(node.to_trusted_node_address(), BoxAreaType::Content)
+    }
+
+    /// Where a point of the viewport is relative to the padding box of a node, without the
+    /// effect of transforms.
+    pub(crate) fn point_in_padding_box_query(
+        &self,
+        cx: &mut JSContext,
+        node: &Node,
+        point: Point2D<f32, CSSPixel>,
+    ) -> Option<Point2D<f32, CSSPixel>> {
+        self.layout_reflow(cx, QueryMsg::BoxArea);
+        let layout = self.layout.borrow();
+        layout.ensure_stacking_context_tree(self.viewport_details.get());
+        layout
+            .query_box_transform(node.to_trusted_node_address(), BoxAreaType::Padding)?
+            .inverse()?
+            .transform_point2d(point.to_untyped())
+            .map(Point2D::from_untyped)
     }
 
     pub(crate) fn box_areas_query(
@@ -3488,15 +3506,24 @@ impl Window {
             .query_box_areas(node.to_trusted_node_address(), area)
     }
 
-    pub(crate) fn client_rect_query(&self, cx: &mut JSContext, node: &Node) -> Rect<i32, CSSPixel> {
+    pub(crate) fn client_rect_query(
+        &self,
+        cx: &mut JSContext,
+        node: &Node,
+        unzoomed: bool,
+    ) -> Rect<i32, CSSPixel> {
         self.layout_reflow(cx, QueryMsg::ClientRectQuery);
         self.layout
             .borrow()
-            .query_client_rect(node.to_trusted_node_address())
+            .query_client_rect(node.to_trusted_node_address(), unzoomed)
     }
 
     pub(crate) fn current_css_zoom_query(&self, cx: &mut JSContext, node: &Node) -> f32 {
         self.layout_reflow(cx, QueryMsg::CurrentCSSZoomQuery);
+        self.current_css_zoom_query_without_reflow(node)
+    }
+
+    pub(crate) fn current_css_zoom_query_without_reflow(&self, node: &Node) -> f32 {
         self.layout
             .borrow()
             .query_current_css_zoom(node.to_trusted_node_address())
@@ -3515,11 +3542,12 @@ impl Window {
         &self,
         cx: &mut JSContext,
         node: Option<&Node>,
+        unzoomed: bool,
     ) -> Rect<i32, CSSPixel> {
         self.layout_reflow(cx, QueryMsg::ScrollingAreaOrOffsetQuery);
         self.layout
             .borrow()
-            .query_scrolling_area(node.map(Node::to_trusted_node_address))
+            .query_scrolling_area(node.map(Node::to_trusted_node_address), unzoomed)
     }
 
     pub(crate) fn scroll_timeline_geometry(

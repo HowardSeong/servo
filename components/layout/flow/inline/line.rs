@@ -41,7 +41,7 @@ use crate::positioned::{
 /// positives values moving toward the line-under edge. In some cases line-over is not block-start,
 /// so this type of offset must be handled differently from typical flow-relative offsets.
 #[derive(Copy, Clone)]
-pub(crate) struct LineRelativeBlockOffset(Au);
+pub(crate) struct LineRelativeBlockOffset(pub(crate) Au);
 
 impl Add<Au> for LineRelativeBlockOffset {
     type Output = Self;
@@ -463,7 +463,10 @@ impl LineItemLayout<'_, '_> {
         if self.is_phantom_line {
             Au::zero()
         } else {
-            state.base.font_metrics.ascent + state.base.font_metrics.descent
+            let (trim_over, trim_under) = state.text_box_trim();
+            state.base.font_metrics.ascent + state.base.font_metrics.descent -
+                trim_over -
+                trim_under
         }
     }
 
@@ -473,9 +476,14 @@ impl LineItemLayout<'_, '_> {
         let inline_box = self.layout.ifc.inline_boxes.get(identifier);
         let inline_box = &*(inline_box.borrow());
 
-        let space_above_baseline = inline_box_state.calculate_space_above_baseline();
-        let line_over_offset =
+        let mut space_above_baseline = inline_box_state.calculate_space_above_baseline();
+        let mut line_over_offset =
             self.calculate_inline_box_line_over_offset(inline_box_state, space_above_baseline);
+        if !self.is_phantom_line {
+            let (trim_over, _) = inline_box_state.text_box_trim();
+            line_over_offset = line_over_offset + trim_over;
+            space_above_baseline -= trim_over;
+        }
 
         let leading_edge_on_line = inline_box_state.leading_edge_on_current_line.take();
         let flags = if leading_edge_on_line {

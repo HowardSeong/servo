@@ -8,10 +8,11 @@ use num_traits::Zero;
 use servo_arc::Arc as ServoArc;
 use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
+use style::values::computed::TextBoxTrim;
 
 use crate::geom::LogicalVec2;
 use crate::sizing::SizeConstraint;
-use crate::style_ext::AspectRatio;
+use crate::style_ext::{AspectRatio, PaddingBorderMargin};
 
 /// Whether the block size of a containing block was affected by the percentage quirk.
 /// If true, it means the actual block size is indefinite, but it has been overriden
@@ -216,6 +217,26 @@ pub(crate) struct ContainingBlockSize {
     pub inline_size: Au,
     pub maybe_quirky_block_size: SizeConstraint,
     pub has_quirky_block_size: HasQuirkyBlockSize,
+    /// The sides where an ancestor trims the contents. This is not a size, but like these it is an
+    /// input of the layout of the contents, which has to be the same for using a cached layout.
+    pub text_box_trim: TextBoxTrimSides,
+}
+
+/// On which sides to trim the contents, see
+/// <https://drafts.csswg.org/css-inline-3/#propdef-text-box-trim>.
+#[derive(Clone, Copy, Debug, Default, MallocSizeOf, PartialEq)]
+pub(crate) struct TextBoxTrimSides {
+    pub start: bool,
+    pub end: bool,
+    /// Whether the style of the containing block itself is already taken into account.
+    pub includes_own_style: bool,
+}
+
+impl TextBoxTrimSides {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        !self.start && !self.end
+    }
 }
 
 impl ContainingBlockSize {
@@ -234,6 +255,7 @@ impl ContainingBlockSize {
             inline_size,
             maybe_quirky_block_size: block_size,
             has_quirky_block_size: HasQuirkyBlockSize(false),
+            text_box_trim: TextBoxTrimSides::default(),
         }
     }
 
@@ -243,7 +265,21 @@ impl ContainingBlockSize {
             inline_size,
             maybe_quirky_block_size: quirky_block_size,
             has_quirky_block_size: HasQuirkyBlockSize(true),
+            text_box_trim: TextBoxTrimSides::default(),
         }
+    }
+
+    /// Trim the contents of a box on the sides where the box itself is trimmed, unless there is
+    /// padding or a border in between.
+    pub fn with_text_box_trim_of(mut self, outer: &Self, pbm: &PaddingBorderMargin) -> Self {
+        let has_edge = |padding: Au, border: Au| !padding.is_zero() || !border.is_zero();
+        let trim = outer.text_box_trim;
+        self.text_box_trim = TextBoxTrimSides {
+            start: trim.start && !has_edge(pbm.padding.block_start, pbm.border.block_start),
+            end: trim.end && !has_edge(pbm.padding.block_end, pbm.border.block_end),
+            includes_own_style: false,
+        };
+        self
     }
 
     #[inline]
@@ -261,7 +297,33 @@ pub(crate) struct ContainingBlock<'a> {
     pub style: &'a ComputedValues,
 }
 
-impl ContainingBlock<'_> {
+impl<'a> ContainingBlock<'a> {
+    /// The sides where the contents are trimmed, either by this box or by an ancestor.
+    #[inline]
+    pub fn text_box_trim(&self) -> TextBoxTrimSides {
+        let own = self.style.get_text().text_box_trim;
+        let outer = self.size.text_box_trim;
+        if outer.includes_own_style {
+            return outer;
+        }
+        TextBoxTrimSides {
+            start: outer.start || own.contains(TextBoxTrim::TRIM_START),
+            end: outer.end || own.contains(TextBoxTrim::TRIM_END),
+            includes_own_style: true,
+        }
+    }
+
+    /// The same containing block with other trimmed sides, for laying out a part of the contents.
+    pub fn with_text_box_trim(&self, text_box_trim: TextBoxTrimSides) -> Self {
+        Self {
+            size: ContainingBlockSize {
+                text_box_trim,
+                ..self.size.clone()
+            },
+            style: self.style,
+        }
+    }
+
     #[inline]
     pub fn inline_size(&self) -> Au {
         self.size.inline_size
@@ -309,6 +371,7 @@ impl<'a> From<&'_ DefiniteContainingBlock<'a>> for ContainingBlock<'a> {
                 inline_size: definite.size.inline,
                 maybe_quirky_block_size: SizeConstraint::Definite(definite.size.block),
                 has_quirky_block_size: HasQuirkyBlockSize(false),
+                text_box_trim: TextBoxTrimSides::default(),
             },
             style: definite.style,
         }

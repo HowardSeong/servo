@@ -114,7 +114,7 @@ use style::values::computed::BaselineShift;
 use style::values::generics::box_::BaselineShiftKeyword;
 use style::values::generics::font::LineHeight;
 use style::values::specified::box_::{BaselineSource, DisplayInside};
-use style::values::specified::text::TextAlignKeyword;
+use style::values::specified::text::{TextAlignKeyword, TextBoxEdge, TextEdgeKeyword};
 use style::values::specified::{AlignmentBaseline, DominantBaseline, TextAlignLast, TextJustify};
 use text_run::{TextRun, get_font_for_first_font_for_style};
 use unicode_bidi::{BidiInfo, Level};
@@ -124,7 +124,9 @@ use super::float::{Clear, PlacementAmongFloats};
 use super::{IndependentFloatOrAtomicLayoutResult, IndependentFormattingContextLayoutResult};
 use crate::SharedStyle;
 use crate::cell::{ArcRefCell, WeakRefCell};
-use crate::containing_block::{ConstraintSpace, ContainingBlock, IndefiniteContainingBlock};
+use crate::containing_block::{
+    ConstraintSpace, ContainingBlock, IndefiniteContainingBlock, TextBoxTrimSides,
+};
 use crate::context::LayoutContext;
 use crate::dom::WeakLayoutBox;
 use crate::dom_traversal::NodeAndStyleInfo;
@@ -206,6 +208,7 @@ struct ReusableLines {
     #[ignore_malloc_size_of = "Contains no allocations"]
     inline_sizes: Range<Au>,
     collapsible_with_parent_start_margin: bool,
+    text_box_trim: TextBoxTrimSides,
     result: IndependentFormattingContextLayoutResult,
     /// The fragments of each inline box. These are cleared from the inline boxes when an
     /// ancestor changes.
@@ -252,10 +255,23 @@ impl BlockLevelBox {
             true, /* for_block_level */
         );
 
+        let trim = TextBoxTrimSides {
+            start: layout.text_box_trim.start && !layout.has_finished_line,
+            end: layout.text_box_trim.end && layout.ifc.ends_with_block_level_box(self),
+            includes_own_style: true,
+        };
+        layout.has_finished_line = true;
+        layout.trim_after_last_line = Au::zero();
+        let containing_block = layout.placement_state.containing_block;
+        let trimmed_containing_block = (!layout.text_box_trim.is_empty())
+            .then(|| containing_block.with_text_box_trim(trim));
         let fragment = layout_block_level_child(
             layout.layout_context,
             layout.positioning_context,
             self,
+            trimmed_containing_block
+                .as_ref()
+                .unwrap_or(containing_block),
             layout.sequential_layout_state.as_deref_mut(),
             &mut layout.placement_state,
             layout.ignore_block_margins_for_stretch,
@@ -1040,6 +1056,18 @@ struct InlineFormattingContextLayout<'layout_data> {
     /// > parent block container, but is otherwise unstyleable.
     root_nesting_level: InlineContainerState,
 
+    /// On which sides the lines are trimmed by `text-box-trim`.
+    text_box_trim: TextBoxTrimSides,
+
+    /// Whether there was already a line that isn't a phantom, or a block-level box.
+    has_finished_line: bool,
+
+    /// How much to trim if the line that was finished last turns out to be the last one.
+    trim_after_last_line: Au,
+
+    /// The index in [`Self::fragments`] of the line that was finished last, if it has a fragment.
+    last_line_index: Option<usize>,
+
     /// A stack of [`InlineBoxContainerState`] that is used to produce [`LineItem`]s either when we
     /// reach the end of an inline box or when we reach the end of a line. Only at the end
     /// of the inline box is the state popped from the stack.
@@ -1151,6 +1179,44 @@ struct InlineFormattingContextLayout<'layout_data> {
 
     /// The block size of the lines that are shown if others follow.
     clamped_block_size: Option<Au>,
+}
+
+/// The distances from the baseline of a container to the edges given by `text-box-edge`, which are `None` if the
+/// metrics aren't supported. Like in other browsers, that's the case for the ideographic ones.
+fn text_box_edges(container: &InlineContainerState) -> (Option<Au>, Option<Au>) {
+    let metrics = &container.font_metrics;
+    // Vertical metrics are relative to the central baseline, apart from the cap height.
+    let cap_height = metrics.cap_height.map(|cap_height| {
+        let horizontal_metrics = container
+            .default_font
+            .as_ref()
+            .filter(|_| container.style.typographic_mode() == TypographicMode::Vertical)
+            .map(|font| font.horizontal_metrics());
+        match horizontal_metrics {
+            Some(horizontal) if horizontal.ascent + horizontal.descent > Au::zero() => {
+                let scale = (metrics.ascent + metrics.descent).to_f32_px() /
+                    (horizontal.ascent + horizontal.descent).to_f32_px();
+                container.font_baselines.alphabetic + cap_height.scale_by(scale)
+            },
+            _ => cap_height,
+        }
+    });
+    let (over, under) = match container.style.get_inherited_text().text_box_edge {
+        TextBoxEdge::Auto => (TextEdgeKeyword::Text, TextEdgeKeyword::Text),
+        TextBoxEdge::TextEdge(edge) => (edge.over, edge.under),
+    };
+    let over = match over {
+        TextEdgeKeyword::Text => Some(metrics.ascent),
+        TextEdgeKeyword::Cap => Some(cap_height.unwrap_or(metrics.ascent)),
+        TextEdgeKeyword::Ex => Some(metrics.x_height),
+        _ => None,
+    };
+    let under = match under {
+        TextEdgeKeyword::Text => Some(metrics.descent),
+        TextEdgeKeyword::Alphabetic => Some(-container.font_baselines.alphabetic),
+        _ => None,
+    };
+    (over, under)
 }
 
 impl InlineFormattingContextLayout<'_> {
@@ -1495,7 +1561,7 @@ impl InlineFormattingContextLayout<'_> {
             self.current_line.start_position.block += self.placement_state.current_margin.solve();
             self.placement_state.current_margin = CollapsedMargin::zero();
         }
-        let block_start_position =
+        let mut block_start_position =
             self.current_line_block_start_considering_placement_among_floats();
 
         let effective_block_advance = if is_phantom_line {
@@ -1503,6 +1569,20 @@ impl InlineFormattingContextLayout<'_> {
         } else {
             self.current_line_max_block_size_including_nested_containers()
         };
+        if !self.text_box_trim.is_empty() &&
+            !is_phantom_line &&
+            !self.current_line.for_block_level
+        {
+            let (trim_before, trim_after) = self.trim_of_line(&effective_block_advance);
+            if self.text_box_trim.start && !self.has_finished_line {
+                block_start_position -= trim_before;
+            }
+            if self.text_box_trim.end {
+                self.trim_after_last_line = trim_after;
+                self.last_line_index = None;
+            }
+            self.has_finished_line = true;
+        }
 
         let resolved_block_advance = effective_block_advance.resolve();
         let block_end_position = if self.current_line.for_block_level {
@@ -1528,6 +1608,15 @@ impl InlineFormattingContextLayout<'_> {
                     sequential_layout_state.advance_block_position(clearance);
                     block_end_position += clearance;
                 };
+                // Trimming must not undo that.
+                if self.deferred_br_clear != Clear::None && self.trim_after_last_line > Au::zero() {
+                    let trim = self.trim_after_last_line;
+                    sequential_layout_state.advance_block_position(-trim);
+                    let clearance = sequential_layout_state
+                        .calculate_clearance(self.deferred_br_clear, &CollapsedMargin::zero());
+                    sequential_layout_state.advance_block_position(trim);
+                    self.trim_after_last_line -= clearance.unwrap_or_default().min(trim);
+                }
                 self.deferred_br_clear = Clear::None;
             }
             block_end_position
@@ -1646,8 +1735,28 @@ impl InlineFormattingContextLayout<'_> {
                 .insert(FragmentFlags::REPLACED_BY_ELLIPSIS);
         }
         let fragment = Fragment::Positioning(fragment);
+        if !is_phantom_line && !self.trim_after_last_line.is_zero() {
+            self.last_line_index = Some(self.fragments.len());
+        }
         self.fragments
             .push(WithLogicalRect::new(fragment, logical_line_rect));
+    }
+
+    /// How much space there is between the block-start and the block-end edge of a line and the
+    /// font metrics given by `text-box-edge`.
+    fn trim_of_line(&self, block_sizes: &LineBlockSizes) -> (Au, Au) {
+        let style = self.containing_block().style;
+        let (over, under) = text_box_edges(&self.root_nesting_level);
+        let baseline_offset = block_sizes.find_baseline_offset().0;
+        let trim_over = over.map_or(Au::zero(), |over| baseline_offset - over);
+        let trim_under = under.map_or(Au::zero(), |under| {
+            block_sizes.resolve() - baseline_offset - under
+        });
+        if style.writing_mode.contains(WritingMode::LINE_INVERTED) {
+            (trim_under, trim_over)
+        } else {
+            (trim_over, trim_under)
+        }
     }
 
     fn available_line_space(&self) -> Au {
@@ -2750,6 +2859,10 @@ impl InlineFormattingContext {
                 None, /* parent_container */
                 self.default_font.clone(),
             ),
+            text_box_trim: containing_block.text_box_trim(),
+            has_finished_line: false,
+            trim_after_last_line: Au::zero(),
+            last_line_index: None,
             inline_box_state_stack: Vec::new(),
             cloneable_inline_box_pbm_size: Default::default(),
             inline_box_states: Vec::with_capacity(self.inline_boxes.len()),
@@ -2814,6 +2927,28 @@ impl InlineFormattingContext {
         }
 
         layout.finish_last_line();
+        if !layout.trim_after_last_line.is_zero() {
+            let trim = layout.trim_after_last_line;
+            layout.placement_state.current_block_direction_position -= trim;
+            if let Some(state) = layout.sequential_layout_state.as_deref_mut() {
+                state.advance_block_position(-trim);
+            }
+            // What is trimmed doesn't count as scrollable overflow.
+            // The children are already placed from the left, which is the block-end side in
+            // `vertical-rl`.
+            if !style.writing_mode.is_vertical_rl() &&
+                let Some(line) = layout
+                .last_line_index
+                .and_then(|index| layout.fragments.get_mut(index)) &&
+                let Fragment::Positioning(fragment) = &line.fragment
+            {
+                let size = &mut line.logical_rect.size;
+                size.block = (size.block - trim).max(Au::zero());
+                line.fragment = Fragment::Positioning(
+                    fragment.line_with_content_size(containing_block.style.to_arc(), *size),
+                );
+            }
+        }
         let clamped_block_size = layout.clamped_block_size;
         let (mut content_block_size, collapsible_margins_in_children, baselines) =
             layout.placement_state.finish();
@@ -2836,6 +2971,7 @@ impl InlineFormattingContext {
             Box::new(ReusableLines {
                 inline_sizes,
                 collapsible_with_parent_start_margin: collapsible_with_parent_start_margin.0,
+                text_box_trim: containing_block.text_box_trim(),
                 result: result.clone(),
                 inline_box_fragments: self
                     .inline_boxes
@@ -2858,6 +2994,7 @@ impl InlineFormattingContext {
         let reusable_lines = reusable_lines.as_ref()?;
         let inline_size = containing_block.inline_size();
         if !reusable_lines.inline_sizes.contains(&inline_size) ||
+            reusable_lines.text_box_trim != containing_block.text_box_trim() ||
             reusable_lines.collapsible_with_parent_start_margin !=
                 collapsible_with_parent_start_margin.0
         {
@@ -2881,6 +3018,31 @@ impl InlineFormattingContext {
             *inline_box.borrow().base.fragments.borrow_mut() = fragments.clone();
         }
         Some(result)
+    }
+
+    /// Whether there are floats or absolutely positioned boxes, but nothing else.
+    pub(super) fn only_has_out_of_flow_contents(&self) -> bool {
+        !self.inline_items.is_empty() &&
+            self.inline_items.iter().all(|item| match item {
+                InlineItem::OutOfFlowAbsolutelyPositionedBox(..) |
+                InlineItem::OutOfFlowFloatBox(_) => true,
+                InlineItem::TextRun(_) => self
+                    .text_content()
+                    .chars()
+                    .all(|character| character.is_ascii_whitespace()),
+                _ => false,
+            })
+    }
+
+    /// Whether the given box is the last one in this formatting context.
+    fn ends_with_block_level_box(&self, block_level_box: &BlockLevelBox) -> bool {
+        let last_item = self
+            .inline_items
+            .iter()
+            .rev()
+            .find(|item| !matches!(item, InlineItem::EndInlineBox(_)));
+        matches!(last_item, Some(InlineItem::BlockLevel(last_box))
+            if std::ptr::eq(&*last_box.borrow(), block_level_box))
     }
 
     pub(crate) fn subtree_size(&self) -> usize {

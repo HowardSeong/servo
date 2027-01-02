@@ -1284,7 +1284,7 @@ impl Node {
     }
 
     pub(crate) fn client_rect(&self, cx: &mut JSContext) -> Rect<i32, CSSPixel> {
-        self.owner_window().client_rect_query(cx, self)
+        self.owner_window().client_rect_query(cx, self, true)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollwidth>
@@ -1315,7 +1315,7 @@ impl Node {
         // element is not potentially scrollable, return max(viewport scrolling area
         // width, viewport width)."
         if (is_root && !in_quirks_mode) || (is_body_element && in_quirks_mode) {
-            let viewport_scrolling_area = window.scrolling_area_query(cx, None);
+            let viewport_scrolling_area = window.scrolling_area_query(cx, None, true);
             return Rect::new(
                 viewport_scrolling_area.origin,
                 viewport_scrolling_area.size.max(viewport),
@@ -1325,7 +1325,7 @@ impl Node {
         // "6. If the element does not have any associated box return zero and terminate
         // these steps."
         // "7. Return the width of the element’s scrolling area."
-        window.scrolling_area_query(cx, Some(self))
+        window.scrolling_area_query(cx, Some(self), true)
     }
 
     pub(crate) fn effective_overflow(&self, cx: &mut JSContext) -> Option<AxesOverflow> {

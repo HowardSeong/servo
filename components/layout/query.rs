@@ -269,17 +269,18 @@ pub(crate) fn process_box_area_request(
     })
 }
 
-/// Map the content origin of a replaced element to client coordinates.
+/// Map the origin of an area of the first box of an element to client coordinates.
 /// Unlike an axis-aligned bounding box this preserves rotation and skew.
-pub(crate) fn process_content_transform(
+pub(crate) fn process_box_transform(
     layout_thread: &LayoutThread,
     tree: &StackingContextTree,
     node: ServoLayoutNode<'_>,
+    area: BoxAreaType,
 ) -> Option<euclid::default::Transform3D<f32>> {
     use euclid::default::Transform3D;
     node.with_fragments(|fragments| {
         let origin = fragments.first()?
-            .cumulative_box_area_rect(BoxAreaType::Content, layout_thread.into())?.origin;
+            .cumulative_box_area_rect(area, layout_thread.into())?.origin;
         let root = root_transform_for_fragments(&tree.paint_info.scroll_tree, fragments)?;
         let transform = match root {
             FastLayoutTransform::Offset(offset) => Transform3D::translation(offset.x, offset.y, 0.),
@@ -447,11 +448,15 @@ pub(crate) fn process_box_areas_request(
     })
 }
 
-pub fn process_client_rect_request(node: ServoLayoutNode<'_>) -> Rect<i32, CSSPixel> {
+pub fn process_client_rect_request(
+    node: ServoLayoutNode<'_>,
+    unzoomed: bool,
+) -> Rect<i32, CSSPixel> {
+    let scale = if unzoomed { unzoom_factor(node) } else { 1. };
     node.with_fragments(|fragments| {
         fragments
             .first()
-            .map(Fragment::client_rect)
+            .map(|fragment| fragment.client_rect(scale))
             .unwrap_or_default()
     })
 }
@@ -475,11 +480,41 @@ pub fn process_current_css_zoom_query(node: ServoLayoutNode<'_>) -> f32 {
         .unwrap_or(1.0)
 }
 
+/// The factor that turns lengths of the layout into the ones that scripts see for an element.
+fn unzoom_factor(node: ServoLayoutNode<'_>) -> f32 {
+    process_current_css_zoom_query(node).recip()
+}
+
+pub(crate) fn unzoomed_offset_size(
+    node: ServoLayoutNode<'_>,
+    size: Size2D<Au, CSSPixel>,
+) -> Size2D<Au, CSSPixel> {
+    match unzoom_factor(node) {
+        1. => size,
+        scale => Size2D::new(size.width.scale_by(scale), size.height.scale_by(scale)),
+    }
+}
+
+pub(crate) fn unzoomed_offset_parent_response(
+    node: ServoLayoutNode<'_>,
+    mut response: OffsetParentResponse,
+) -> OffsetParentResponse {
+    let scale = unzoom_factor(node);
+    if scale != 1. {
+        response.rect = Rect::new(
+            response.rect.origin.map(|length| length.scale_by(scale)),
+            unzoomed_offset_size(node, response.rect.size),
+        );
+    }
+    response
+}
+
 /// <https://drafts.csswg.org/cssom-view/#scrolling-area>
 pub fn process_node_scroll_area_request(
     layout_thread: &LayoutThread,
     requested_node: Option<ServoLayoutNode<'_>>,
     fragment_tree: Option<Rc<FragmentTree>>,
+    unzoomed: bool,
 ) -> Rect<i32, CSSPixel> {
     let Some(tree) = fragment_tree else {
         return Rect::zero();
@@ -496,13 +531,18 @@ pub fn process_node_scroll_area_request(
             .scrollable_overflow()
             .union(&tree.initial_containing_block),
     };
+    let scale = match requested_node {
+        Some(node) if unzoomed => unzoom_factor(node),
+        _ => 1.,
+    };
+    let to_px = |length: Au| length.to_f32_px() * scale;
 
     // Note that with `Rect::round()`, the resulting size would depend on
     // the position (and change when both the origin and size are not whole
     // integers). To avoid that, round origin and size separately.
     Rect::new(
-        rect.origin.map(Au::to_f32_px).round(),
-        rect.size.to_vector().map(Au::to_f32_px).to_size().round(),
+        rect.origin.map(to_px).round(),
+        rect.size.to_vector().map(to_px).to_size().round(),
     )
     .to_i32()
 }
@@ -533,7 +573,17 @@ fn serialize_transform_value(
     // >   ↪ If transform is a 2D matrix: Serialize transform to a <matrix()> function.
     // >   ↪ Otherwise: Serialize transform to a <matrix3d()> function. Chose between
     // >     <matrix()> or <matrix3d()> serialization:
-    let matrix = Matrix3D::from(transform);
+    let mut matrix = Matrix3D::from(transform);
+    let zoom = style.effective_zoom.value();
+    if zoom != 1. {
+        // Scripts see lengths without the effect of `zoom`.
+        for length in [&mut matrix.m41, &mut matrix.m42, &mut matrix.m43] {
+            *length /= zoom;
+        }
+        for inverse_length in [&mut matrix.m14, &mut matrix.m24, &mut matrix.m34] {
+            *inverse_length *= zoom;
+        }
+    }
     if !is_3d {
         Ok(matrix.into_2d()?.to_css_string())
     } else {
@@ -623,7 +673,19 @@ pub fn process_resolved_style_request(
     let longhand_id = match *property {
         PropertyId::NonCustom(id) => match id.longhand_or_shorthand() {
             Ok(longhand_id) => longhand_id,
-            Err(shorthand_id) => return shorthand_to_css_string(shorthand_id, style),
+            Err(shorthand_id) => {
+                let resolve = |longhand: LonghandId| {
+                    process_resolved_style_request(
+                        context,
+                        initial_containing_block,
+                        node,
+                        pseudo,
+                        &PropertyId::NonCustom(longhand.into()),
+                    )
+                };
+                return shorthand_with_used_values(shorthand_id, resolve)
+                    .unwrap_or_else(|| shorthand_to_css_string(shorthand_id, style));
+            },
         },
         PropertyId::Custom(ref name) => {
             return style.computed_value_to_string(PropertyDeclarationId::Custom(name));
@@ -692,13 +754,19 @@ pub fn process_resolved_style_request(
                 initial_containing_block,
             )
         {
-            match longhand_id {
-                LonghandId::Top => return insets.top.to_css_string(),
-                LonghandId::Right => return insets.right.to_css_string(),
-                LonghandId::Bottom => return insets.bottom.to_css_string(),
-                LonghandId::Left => return insets.left.to_css_string(),
+            let inset = match longhand_id {
+                LonghandId::Top => insets.top,
+                LonghandId::Right => insets.right,
+                LonghandId::Bottom => insets.bottom,
+                LonghandId::Left => insets.left,
                 _ => unreachable!("Should be impossible by matches! above"),
-            }
+            };
+            return match inset {
+                AuOrAuto::LengthPercentage(inset) => {
+                    Au::from_f32_px(style.effective_zoom.unzoom(inset.to_f32_px())).to_css_string()
+                },
+                AuOrAuto::Auto => inset.to_css_string(),
+            };
         }
 
         // CSSOM resolves both origins against the physical reference box.
@@ -952,6 +1020,40 @@ pub fn process_resolved_style_request_for_unstyled_node(
     }
 }
 
+/// The resolved value of a shorthand for properties whose resolved values are used values.
+fn shorthand_with_used_values(
+    id: ShorthandId,
+    resolve: impl FnMut(LonghandId) -> String,
+) -> Option<String> {
+    if !matches!(
+        id,
+        ShorthandId::Margin |
+            ShorthandId::MarginBlock |
+            ShorthandId::MarginInline |
+            ShorthandId::Padding |
+            ShorthandId::PaddingBlock |
+            ShorthandId::PaddingInline |
+            ShorthandId::Inset |
+            ShorthandId::InsetBlock |
+            ShorthandId::InsetInline |
+            ShorthandId::WebkitTransform
+    ) {
+        return None;
+    }
+    // The order is either top, right, bottom and left, or start and end.
+    let mut values: Vec<_> = id.longhands().map(resolve).collect();
+    if values.len() == 4 && values[3] == values[1] {
+        values.pop();
+    }
+    if values.len() == 3 && values[2] == values[0] {
+        values.pop();
+    }
+    if values.len() == 2 && values[1] == values[0] {
+        values.pop();
+    }
+    Some(values.join(" "))
+}
+
 fn shorthand_to_css_string(
     id: style::properties::ShorthandId,
     style: &style::properties::ComputedValues,
@@ -1009,6 +1111,9 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
         fragment.style().get_box().position == Position::Fixed
     });
 
+    // > * The ancestor has a different `zoom` from that of the element.
+    let zoom = process_current_css_zoom_query(node);
+
     // Walk the flat tree to account for containing blocks around slots, but
     // only expose elements in the original node's shadow-including ancestry.
     let mut candidate = node.offset_parent_candidate();
@@ -1039,6 +1144,7 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
         }
         if establishes_fixed ||
             style.get_box().position != Position::Static ||
+            style.effective_zoom.value() != zoom ||
             flags.intersects(
                 FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT |
                     FragmentFlags::IS_TABLE_TH_OR_TD_ELEMENT,
@@ -2223,18 +2329,42 @@ impl BoxFragment {
         // the property is not over-constrained, then the resolved value is the
         // used value. Otherwise the resolved value is the computed value."
         let insets = style.physical_box_offsets();
-        let containing_block_rect_size = containing_block_fragment(node, self)
+        let containing_block = containing_block_fragment(node, self);
+        // > If the block size of the containing block depends on its contents, percentages behave
+        // > as `auto`.
+        let height_is_indefinite = containing_block.as_ref().is_some_and(|fragment| {
+            let style = fragment.style();
+            let offsets = style.physical_box_offsets();
+            let stretches_between_insets = style.get_box().position.is_absolutely_positioned() &&
+                !offsets.top.is_auto() &&
+                !offsets.bottom.is_auto();
+            style.get_position().height.is_auto() &&
+                !stretches_between_insets &&
+                !fragment
+                    .base
+                    .flags
+                    .contains(FragmentFlags::IS_FLEX_OR_GRID_ITEM)
+        });
+        let containing_block_rect_size = containing_block
             .map(|fragment| fragment.content_rect())
             .unwrap_or(*initial_containing_block)
             .size;
+        let vertical_inset = |inset| match inset {
+            &LengthPercentageOrAuto::LengthPercentage(value)
+                if height_is_indefinite && value.has_percentage() =>
+            {
+                &LengthPercentageOrAuto::Auto
+            },
+            inset => inset,
+        };
         let (left, right) = get_resolved_axis(
             &insets.left,
             &insets.right,
             containing_block_rect_size.width,
         );
         let (top, bottom) = get_resolved_axis(
-            &insets.top,
-            &insets.bottom,
+            vertical_inset(&insets.top),
+            vertical_inset(&insets.bottom),
             containing_block_rect_size.height,
         );
         Some(au_or_auto_sides(PhysicalSides::new(

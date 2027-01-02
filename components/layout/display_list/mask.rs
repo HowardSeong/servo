@@ -227,7 +227,10 @@ pub(super) fn build(
                 },
                 Ok(ResolvedImage::Image { image, size, .. }) => {
                     if let Some(tiles) =
-                        tiles(NaturalSizes::from_width_and_height(size.width, size.height))
+                        tiles(
+                            NaturalSizes::from_width_and_height(size.width, size.height)
+                                .zoomed(style),
+                        )
                     {
                         let size = (tiles.tile_size * scale).round().to_i32();
                         let size = DeviceIntSize::new(size.width.max(1), size.height.max(1));

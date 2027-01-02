@@ -1533,6 +1533,15 @@ impl HTMLImageElement {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#img-dimensions>
+    /// Where the image is in the viewport, without the effect of transforms. The specification
+    /// wants the position in the document, but browsers include the scroll offset.
+    fn border_edge_position(&self, cx: &mut JSContext) -> euclid::Point2D<i32, style_traits::CSSPixel> {
+        self.owner_window()
+            .box_area_query(cx, self.upcast(), BoxAreaType::Border, true)
+            .map(|rect| rect.origin.map(|length| length.to_f32_px().floor() as i32))
+            .unwrap_or_default()
+    }
+
     fn dimensions(&self, cx: &mut JSContext) -> (u32, u32) {
         // Step 2. If image is available, then set naturalDimensions to
         // image's density-corrected natural width and height.
@@ -1561,6 +1570,14 @@ impl HTMLImageElement {
                 .owner_window()
                 .box_area_query(cx, element.upcast(), BoxAreaType::Content, true)
         {
+            let zoom = element.css_zoom(cx);
+            if zoom != 1. {
+                let unzoom = |length: app_units::Au| (length.to_f32_px() / zoom).round() as u32;
+                return (
+                    unzoom(content_box.size.width),
+                    unzoom(content_box.size.height),
+                );
+            }
             return (
                 content_box.size.width.to_px() as u32,
                 content_box.size.height.to_px() as u32,
@@ -1839,6 +1856,16 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
 
     // <https://html.spec.whatwg.org/multipage/#dom-img-height>
     make_dimension_uint_setter!(SetHeight, "height");
+
+    /// <https://drafts.csswg.org/cssom-view/#dom-htmlimageelement-x>
+    fn X(&self, cx: &mut JSContext) -> i32 {
+        self.border_edge_position(cx).x
+    }
+
+    /// <https://drafts.csswg.org/cssom-view/#dom-htmlimageelement-y>
+    fn Y(&self, cx: &mut JSContext) -> i32 {
+        self.border_edge_position(cx).y
+    }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-img-naturalwidth>
     fn NaturalWidth(&self) -> u32 {

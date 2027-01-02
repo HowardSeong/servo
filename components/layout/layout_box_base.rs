@@ -348,7 +348,12 @@ impl LayoutBoxBase {
         };
 
         let cache = &**cache;
-        if !cache.applicable_for_inline_size(inline_size) {
+        if !cache.applicable_for_inline_size(inline_size) ||
+            !cache
+                .containing_block_for_children_size
+                .text_box_trim
+                .is_empty()
+        {
             return None;
         }
 
@@ -373,7 +378,10 @@ impl LayoutBoxBase {
         };
 
         let cache = &**cache;
-        if !cache.applicable_for_inline_size(containing_block_for_children.inline_size()) {
+        if !cache.applicable_for_inline_size(containing_block_for_children.inline_size()) ||
+            cache.containing_block_for_children_size.text_box_trim !=
+                containing_block_for_children.size.text_box_trim
+        {
             return Err(None);
         }
         if !cache.applicable_for_block_size(
@@ -766,6 +774,7 @@ pub(crate) struct IndependentFormattingContextLayoutResultAndInputs {
 impl IndependentFormattingContextLayoutResultAndInputs {
     fn applicable_for_size(&self, size: &ContainingBlockSize) -> bool {
         self.applicable_for_inline_size(size.inline_size) &&
+            self.containing_block_for_children_size.text_box_trim == size.text_box_trim &&
             self.applicable_for_block_size(
                 size.maybe_quirky_block_size,
                 size.has_quirky_block_size,

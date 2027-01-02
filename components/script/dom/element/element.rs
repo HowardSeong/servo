@@ -3496,7 +3496,8 @@ impl Element {
         // the behavior dictionary member of options. Let scrollPromise be the Promise
         // returned from this step.
         // TODO: Implement the scroll promise.
-        window.scroll_an_element(cx, self, x, y, behavior);
+        let zoom = self.css_zoom_without_reflow();
+        window.scroll_an_element(cx, self, x * zoom, y * zoom, behavior);
 
         // Step 12. Return scrollPromise.
         // TODO: Implement the scroll promise.
@@ -4429,7 +4430,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         // Step 9. Return the y-coordinate of the scrolling area at the alignment point
         // with the top of the padding edge of the element.
         let point = window.scroll_offset_query(cx, node);
-        point.y as f64
+        f64::from(point.y / self.css_zoom_without_reflow())
     }
 
     // https://drafts.csswg.org/cssom-view/#dom-element-scrolltop
@@ -4494,7 +4495,8 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         // Step 11. Scroll the element to scrollLeft,y, with the scroll behavior being
         // "auto".
         let element_scroll_left = self.ScrollLeft(cx) as f32;
-        window.scroll_an_element(cx, self, element_scroll_left, y, behavior);
+        let zoom = self.css_zoom_without_reflow();
+        window.scroll_an_element(cx, self, element_scroll_left * zoom, y * zoom, behavior);
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollleft>
@@ -4546,7 +4548,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         // Step 9. Return the x-coordinate of the scrolling area at the alignment point
         // with the left of the padding edge of the element.
         let point = window.scroll_offset_query(cx, node);
-        point.x as f64
+        f64::from(point.x / self.css_zoom_without_reflow())
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollleft>
@@ -4610,7 +4612,8 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
         // Step 11. Scroll the element to x,scrollTop, with the scroll behavior being
         // "auto".
         let element_scroll_top = self.ScrollTop(cx) as f32;
-        window.scroll_an_element(cx, self, x, element_scroll_top, behavior);
+        let zoom = self.css_zoom_without_reflow();
+        window.scroll_an_element(cx, self, x * zoom, element_scroll_top * zoom, behavior);
     }
 
     fn ScrollIntoViewIfNeeded(&self, cx: &mut JSContext, center_if_needed: bool) {
@@ -4714,8 +4717,7 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     // https://drafts.csswg.org/cssom-view/#dom-element-currentcsszoom
     fn CurrentCSSZoom(&self, cx: &mut JSContext) -> Finite<f64> {
-        let window = self.owner_window();
-        Finite::wrap(window.current_css_zoom_query(cx, self.upcast::<Node>()) as f64)
+        Finite::wrap(f64::from(self.css_zoom(cx)))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-element-sethtmlunsafe>
@@ -6421,6 +6423,16 @@ impl VirtualMethods for Element {
     }
 }
 impl Element {
+    /// The product of the `zoom` of this element and its ancestors. Lengths of the layout include
+    /// it, while the ones that scripts see do not.
+    pub(crate) fn css_zoom(&self, cx: &mut JSContext) -> f32 {
+        self.owner_window().current_css_zoom_query(cx, self.upcast())
+    }
+
+    fn css_zoom_without_reflow(&self) -> f32 {
+        self.owner_window().current_css_zoom_query_without_reflow(self.upcast())
+    }
+
     pub(crate) fn client_rect(&self, cx: &mut JSContext) -> Rect<i32, CSSPixel> {
         let doc = self.node.owner_doc();
 

@@ -17,13 +17,14 @@ use style::computed_values::baseline_source::T as BaselineSource;
 use style::computed_values::box_decoration_break::T as BoxDecorationBreak;
 use style::computed_values::position::T as Position;
 use style::context::SharedStyleContext;
+use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
-use style::values::computed::{BaselineShift, LengthPercentage, Margin};
+use style::values::computed::{BaselineShift, LengthPercentage, Margin, TextBoxTrim};
 use unicode_bidi::Level;
 
 use super::{
     InlineContainerState, InlineContainerStateFlags, SharedInlineStyles,
-    inline_container_needs_strut,
+    inline_container_needs_strut, text_box_edges,
 };
 use crate::cell::ArcRefCell;
 use crate::containing_block::ContainingBlock;
@@ -306,6 +307,30 @@ impl InlineBoxContainerState {
 
     pub(super) fn calculate_space_above_baseline(&self) -> Au {
         self.base.font_metrics.ascent
+    }
+
+    /// How much `text-box-trim` removes from the line-over and the line-under side of this box.
+    pub(super) fn text_box_trim(&self) -> (Au, Au) {
+        let style = &self.base.style;
+        let trim = style.get_text().text_box_trim;
+        if trim.is_empty() {
+            return (Au::zero(), Au::zero());
+        }
+        let metrics = &self.base.font_metrics;
+        let (over, under) = text_box_edges(&self.base);
+        let (over_side, under_side) = if style.writing_mode.contains(WritingMode::LINE_INVERTED) {
+            (TextBoxTrim::TRIM_END, TextBoxTrim::TRIM_START)
+        } else {
+            (TextBoxTrim::TRIM_START, TextBoxTrim::TRIM_END)
+        };
+        let trim_side = |side, size: Au, edge: Option<Au>| match edge {
+            Some(edge) if trim.contains(side) => size - edge,
+            _ => Au::zero(),
+        };
+        (
+            trim_side(over_side, metrics.ascent, over),
+            trim_side(under_side, metrics.descent, under),
+        )
     }
 
     pub(super) fn should_clone_pbm(&self) -> bool {

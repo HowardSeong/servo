@@ -36,7 +36,7 @@ use super::{
 };
 use crate::cell::ArcRefCell;
 use crate::container_queries::size_containment;
-use crate::containing_block::ContainingBlock;
+use crate::containing_block::{ContainingBlock, TextBoxTrimSides};
 use crate::context::LayoutContext;
 use crate::formatting_contexts::{Baselines, InFlowChild, IndependentFormattingContext};
 use crate::fragment_tree::{
@@ -1065,12 +1065,22 @@ impl BlockFormattingContext {
             block_offset: Au::zero(),
             baselines: Baselines::default(),
             rules: Vec::new(),
+            text_box_trim: containing_block.text_box_trim(),
         };
         match &self.contents {
             BlockContainer::BlockLevelBoxes(boxes) => {
-                for boxes in
-                    boxes.chunk_by(|a, b| spans_all_columns(a) == spans_all_columns(b))
-                {
+                let mut parts = boxes
+                    .chunk_by(|a, b| spans_all_columns(a) == spans_all_columns(b))
+                    .peekable();
+                let trim = containing_block.text_box_trim();
+                let mut is_first = true;
+                while let Some(boxes) = parts.next() {
+                    layout.text_box_trim = TextBoxTrimSides {
+                        start: trim.start && is_first,
+                        end: trim.end && parts.peek().is_none(),
+                        ..trim
+                    };
+                    is_first = false;
                     if spans_all_columns(&boxes[0]) {
                         layout.layout_spanners(boxes);
                     } else {
@@ -1113,6 +1123,8 @@ struct MulticolLayout<'a, 'b> {
     baselines: Baselines,
     /// The centers of the gaps between columns, as rectangles without inline size.
     rules: Vec<LogicalRect<Au>>,
+    /// On which sides to trim the part that is laid out next.
+    text_box_trim: TextBoxTrimSides,
 }
 
 impl MulticolLayout<'_, '_> {
@@ -1121,6 +1133,7 @@ impl MulticolLayout<'_, '_> {
         contents: &ColumnContents,
         containing_block: &ContainingBlock,
     ) -> (IndependentFormattingContextLayoutResult, Au, Au) {
+        let containing_block = &containing_block.with_text_box_trim(self.text_box_trim);
         let mut sequential_layout_state = self
             .contains_floats
             .then(|| SequentialLayoutState::new(containing_block.inline_size()));

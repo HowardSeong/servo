@@ -451,13 +451,16 @@ pub trait Layout {
         area: BoxAreaType,
     ) -> Option<TimelineBox>;
 
-    fn query_content_transform(
+    /// The transform from the origin of the given box area to the viewport.
+    fn query_box_transform(
         &self,
         node: TrustedNodeAddress,
+        area: BoxAreaType,
     ) -> Option<euclid::default::Transform3D<f32>>;
 
     fn query_box_areas(&self, node: TrustedNodeAddress, area: BoxAreaType) -> CSSPixelRectVec;
-    fn query_client_rect(&self, node: TrustedNodeAddress) -> Rect<i32, CSSPixel>;
+    /// With `unzoomed` the result is what scripts see, which excludes the effect of `zoom`.
+    fn query_client_rect(&self, node: TrustedNodeAddress, unzoomed: bool) -> Rect<i32, CSSPixel>;
     fn query_current_css_zoom(&self, node: TrustedNodeAddress) -> f32;
     fn query_element_inner_outer_text(&self, node: TrustedNodeAddress) -> String;
     fn query_offset_size(&self, node: TrustedNodeAddress) -> Size2D<Au, CSSPixel>;
@@ -499,7 +502,12 @@ pub trait Layout {
         animations: DocumentAnimationSet,
         animation_timeline_value: f64,
     ) -> Option<ServoArc<Font>>;
-    fn query_scrolling_area(&self, node: Option<TrustedNodeAddress>) -> Rect<i32, CSSPixel>;
+    /// See [`Self::query_client_rect`] for `unzoomed`.
+    fn query_scrolling_area(
+        &self,
+        node: Option<TrustedNodeAddress>,
+        unzoomed: bool,
+    ) -> Rect<i32, CSSPixel>;
     /// Find the closest character offset of the point within descendants of the given
     /// node, if it has text content. This works even if the point is outside of all of
     /// the layout boxes of the node.

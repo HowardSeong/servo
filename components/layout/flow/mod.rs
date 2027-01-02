@@ -27,7 +27,7 @@ use style::values::specified::{Display, FieldSizing, TextAlignKeyword};
 
 use crate::cell::ArcRefCell;
 use crate::containing_block::{
-    ConstraintSpace, ContainingBlock, ContainingBlockSize, IndefiniteContainingBlock,
+    ConstraintSpace, ContainingBlock, ContainingBlockSize, IndefiniteContainingBlock, TextBoxTrimSides,
 };
 use crate::context::LayoutContext;
 use crate::dom::WeakLayoutBox;
@@ -440,10 +440,16 @@ impl OutsideMarker {
             .context
             .inline_content_sizes(layout_context, &constraint_space);
         let containing_block_for_children = ContainingBlock {
-            size: ContainingBlockSize::new(
-                content_sizes.sizes.max_content, /* inline_size */
-                SizeConstraint::default(),       /* block_size */
-            ),
+            size: ContainingBlockSize {
+                text_box_trim: TextBoxTrimSides {
+                    includes_own_style: false,
+                    ..containing_block.text_box_trim()
+                },
+                ..ContainingBlockSize::new(
+                    content_sizes.sizes.max_content, /* inline_size */
+                    SizeConstraint::default(),       /* block_size */
+                )
+            },
             style,
         };
 
@@ -1201,6 +1207,52 @@ impl ComputeInlineContentSizes for BlockContainer {
     }
 }
 
+/// The children of a block container that `text-box-trim` applies to.
+struct TrimmedChildren {
+    sides: TextBoxTrimSides,
+    first: usize,
+    last: usize,
+}
+
+impl TrimmedChildren {
+    fn new(containing_block: &ContainingBlock, children: &[ArcRefCell<BlockLevelBox>]) -> Option<Self> {
+        let sides = containing_block.text_box_trim();
+        if sides.is_empty() {
+            return None;
+        }
+        let is_in_flow = |child: &ArcRefCell<BlockLevelBox>| match &*child.borrow() {
+            BlockLevelBox::SameFormattingContextBlock(block) => match &block.contents {
+                BlockContainer::InlineFormattingContext(context) => {
+                    !context.only_has_out_of_flow_contents()
+                },
+                BlockContainer::BlockLevelBoxes(_) => true,
+            },
+            BlockLevelBox::Independent(_) => true,
+            _ => false,
+        };
+        Some(Self {
+            sides,
+            first: children.iter().position(is_in_flow).unwrap_or(0),
+            last: children.iter().rposition(is_in_flow).unwrap_or(0),
+        })
+    }
+
+    fn containing_block_for<'a>(
+        this: &Option<Self>,
+        index: usize,
+        containing_block: &ContainingBlock<'a>,
+    ) -> Option<ContainingBlock<'a>> {
+        let this = this.as_ref()?;
+        Some(containing_block.with_text_box_trim(TextBoxTrimSides {
+            // An outside marker before the first child is next to the first line of that, so both
+            // are trimmed in the same way.
+            start: this.sides.start && index <= this.first,
+            end: this.sides.end && index.max(this.first) == this.last,
+            includes_own_style: true,
+        }))
+    }
+}
+
 fn layout_block_level_children(
     layout_context: &LayoutContext,
     positioning_context: &mut PositioningContext,
@@ -1260,14 +1312,17 @@ fn layout_block_level_children_maybe_in_parallel(
 ) -> FragmentChildren {
     let containing_block = placement_state.containing_block;
     let inline_size = containing_block.inline_size();
-    let layout = |child_box: &ArcRefCell<BlockLevelBox>| {
+    let trimmed_children = TrimmedChildren::new(containing_block, child_boxes);
+    let layout = |(index, child_box): (usize, &ArcRefCell<BlockLevelBox>)| {
+        let containing_block_for_child =
+            TrimmedChildren::containing_block_for(&trimmed_children, index, containing_block);
         let mut child_positioning_context = PositioningContext::default();
         let child_box = child_box.borrow();
         child_box.with_base(|base| base.set_last_containing_inline_size(inline_size));
         let fragment = child_box.layout(
             layout_context,
             &mut child_positioning_context,
-            containing_block,
+            containing_block_for_child.as_ref().unwrap_or(containing_block),
             /* sequential_layout_state = */ None,
             /* collapsible_with_parent_start_margin = */ None,
             ignore_block_margins_for_stretch,
@@ -1299,6 +1354,7 @@ fn layout_block_level_children_maybe_in_parallel(
         layout_context.run_in_parallel(|| {
             child_boxes
                 .par_iter()
+                .enumerate()
                 .map(layout)
                 .collect_into_vec(&mut layout_results)
         });
@@ -1306,7 +1362,12 @@ fn layout_block_level_children_maybe_in_parallel(
     } else {
         // With no floats, sibling layout only needs the containing block.
         // Place each child in order without retaining all positioning contexts.
-        child_boxes.iter().map(layout).map(place).collect()
+        child_boxes
+            .iter()
+            .enumerate()
+            .map(layout)
+            .map(place)
+            .collect()
     };
     FragmentChildren(fragments)
 }
@@ -1322,13 +1383,19 @@ fn layout_block_level_children_sequentially(
     // Because floats are involved, we do layout for this block formatting context in tree
     // order without parallelism. This enables mutable access to a `SequentialLayoutState` that
     // tracks every float encountered so far (again in tree order).
+    let containing_block = placement_state.containing_block;
+    let trimmed_children = TrimmedChildren::new(containing_block, child_boxes);
     let fragments = child_boxes
         .iter()
-        .map(|child_box| {
+        .enumerate()
+        .map(|(index, child_box)| {
+            let containing_block_for_child =
+                TrimmedChildren::containing_block_for(&trimmed_children, index, containing_block);
             let fragment = layout_block_level_child(
                 layout_context,
                 positioning_context,
                 &child_box.borrow(),
+                containing_block_for_child.as_ref().unwrap_or(containing_block),
                 Some(&mut *sequential_layout_state),
                 placement_state,
                 ignore_block_margins_for_stretch,
@@ -1346,10 +1413,12 @@ fn layout_block_level_children_sequentially(
     FragmentChildren(fragments)
 }
 
+#[expect(clippy::too_many_arguments)]
 fn layout_block_level_child(
     layout_context: &LayoutContext,
     positioning_context: &mut PositioningContext,
     child_box: &BlockLevelBox,
+    containing_block: &ContainingBlock,
     mut sequential_layout_state: Option<&mut SequentialLayoutState>,
     placement_state: &mut PlacementState,
     ignore_block_margins_for_stretch: LogicalSides1D<bool>,
@@ -1359,7 +1428,7 @@ fn layout_block_level_child(
     let mut fragment = child_box.layout(
         layout_context,
         positioning_context,
-        placement_state.containing_block,
+        containing_block,
         sequential_layout_state.as_deref_mut(),
         Some(CollapsibleWithParentStartMargin(
             placement_state.next_in_flow_margin_collapses_with_parent_start_margin,
@@ -1948,7 +2017,8 @@ impl IndependentFormattingContext {
                         )
                     } else {
                         ContainingBlockSize::new(proposed_inline_size, cache.tentative_block_size)
-                    },
+                    }
+                    .with_text_box_trim_of(&containing_block.size, &pbm),
                     style,
                 },
                 block_stretch_size,
@@ -2053,7 +2123,8 @@ impl IndependentFormattingContext {
                                 proposed_inline_size,
                                 cache.tentative_block_size,
                             )
-                        },
+                        }
+                        .with_text_box_trim_of(&containing_block.size, &pbm),
                         style,
                     },
                     block_stretch_size,
@@ -2353,7 +2424,8 @@ fn solve_containing_block_padding_and_border_for_in_flow_box<'a>(
             ContainingBlockSize::new_quirky(inline_size, block_size_for_children)
         } else {
             ContainingBlockSize::new(inline_size, block_size_for_children)
-        },
+        }
+        .with_text_box_trim_of(&containing_block.size, &pbm),
         style,
     };
     // TODO: https://drafts.csswg.org/css-writing-modes/#orthogonal-flows

@@ -119,6 +119,19 @@ impl NaturalSizes {
         Self::from_width_and_height(width, height)
     }
 
+    /// The natural size in the lengths of the layout, which include the effect of `zoom`.
+    pub(crate) fn zoomed(self, style: &ComputedValues) -> Self {
+        let zoom = style.effective_zoom.value();
+        if zoom == 1. {
+            return self;
+        }
+        Self {
+            width: self.width.map(|width| width.scale_by(zoom)),
+            height: self.height.map(|height| height.scale_by(zoom)),
+            ratio: self.ratio,
+        }
+    }
+
     pub(crate) fn empty() -> Self {
         Self {
             width: None,
@@ -271,7 +284,7 @@ impl ReplacedContents {
             selected: Arc::new(AtomicBool::new(paint_selection_highlight)),
             selected_style: SharedStyle::new(node.selected_style(&context.style_context)),
             highlight_colors: Self::highlight_colors(node, context),
-            natural_size,
+            natural_size: natural_size.zoomed(&node.style(&context.style_context)),
         })
     }
 
@@ -432,7 +445,8 @@ impl ReplacedContents {
             selected: Arc::new(AtomicBool::new(node.replaced_is_selected())),
             selected_style: SharedStyle::new(node.selected_style(&context.style_context)),
             highlight_colors: Self::highlight_colors(node, context),
-            natural_size: NaturalSizes::from_width_and_height(width, height),
+            natural_size: NaturalSizes::from_width_and_height(width, height)
+                .zoomed(&node.style(&context.style_context)),
         })
     }
 
