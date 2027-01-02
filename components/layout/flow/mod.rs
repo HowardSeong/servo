@@ -32,9 +32,11 @@ use crate::containing_block::{
 use crate::context::LayoutContext;
 use crate::dom::WeakLayoutBox;
 use crate::dom_traversal::NodeAndStyleInfo;
-use crate::flow::float::{Clear, FloatBox, FloatSide, PlacementAmongFloats, SequentialLayoutState};
+use crate::flow::float::{
+    Clear, FloatBox, FloatSide, LineClamp, PlacementAmongFloats, SequentialLayoutState,
+};
 use crate::flow::inline::text_run::get_font_for_first_font_for_style;
-use crate::flow::inline::{InlineContainerStateFlags, line_height};
+use crate::flow::inline::{InlineContainerStateFlags, line_clamp, line_height};
 use crate::flow::same_formatting_context_block::SameFormattingContextBlock;
 use crate::formatting_contexts::{Baselines, IndependentFormattingContext};
 use crate::fragment_tree::{
@@ -569,6 +571,20 @@ impl BlockFormattingContext {
         // adjust the static positions of the abspos within this BFC.
         let previous_positioning_context_len = positioning_context.len();
 
+        // The lines of nested blocks have to be counted first, in order to know whether any of them
+        // follow the last one shown. Blocks that only contain lines find that out by themselves.
+        let line_clamp = base
+            .filter(|_| matches!(self.contents, BlockContainer::BlockLevelBoxes(_)))
+            .and_then(|base| line_clamp(&base.style));
+        if line_clamp.is_some() {
+            sequential_layout_state
+                .get_or_insert_with(|| SequentialLayoutState::new(containing_block.inline_size()))
+                .line_clamp = Some(LineClamp {
+                max_lines: u32::MAX,
+                line_count: 0,
+            });
+        }
+
         let mut flow_layout = self.contents.layout(
             layout_context,
             positioning_context,
@@ -578,6 +594,29 @@ impl BlockFormattingContext {
             ignore_block_margins_for_stretch,
             base.is_some_and(|base| !base.contents_changed()),
         );
+        if let Some(max_lines) = line_clamp &&
+            sequential_layout_state
+                .as_ref()
+                .and_then(|state| state.line_clamp)
+                .is_some_and(|line_clamp| line_clamp.line_count > max_lines)
+        {
+            positioning_context.truncate(&previous_positioning_context_len);
+            let state = sequential_layout_state
+                .insert(SequentialLayoutState::new(containing_block.inline_size()));
+            state.line_clamp = Some(LineClamp {
+                max_lines,
+                line_count: 0,
+            });
+            flow_layout = self.contents.layout(
+                layout_context,
+                positioning_context,
+                containing_block,
+                Some(state),
+                CollapsibleWithParentStartMargin(false),
+                ignore_block_margins_for_stretch,
+                false, /* contents_are_unchanged */
+            );
+        }
         if let Some(base) = base {
             base.set_contents_laid_out();
         }
@@ -1269,15 +1308,22 @@ fn layout_block_level_children_sequentially(
     let fragments = child_boxes
         .iter()
         .map(|child_box| {
-            layout_block_level_child(
+            let fragment = layout_block_level_child(
                 layout_context,
                 positioning_context,
                 &child_box.borrow(),
-                Some(sequential_layout_state),
+                Some(&mut *sequential_layout_state),
                 placement_state,
                 ignore_block_margins_for_stretch,
                 false, /* has_inline_parent */
-            )
+            );
+            if sequential_layout_state
+                .line_clamp
+                .is_some_and(|line_clamp| line_clamp.line_count >= line_clamp.max_lines)
+            {
+                placement_state.clamp();
+            }
+            fragment
         })
         .collect();
     FragmentChildren(fragments)
@@ -2569,6 +2615,9 @@ struct PlacementState<'container> {
     /// The [`ContainingBlock`] of the container into which this [`PlacementState`] is laying out
     /// fragments. This is used to convert between physical and logical geometry.
     containing_block: &'container ContainingBlock<'container>,
+
+    /// The block size and the last margin of the boxes up to the last line that `line-clamp` shows.
+    clamped: Option<(Au, CollapsedMargin)>,
 }
 
 impl<'container> PlacementState<'container> {
@@ -2589,7 +2638,14 @@ impl<'container> PlacementState<'container> {
             is_inline_block_context,
             marker_block_size: None,
             containing_block,
+            clamped: None,
         }
+    }
+
+    /// Do not let any following boxes contribute to the block size.
+    fn clamp(&mut self) {
+        self.clamped
+            .get_or_insert((self.current_block_direction_position, self.current_margin));
     }
 
     fn place_fragment_and_update_baseline(
@@ -2756,6 +2812,10 @@ impl<'container> PlacementState<'container> {
     }
 
     fn finish(mut self) -> (Au, CollapsedBlockMargins, Baselines) {
+        if let Some((block_size, margin)) = self.clamped {
+            self.current_block_direction_position = block_size;
+            self.current_margin = margin;
+        }
         if !self.last_in_flow_margin_collapses_with_parent_end_margin {
             self.current_block_direction_position += self.current_margin.solve();
             self.current_margin = CollapsedMargin::zero();

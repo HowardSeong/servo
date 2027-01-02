@@ -10,7 +10,6 @@ use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::default::Default;
 use std::ffi::c_void;
-use std::io::{Write, stderr, stdout};
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -1039,13 +1038,13 @@ impl Window {
         //
         // Implemented by passing `false` into the method below
         // Step 2. If the result of checking if unloading is canceled for toUnload is not "continue", then return.
-        if !document.check_if_unloading_is_cancelled(cx, false) {
+        if !document.check_if_unloading_is_cancelled(cx) {
             return;
         }
         // Step 3. Append the following session history traversal steps to traversable:
         // TODO
         // Step 3.2. Unload a document and its descendants given traversable's active document, null, and afterAllUnloads.
-        document.unload(cx, false);
+        document.unload(cx);
         // Step 3.1. Let afterAllUnloads be an algorithm step which destroys traversable.
         self.destroy_top_level_traversable(cx);
     }
@@ -1423,19 +1422,6 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         // Step 6: If userPromptHandler is "none", then:
         //  1. Show message to the user, treating U+000A LF as a line break.
         //  2. Optionally, pause while waiting for the user to acknowledge the message.
-        {
-            // Print to the console.
-            // Ensure that stderr doesn't trample through the alert() we use to
-            // communicate test results (see executorservo.py in wptrunner).
-            let stderr = stderr();
-            let mut stderr = stderr.lock();
-            let stdout = stdout();
-            let mut stdout = stdout.lock();
-            writeln!(&mut stdout, "\nALERT: {message}").unwrap();
-            stdout.flush().unwrap();
-            stderr.flush().unwrap();
-        }
-
         let (sender, receiver) =
             ProfiledGenericChannel::channel(self.global().time_profiler_chan().clone()).unwrap();
         let dialog = SimpleDialogRequest::Alert {
@@ -3009,6 +2995,8 @@ impl Window {
             None
         };
 
+        document.update_select_shadow_trees(cx);
+
         if let Some(selection) = document.selection() {
             selection.update_overlaps_document_selection_flags(cx.no_gc());
         }
@@ -3563,6 +3551,11 @@ impl Window {
             self.pipeline_id().into(),
         );
         self.scroll_offset_query_with_external_scroll_id(cx, external_scroll_id)
+    }
+
+    /// The scroll offset of the viewport as of the last layout.
+    pub(crate) fn scroll_offset_no_reflow(&self) -> Vector2D<f32, LayoutPixel> {
+        self.scroll_offset_query_with_external_scroll_id_no_reflow(self.pipeline_id().root_scroll_id())
     }
 
     fn scroll_offset_query_with_external_scroll_id(

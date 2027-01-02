@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use net_traits::image_cache::{ImageCache, PendingImageId};
+use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{Destination, InternalRequest, RequestBuilder, RequestId};
 use net_traits::{FetchMetadata, FetchResponseMsg, NetworkError, ResourceFetchTiming};
 use servo_url::ServoUrl;
@@ -117,7 +118,7 @@ pub(crate) fn fetch_image_for_layout(
 
     let global = node.owner_global();
     let url_with_claim = ensure_blob_referenced_by_url_is_kept_alive(&global, url.clone());
-    let request = RequestBuilder::new(
+    let mut request = RequestBuilder::new(
         Some(document.webview_id()),
         url_with_claim,
         global.get_referrer(),
@@ -125,6 +126,12 @@ pub(crate) fn fetch_image_for_layout(
     .destination(Destination::Image)
     .is_internal_request(is_internal_request)
     .with_global_scope(&global);
+
+    // The policy of the page doesn't apply to the pictures that are part of a control. Author
+    // styles reach some of these parts too, but data URLs do not load anything from elsewhere.
+    if url.scheme() == "data" && node.is_in_ua_widget() {
+        request = request.policy_container(Arc::new(PolicyContainer::default()));
+    }
 
     // Even though https://github.com/w3c/csswg-drafts/issues/1088 has not been resolved,
     // if we don't make this blocking we experience a lot of flakiness in WPT tests. These

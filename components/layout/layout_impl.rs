@@ -101,7 +101,8 @@ use crate::query::{
     process_box_area_request, process_box_areas_request, process_client_rect_request,
     process_containing_block_descendant_query, process_containing_block_query,
     process_current_css_zoom_query, process_effective_overflow_query,
-    process_node_scroll_area_request, process_offset_parent_query, process_padding_request,
+    process_node_scroll_area_request, process_offset_parent_query, process_offset_size_query,
+    process_padding_request,
     process_resolved_font_style_query, process_resolved_style_request,
     process_scroll_container_query,
 };
@@ -341,6 +342,8 @@ impl Layout for LayoutThread {
 
         device.set_viewport_size(viewport_details.size);
         device.set_device_pixel_ratio(device_pixel_ratio);
+        self.font_context
+            .set_device_pixel_ratio(device_pixel_ratio.get());
         device.set_device_size(device_size);
         self.device_has_changed = true;
         true
@@ -588,9 +591,7 @@ impl Layout for LayoutThread {
     fn query_offset_size(&self, node: TrustedNodeAddress) -> Size2D<Au, CSSPixel> {
         with_layout_state(|| {
             let node = unsafe { ServoLayoutNode::new(&node) };
-            node.with_fragments(|fragments| {
-                fragments.first().map(|fragment| fragment.offset_size()).unwrap_or_default()
-            })
+            process_offset_size_query(self, node)
         })
     }
 
@@ -1152,6 +1153,9 @@ impl LayoutThread {
             .paint_api
             .send_initial_transaction(config.webview_id, config.id.into());
 
+        config
+            .font_context
+            .set_device_pixel_ratio(config.viewport_details.hidpi_scale_factor.get());
         let mut font = Font::initial_values();
         let default_font_size = pref!(fonts_default_size);
         font.font_size = FontSize {
@@ -2598,7 +2602,7 @@ impl FontMetricsProvider for LayoutFontMetricsProvider {
         FontMetrics {
             x_height,
             zero_advance_measure,
-            cap_height: None,
+            cap_height: first_font_metrics.cap_height.map(CSSPixelLength::from),
             ic_width,
             ascent: first_font_metrics.ascent.into(),
             script_percent_scale_down: None,

@@ -28,6 +28,7 @@ use script_bindings::trace::RootedTraceableBox;
 use servo_constellation_traits::ConstellationInterest;
 use servo_url::ServoUrl;
 use style::str::HTML_SPACE_CHARACTERS;
+use servo_constellation_traits::ScriptToConstellationMessage;
 use stylo_atoms::Atom;
 
 use crate::conversions::Convert;
@@ -477,6 +478,11 @@ impl EventTarget {
 
     /// Notify the global about a listener being added for a given event type.
     fn notify_listener_added(&self, ty: &Atom) {
+        if *ty == atom!("beforeunload") &&
+            let Some(window) = self.downcast::<Window>()
+        {
+            window.send_to_constellation(ScriptToConstellationMessage::BeforeUnloadListenerAdded);
+        }
         if let Some(interest) = self.interest_for_event_type(ty) {
             self.global().register_interest(interest);
         }

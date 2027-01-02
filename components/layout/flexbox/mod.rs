@@ -12,6 +12,8 @@ use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
 use style::properties::longhands::align_items::computed_value::T as AlignItems;
 use style::properties::longhands::flex_direction::computed_value::T as FlexDirection;
+use style::properties::longhands::_webkit_box_orient::computed_value::T as BoxOrient;
+use style::values::specified::box_::DisplayInside;
 use style::properties::longhands::flex_wrap::computed_value::T as FlexWrap;
 use style::values::computed::ContentDistribution;
 use style::values::specified::align::AlignFlags;
@@ -51,7 +53,15 @@ pub(crate) struct FlexContainerConfig {
 
 impl FlexContainerConfig {
     fn new(container_style: &ComputedValues) -> FlexContainerConfig {
-        let flex_direction = container_style.slow_clone_flex_direction();
+        let style_box = container_style.get_box();
+        let is_legacy_box = style_box.display.inside() == DisplayInside::WebkitBox;
+        let flex_direction = if !is_legacy_box {
+            container_style.slow_clone_flex_direction()
+        } else if style_box._webkit_box_orient == BoxOrient::Vertical {
+            FlexDirection::Column
+        } else {
+            FlexDirection::Row
+        };
         let flex_axis = FlexAxis::from(flex_direction);
         let flex_wrap = container_style.get_position().flex_wrap;
         let container_is_single_line = match flex_wrap {

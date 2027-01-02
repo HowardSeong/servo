@@ -160,7 +160,7 @@ fn add_children(
                 if text_overflow(&fragment.style(), rect.size) > MAXIMUM_OVERFLOW {
                     return None;
                 }
-                rect
+                fragment.rect_with_font_extents()
             },
             Fragment::Image(fragment) => fragment.base.rect(),
             // These are painted as a part of their containing block.

@@ -1245,7 +1245,9 @@ impl ParserContext {
         let media_type = if mime_type.essence_str() == "image/svg+xml" {
             Some(MediaType::Xml)
         } else {
-            MimeClassifier::get_media_type(&mime_type)
+            MimeClassifier::get_media_type(&mime_type).or_else(|| {
+                MimeClassifier::is_displayed_as_text(&mime_type).then_some(MediaType::Text)
+            })
         };
         let Some(media_type) = media_type else {
             let page = format!(

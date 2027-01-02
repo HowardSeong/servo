@@ -77,5 +77,14 @@ pub(crate) fn AppVersion(user_agent: &str) -> DOMString {
 
 #[expect(non_snake_case)]
 pub(crate) fn Language() -> DOMString {
-    DOMString::from(net_traits::get_current_locale().0.clone())
+    DOMString::from(net_traits::preferred_languages().first.clone())
+}
+
+#[expect(non_snake_case)]
+pub(crate) fn Languages() -> Vec<DOMString> {
+    net_traits::preferred_languages()
+        .all
+        .iter()
+        .map(|language| DOMString::from(language.as_str()))
+        .collect()
 }

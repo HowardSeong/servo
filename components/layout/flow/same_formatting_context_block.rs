@@ -101,7 +101,10 @@ impl SameFormattingContextBlock {
         has_inline_parent: bool,
     ) -> WithLogicalRect<Arc<BoxFragment>> {
         // The floats inside this block would have to be placed again.
-        let mut allows_caching = sequential_layout_state.is_none() || !self.contains_floats;
+        // With `line-clamp`, the lines depend on the blocks before this one.
+        let mut allows_caching = sequential_layout_state
+            .as_ref()
+            .is_none_or(|state| !self.contains_floats && state.line_clamp.is_none());
 
         if allows_caching &&
             let Some(cached_result) = self

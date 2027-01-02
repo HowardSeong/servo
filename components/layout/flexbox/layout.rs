@@ -332,34 +332,46 @@ impl FlexLineItem<'_> {
             },
         );
 
-        let adjust_baseline = |baseline: Au| {
-            baseline + item_content_cross_start_position -
-                self.item.border.cross_start -
-                self.item.padding.cross_start -
-                item_margin.cross_start
-        };
+        // The baselines are relative to the block-start margin edge of the item, which is at the main
+        // start in a column. That ignores `auto` margins.
+        let margin_box_block_start = content_rect.start_corner.block -
+            flex_context
+                .sides_to_flow_relative(self.item.padding)
+                .block_start -
+            flex_context
+                .sides_to_flow_relative(self.item.border)
+                .block_start -
+            flex_context
+                .sides_to_flow_relative(self.item.margin)
+                .block_start
+                .auto_is(Au::zero);
+        let adjust_baseline = |baseline: Au| baseline + margin_box_block_start;
 
+        // > If that item has no alignment baseline parallel to the flex container’s main axis,
+        // > then one is first synthesized from its border edges.
+        // <https://drafts.csswg.org/css-flexbox/#flex-baselines>
+        // Without this, an inline flex container whose items have no text would be
+        // aligned like a replaced element, by its margin edge.
+        let synthesized_baseline = content_rect.max_block_position() +
+            flex_context
+                .sides_to_flow_relative(self.item.padding)
+                .block_end +
+            flex_context
+                .sides_to_flow_relative(self.item.border)
+                .block_end;
         let baselines = self
             .layout_result
             .content_baselines_for_parent_relative_to_margin_box;
+        let first_baseline = baselines
+            .first
+            .map_or(synthesized_baseline, adjust_baseline);
+        let last_baseline = baselines.last.map_or(synthesized_baseline, adjust_baseline);
         if flex_context.config.flex_direction_is_reversed {
-            if let Some(last_baseline) = baselines.last {
-                all_baselines
-                    .last
-                    .get_or_insert_with(|| adjust_baseline(last_baseline));
-            }
-            if let Some(first_baseline) = baselines.first {
-                all_baselines.first = Some(adjust_baseline(first_baseline));
-            }
+            all_baselines.last.get_or_insert(last_baseline);
+            all_baselines.first = Some(first_baseline);
         } else {
-            if let Some(first_baseline) = baselines.first {
-                all_baselines
-                    .first
-                    .get_or_insert_with(|| adjust_baseline(first_baseline));
-            }
-            if let Some(last_baseline) = baselines.last {
-                all_baselines.last = Some(adjust_baseline(last_baseline));
-            }
+            all_baselines.first.get_or_insert(first_baseline);
+            all_baselines.last = Some(last_baseline);
         }
 
         let style = self.item.box_.style();
@@ -2260,11 +2272,22 @@ impl FlexItem<'_> {
         let IndependentFormattingContextLayoutResult {
             fragments,
             content_block_size,
-            baselines: content_box_baselines,
+            baselines: mut content_box_baselines,
             depends_on_block_constraints,
             specific_layout_info,
             ..
         } = layout;
+
+        if item_style.establishes_scroll_container(independent_formatting_context.base_fragment_info().flags) {
+            let config = &flex_context.config;
+            let padding = config.sides_to_flow_relative(self.padding);
+            let border = config.sides_to_flow_relative(self.border);
+            content_box_baselines = content_box_baselines.clamp_to_border_box(
+                padding.block_start + border.block_start,
+                lazy_block_size.resolve(|| content_block_size),
+                padding.block_end + border.block_end,
+            );
+        }
 
         let hypothetical_cross_size = if cross_axis_is_item_block_axis {
             lazy_block_size.resolve(|| content_block_size)
@@ -2291,7 +2314,15 @@ impl FlexItem<'_> {
 
         let content_baselines_for_parent_relative_to_margin_box =
             if item_inline_axis_parallel_to_container_inline_axis {
-                content_baselines_relative_to_margin_box
+                let config = &flex_context.config;
+                content_box_baselines.offset(
+                    config
+                        .sides_to_flow_relative(self.margin)
+                        .block_start
+                        .auto_is(Au::zero) +
+                        config.sides_to_flow_relative(self.padding).block_start +
+                        config.sides_to_flow_relative(self.border).block_start,
+                )
             } else {
                 Baselines::default()
             };

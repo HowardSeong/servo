@@ -65,6 +65,7 @@ use crate::display_list::mask::BoxMask;
 pub(crate) use crate::display_list::conversions::ToWebRender;
 use crate::display_list::paint_traversal::{PaintTraversal, PaintTraversalHandler, TraversalState};
 use crate::flow::inline::TypesetOrientation;
+use crate::flow::inline::ellipsis::PaintedPart;
 use crate::fragment_tree::{
     BackgroundMode, BaseFragment, BoxFragment, BoxFragmentWithStyle,
     CumulativeContentRectCalculation, Fragment, FragmentFlags, FragmentStatus, FragmentTree,
@@ -1544,15 +1545,21 @@ impl Fragment {
         // This is the calculation of the baseline of the entire `TextRun`. In vertical typographic
         // mode this baseline is *always* the central baseline.
         let mut text_run_baseline_origin = orientation.line_left_and_line_over_corner(&rect) +
-            orientation.line_under_offset_to_physical(metrics.ascent);
+            orientation.line_under_offset_to_physical(fragment.baseline_offset);
         let inline_size = if orientation == TypesetOrientation::Horizontal {
             rect.width()
         } else {
             rect.height()
         };
+        // Decorations end where the ellipsis starts.
+        let (decoration_start, decoration_end) = match fragment.painted_part {
+            Some(part) if part.from_line_right => (inline_size - part.advance, inline_size),
+            Some(part) => (Au::zero(), part.advance),
+            None => (Au::zero(), inline_size),
+        };
         let text_run_baseline = Box2D::from_points([
-            text_run_baseline_origin,
-            text_run_baseline_origin + orientation.line_right_advance_to_physical(inline_size),
+            text_run_baseline_origin + orientation.line_right_advance_to_physical(decoration_start),
+            text_run_baseline_origin + orientation.line_right_advance_to_physical(decoration_end),
         ]);
 
         // The baseline for this fragment might be different from the baseline of the entire
@@ -1599,6 +1606,7 @@ impl Fragment {
                     text_run_baseline_origin,
                     orientation,
                     fragment.justification_adjustment,
+                    fragment.painted_part,
                 )
             })
             .unwrap_or_default();
@@ -1622,7 +1630,9 @@ impl Fragment {
         let inflation_factor = if fragment.synthetic_oblique { 4 } else { 2 };
         let inflation =
             orientation.line_right_advance_to_physical(largest_advance * inflation_factor);
-        let glyph_bounds = rect
+        let glyph_bounds = fragment
+            .rect_with_font_extents()
+            .translate(state.origin.to_vector())
             .inflate(inflation.x.abs(), inflation.y.abs())
             .to_webrender();
         let parent_style = fragment.style();
@@ -1808,7 +1818,7 @@ impl Fragment {
         if fragment.shaped_text_slice.is_none() {
             return layers;
         }
-        for (range, style) in &fragment.run_data.highlights {
+        for (range, style, has_text_color) in &fragment.run_data.highlights {
             let range = fragment.run_data.map_dom_range_to_transformed_range(*range);
             let start = range.start.max(fragment.character_range_in_dom_node.start);
             let end = range.end.min(fragment.character_range_in_dom_node.end);
@@ -1824,10 +1834,12 @@ impl Fragment {
             let common = builder.common_properties(state, rect, style);
             let color = style.resolve_color(&style.get_background().background_color);
             builder.wr().push_rect(&common, rect, rgba(color));
-            layers.push((
-                rect,
-                style.resolve_color(style.get__webkit_text_fill_color()),
-            ));
+            if *has_text_color {
+                layers.push((
+                    rect,
+                    style.resolve_color(style.get__webkit_text_fill_color()),
+                ));
+            }
         }
         layers
     }
@@ -2801,18 +2813,22 @@ fn collect_glyphs(
     mut baseline_origin: PhysicalPoint<Au>,
     orientation: TypesetOrientation,
     justification_adjustment: Au,
+    painted_part: Option<PaintedPart>,
 ) -> Au {
     glyphs.clear();
     let mut largest_advance = Au::zero();
+    let glyph_count = shaped_text_slice.glyph_count();
 
-    for glyph in shaped_text_slice.glyphs() {
+    for (index, glyph) in shaped_text_slice.glyphs().enumerate() {
         let glyph_offset = glyph.offset().unwrap_or(Point2D::zero());
         let point = baseline_origin + orientation.glyph_offset_to_physical(glyph_offset);
         let glyph_instance = GlyphInstance {
             index: glyph.id().to_u32(),
             point: point.map(Au::to_f32_px).cast_unit(),
         };
-        glyphs.push(glyph_instance);
+        if painted_part.is_none_or(|part| part.contains(index, glyph_count)) {
+            glyphs.push(glyph_instance);
+        }
 
         let mut advance = glyph.advance();
         if glyph.char_is_word_separator() {

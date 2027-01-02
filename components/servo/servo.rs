@@ -627,6 +627,11 @@ impl ServoInner {
                     );
                 }
             },
+            EmbedderMsg::StartDownload(webview_id, download, data) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.delegate().start_download(webview, download, data);
+                }
+            },
             EmbedderMsg::AllowUnload(webview_id, response_sender) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     let request = AllowOrDenyRequest::new(
@@ -927,12 +932,14 @@ impl ServoInner {
             ConstellationToEmbedderMsg::AllowNavigationRequest(
                 webview_id,
                 pipeline_id,
+                navigation_id,
                 servo_url,
             ) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     let request = NavigationRequest {
                         url: servo_url.into_url(),
                         pipeline_id,
+                        navigation_id,
                         constellation_proxy: self.constellation_proxy.clone(),
                         response_sent: false,
                     };

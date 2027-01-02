@@ -9,6 +9,7 @@ use layout_api::{
     NodeRenderingType,
 };
 use script::layout_dom::ServoLayoutNode;
+use servo_arc::Arc as ServoArc;
 use smallvec::SmallVec;
 use style::context::{SharedStyleContext, StyleContext};
 use style::data::ElementStyles;
@@ -111,6 +112,11 @@ where
             None
         };
 
+        let previous_svg_style = dangerous_style_element
+            .is_svg_element()
+            .then(|| element_data.styles.get_primary().cloned())
+            .flatten();
+
         recalc_style_at(
             self,
             context,
@@ -127,10 +133,25 @@ where
 
         // CSS changes inside an inline SVG can change the serialized
         // presentation values without changing the outer SVG box.
+        // The outer SVG passes the values that it inherits from the document on to the image.
+        let svg_paint_changed = previous_svg_style.is_some_and(|previous| {
+            element_data.styles.get_primary().is_some_and(|style| {
+                !ServoArc::ptr_eq(&previous, style) &&
+                    (previous.get_inherited_svg() != style.get_inherited_svg() ||
+                        previous.get_inherited_text().color !=
+                            style.get_inherited_text().color ||
+                        previous.get_inherited_box().visibility !=
+                            style.get_inherited_box().visibility)
+            })
+        });
         if had_style_data && dangerous_style_element.is_svg_element() &&
-            !element_data.damage.is_empty()
+            (svg_paint_changed || !element_data.damage.is_empty())
         {
-            let mut ancestor = dangerous_style_element.traversal_parent();
+            let mut ancestor = if svg_paint_changed {
+                Some(dangerous_style_element)
+            } else {
+                dangerous_style_element.traversal_parent()
+            };
             while let Some(parent) = ancestor.filter(|p| p.is_svg_element()) {
                 let node = parent.layout_element().as_node();
                 if node.svg_data().is_some_and(|svg| svg.source.is_some()) {

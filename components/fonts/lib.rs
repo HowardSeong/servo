@@ -51,6 +51,44 @@ pub struct FallbackFontSelectionOptions {
     pub(crate) language: Language,
 }
 
+/// A language that decides about the shape of Chinese characters.
+#[derive(Clone, Copy, Debug, Eq, MallocSizeOf, PartialEq)]
+pub(crate) enum CjkLanguage {
+    Japanese,
+    Korean,
+    SimplifiedChinese,
+    TraditionalChinese,
+}
+
+impl CjkLanguage {
+    /// Find the language for the value of a `lang` attribute.
+    pub(crate) fn from_tag(tag: &str) -> Option<Self> {
+        let mut subtags = tag.split(['-', '_']);
+        let language = subtags.next()?;
+        if language.eq_ignore_ascii_case("ja") {
+            return Some(Self::Japanese);
+        }
+        if language.eq_ignore_ascii_case("ko") {
+            return Some(Self::Korean);
+        }
+        if !language.eq_ignore_ascii_case("zh") {
+            return None;
+        }
+        for subtag in subtags {
+            if subtag.eq_ignore_ascii_case("Hans") {
+                break;
+            }
+            if ["Hant", "TW", "HK", "MO"]
+                .iter()
+                .any(|traditional| subtag.eq_ignore_ascii_case(traditional))
+            {
+                return Some(Self::TraditionalChinese);
+            }
+        }
+        Some(Self::SimplifiedChinese)
+    }
+}
+
 impl Default for FallbackFontSelectionOptions {
     fn default() -> Self {
         Self {

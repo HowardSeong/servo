@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
+use std::sync::atomic::Ordering;
 
 use cssparser::{Parser, UnicodeRange};
 use dom_struct::dom_struct;
@@ -372,9 +373,22 @@ impl FontFaceSet {
 
     /// Register a CSS-connected face without requesting its sources.
     pub(crate) fn add_css_connected_font_face(&self, cx: &mut JSContext, font_face: &FontFace) {
-        self.set_entries
-            .safe_borrow_mut(cx.no_gc())
-            .push(Dom::from_ref(font_face));
+        // > A FontFaceSet lists its CSS-connected faces first, in the order of their rules.
+        //
+        // The rules with the highest priority are the last ones, and they have the lowest index.
+        let cascade_index = |face: &FontFace| {
+            face.css_font_face_rule()
+                .as_ref()
+                .map(|rule| rule.cascade_index.load(Ordering::SeqCst))
+        };
+        let new_index = cascade_index(font_face);
+        let mut set_entries = self.set_entries.safe_borrow_mut(cx.no_gc());
+        let position = set_entries
+            .iter()
+            .position(|face| cascade_index(face) < new_index)
+            .unwrap_or(set_entries.len());
+        set_entries.insert(position, Dom::from_ref(font_face));
+        drop(set_entries);
         font_face.set_associated_font_face_set(self);
     }
 

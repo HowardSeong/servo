@@ -8,7 +8,7 @@ use std::default::Default;
 use std::hash::{Hash, Hasher};
 use std::iter;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
 use app_units::Au;
 use content_security_policy::Violation;
@@ -178,6 +178,9 @@ pub struct FontContext {
 
     have_removed_web_fonts: AtomicBool,
 
+    /// The number of device pixels in a CSS pixel, see [`FontDescriptor::device_pixel_ratio`].
+    device_pixel_ratio: AtomicI32,
+
     /// Maps from a URL to all the `@font-face` rules that are currently waiting for the load to
     /// finish.
     currently_downloading_fonts: Mutex<HashMap<ServoUrl, Vec<WebFontDownloadState>>>,
@@ -283,6 +286,7 @@ impl FontContext {
             webrender_font_keys: RwLock::default(),
             webrender_font_instance_keys: RwLock::default(),
             have_removed_web_fonts: AtomicBool::new(false),
+            device_pixel_ratio: AtomicI32::new(Au::from_px(1).0),
             font_data: RwLock::default(),
             skrifa_font_cache: SkrifaFontCache {
                 web_fonts: Default::default(),
@@ -316,6 +320,15 @@ impl FontContext {
         }
     }
 
+    /// Set the number of device pixels in a CSS pixel for the fonts that are requested from now on.
+    pub fn set_device_pixel_ratio(&self, ratio: f32) {
+        // Avoid a division by zero.
+        let ratio = Au::from_f32_px(ratio).max(Au(1)).0;
+        if self.device_pixel_ratio.swap(ratio, Ordering::Relaxed) != ratio {
+            self.resolved_font_groups.write().clear();
+        }
+    }
+
     /// Returns a `FontGroup` representing fonts which can be used for layout, given the `style`.
     /// Font groups are cached, so subsequent calls with the same `style` will return a reference
     /// to an existing `FontGroup`.
@@ -338,6 +351,7 @@ impl FontContext {
 
         let mut descriptor = FontDescriptor::from(&*cache_key.style);
         descriptor.pt_size = size;
+        descriptor.device_pixel_ratio = Au(self.device_pixel_ratio.load(Ordering::Relaxed));
 
         let font_group = Arc::new(FontGroup::new(&cache_key.style, descriptor));
         self.resolved_font_groups
@@ -353,6 +367,8 @@ impl FontContext {
         font_template: FontTemplateRef,
         font_descriptor: &FontDescriptor,
     ) -> Option<FontRef> {
+        let mut font_descriptor = font_descriptor.clone();
+        font_descriptor.apply_overrides(&font_template.descriptor().overrides);
         let cache_key = FontCacheKey {
             font_identifier: font_template.identifier().to_owned(),
             font_descriptor: font_descriptor.clone(),
@@ -398,7 +414,7 @@ impl FontContext {
         // TODO: Inserting `None` into the cache here is a bit bogus. Instead we should somehow
         // mark this template as invalid so it isn't tried again.
         let font = self
-            .create_font(font_template, font_descriptor.to_owned())
+            .create_font(font_template, font_descriptor)
             .ok();
 
         let font = if is_shareable_system_font {
@@ -1228,7 +1244,8 @@ impl FontContext {
             SkrifaFont::new(Blob::Shared(Arc::new(font_data.clone())), 0)
         })?;
 
-        let descriptor = FontTemplateDescriptor::from_skrifa_font(&skrifa_font);
+        let mut descriptor = FontTemplateDescriptor::from_skrifa_font(&skrifa_font);
+        descriptor.override_values_with_css_font_template_descriptors(&descriptors);
         let new_template = FontTemplate::new(identifier.clone(), descriptor, None);
         self.font_data.write().insert(identifier, font_data);
 

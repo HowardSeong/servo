@@ -200,6 +200,8 @@ use crate::session_history::{NeedsToReload, SessionHistoryChange, SessionHistory
 use crate::sharedworker::{SharedWorkerManagerHost, SharedWorkerUnprivilegedContent};
 
 struct PendingApprovalNavigation {
+    /// Identifies the request, because a later navigation replaces this one.
+    id: u64,
     load_data: LoadData,
     history_behaviour: NavigationHistoryBehavior,
     target_snapshot_params: TargetSnapshotParams,
@@ -517,6 +519,9 @@ pub struct Constellation<STF, SWF> {
     /// Navigation requests from script awaiting approval from the embedder.
     pending_approval_navigations: PendingApprovalNavigations,
 
+    /// The identifier of the last navigation that asked the embedder for permission.
+    last_navigation_id: u64,
+
     /// Bitmask which indicates which combination of mouse buttons are
     /// currently being pressed.
     pressed_mouse_buttons: MouseButtons,
@@ -787,6 +792,7 @@ where
                     webxr_registry: state.webxr_registry,
                     canvas: OnceCell::new(),
                     pending_approval_navigations: Default::default(),
+                    last_navigation_id: 0,
                     pressed_mouse_buttons: MouseButtons::empty(),
                     active_keyboard_modifiers: Modifiers::empty(),
                     hard_fail,
@@ -1524,8 +1530,8 @@ where
             EmbedderToConstellationMessage::Exit => {
                 self.handle_exit();
             },
-            EmbedderToConstellationMessage::AllowNavigationResponse(pipeline_id, allowed) => {
-                self.handle_allow_navigation_response(pipeline_id, allowed);
+            EmbedderToConstellationMessage::AllowNavigationResponse(pipeline_id, id, allowed) => {
+                self.handle_allow_navigation_response(pipeline_id, id, allowed);
             },
             // Load a new page from a typed url
             // If there is already a pending page (self.pending_changes), it will not be overridden;
@@ -1948,6 +1954,19 @@ where
             },
             ScriptToConstellationMessage::PipelineExited => {
                 self.handle_pipeline_exited(source_pipeline_id, PipelineExitSource::Constellation);
+            },
+            ScriptToConstellationMessage::BeforeUnloadListenerAdded => {
+                if let Some(pipeline) = self.pipelines.get_mut(&source_pipeline_id) {
+                    pipeline.has_beforeunload_listener = true;
+                }
+            },
+            ScriptToConstellationMessage::UnloadChecked(allowed) => {
+                self.handle_unload_checked(webview_id, source_pipeline_id, allowed);
+            },
+            ScriptToConstellationMessage::SaveScrollPosition(position) => {
+                if let Some(pipeline) = self.pipelines.get_mut(&source_pipeline_id) {
+                    pipeline.load_data.scroll_position = Some(position);
+                }
             },
             ScriptToConstellationMessage::DiscardDocument => {
                 self.handle_discard_document(webview_id, source_pipeline_id);
@@ -3605,6 +3624,7 @@ where
         };
 
         self.stop_waiting_for_pending_service_worker_state_update(&pipeline_id);
+        self.handle_unload_checked(pipeline.webview_id, pipeline_id, true);
         if let Some(manager) = self
             .sw_managers
             .get(&(pipeline.url.origin(), pipeline.event_loop.is_private()))
@@ -4063,6 +4083,11 @@ where
             if let Some(ongoing_request) = webview.ongoing_history_traversal_request {
                 self.notify_embedder_of_completed_session_history_traversal_request(
                     &ongoing_request.traversal_request,
+                );
+            }
+            if let Some(checked_request) = webview.checked_history_traversal_request {
+                self.notify_embedder_of_completed_session_history_traversal_request(
+                    &checked_request.traversal_request,
                 );
             }
             for request in webview.session_history_traversal_request_queue.drain(..) {
@@ -4751,33 +4776,31 @@ where
         history_handling: NavigationHistoryBehavior,
         target_snapshot_params: TargetSnapshotParams,
     ) {
-        match self.pending_approval_navigations.entry(source_id) {
-            Entry::Occupied(_) => {
-                return warn!(
-                    "{}: Tried to schedule a navigation while one is already pending",
-                    source_id
-                );
+        self.last_navigation_id += 1;
+        let id = self.last_navigation_id;
+        // This cancels a previous navigation that is still waiting for approval.
+        self.pending_approval_navigations.insert(
+            source_id,
+            PendingApprovalNavigation {
+                id,
+                load_data: load_data.clone(),
+                history_behaviour: history_handling,
+                target_snapshot_params,
             },
-            Entry::Vacant(entry) => {
-                let _ = entry.insert(PendingApprovalNavigation {
-                    load_data: load_data.clone(),
-                    history_behaviour: history_handling,
-                    target_snapshot_params,
-                });
-            },
-        };
+        );
 
         if load_data.is_initial_about_blank {
             assert_eq!(load_data.url.as_str(), "about:blank");
             // The initial about:blank is not a navigation; the embedder only
             // cares about a navigation that follows it.
-            self.handle_allow_navigation_response(source_id, true);
+            self.handle_allow_navigation_response(source_id, id, true);
         } else {
             // Allow the embedder to handle the url itself
             self.constellation_to_embedder_proxy.send(
                 ConstellationToEmbedderMsg::AllowNavigationRequest(
                     webview_id,
                     source_id,
+                    id,
                     load_data.url,
                 ),
             );
@@ -4787,10 +4810,14 @@ where
     /// Perform a navigation previously requested by script, if approved by the embedder.
     /// If there is already a pending page (self.pending_changes), it will not be overridden;
     /// However, if the id is not encompassed by another change, it will be.
-    fn handle_allow_navigation_response(&mut self, pipeline_id: PipelineId, allowed: bool) {
-        let Some(pending) = self.pending_approval_navigations.remove(&pipeline_id) else {
-            return warn!("{pipeline_id}: AllowNavigationResponse for unknown request",);
+    fn handle_allow_navigation_response(&mut self, pipeline_id: PipelineId, id: u64, allowed: bool) {
+        let Entry::Occupied(entry) = self.pending_approval_navigations.entry(pipeline_id) else {
+            return debug!("{pipeline_id}: The navigation was canceled");
         };
+        if entry.get().id != id {
+            return debug!("{pipeline_id}: The navigation was replaced");
+        }
+        let pending = entry.remove();
 
         let webview_id = match self.pipelines.get(&pipeline_id) {
             Some(pipeline) => pipeline.webview_id,
@@ -4917,13 +4944,13 @@ where
                 None
             },
             None => {
-                // Make sure no pending page would be overridden.
-                if let Some(webview) = self.webviews.get(&webview_id) &&
-                    webview.pending_changes.iter().any(|pending_change| {
-                        pending_change.browsing_context_id == browsing_context_id
+                // A history traversal that is still loading its document is not overridden.
+                // <https://html.spec.whatwg.org/multipage/#navigate>, step 18.
+                if self.webviews.get(&webview_id).is_some_and(|webview| {
+                    webview.pending_changes.iter().any(|change| {
+                        change.browsing_context_id == browsing_context_id && change.is_traversal()
                     })
-                {
-                    // id that sent load msg is being changed already; abort
+                }) {
                     return None;
                 }
 
@@ -4935,8 +4962,11 @@ where
                     return None;
                 }
 
-                // Being here means either there are no pending changes, or none of the pending
-                // changes would be overridden by changing the subframe associated with source_id.
+                // Setting the ongoing navigation cancels the previous one.
+                self.cancel_navigations(
+                    webview_id,
+                    &FxHashSet::from_iter([browsing_context_id]),
+                );
 
                 // Create the new pipeline
 
@@ -5016,6 +5046,55 @@ where
             .is_some_and(|context| context.pipeline_id == pipeline_id)
     }
 
+    /// Cancel the ongoing navigations of these browsing contexts. Documents of history
+    /// traversals are kept, because the session history has already changed.
+    fn cancel_navigations(
+        &mut self,
+        webview_id: WebViewId,
+        browsing_context_ids: &FxHashSet<BrowsingContextId>,
+    ) {
+        let pipelines = &self.pipelines;
+        self.pending_approval_navigations.retain(|pipeline_id, _| {
+            pipelines
+                .get(pipeline_id)
+                .is_some_and(|pipeline| !browsing_context_ids.contains(&pipeline.browsing_context_id))
+        });
+
+        let Some(webview) = self.webviews.get_mut(&webview_id) else {
+            return;
+        };
+        let canceled: Vec<_> = webview
+            .pending_changes
+            .extract_if(.., |change| {
+                change.new_browsing_context_info.is_none() &&
+                    !change.is_traversal() &&
+                    browsing_context_ids.contains(&change.browsing_context_id)
+            })
+            .collect();
+        for change in canceled {
+            self.close_pipeline(change.new_pipeline_id, DiscardBrowsingContext::No);
+        }
+    }
+
+    /// Step 2 of <https://html.spec.whatwg.org/multipage/#nav-stop>, including descendants.
+    fn cancel_navigations_of_stopped_document(
+        &mut self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+    ) {
+        let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
+            return;
+        };
+        let stopped = self
+            .all_descendant_browsing_contexts_iter(pipeline.browsing_context_id)
+            .filter(|context| {
+                context.id != pipeline.browsing_context_id || context.pipeline_id == pipeline_id
+            })
+            .map(|context| context.id)
+            .collect();
+        self.cancel_navigations(webview_id, &stopped);
+    }
+
     #[servo_tracing::instrument(skip_all)]
     fn handle_load_finished_message(
         &mut self,
@@ -5030,6 +5109,9 @@ where
             if !aborted {
                 pipeline.completely_loaded = true;
             }
+        }
+        if aborted {
+            self.cancel_navigations_of_stopped_document(webview_id, pipeline_id);
         }
         let is_top_level_pipeline = self.is_top_level_pipeline_in_webview(webview_id, pipeline_id);
         if is_top_level_pipeline {
@@ -5238,6 +5320,17 @@ where
             }
         }
 
+        // <https://html.spec.whatwg.org/multipage/#apply-the-history-step>
+        // Setting the ongoing navigation to "traversal" cancels the previous one.
+        let changing_contexts = browsing_context_changes
+            .keys()
+            .copied()
+            .chain(pipeline_changes.keys().filter_map(|pipeline_id| {
+                Some(self.pipelines.get(pipeline_id)?.browsing_context_id)
+            }))
+            .collect();
+        self.cancel_navigations(webview_id, &changing_contexts);
+
         let pipelines_awaiting_activation: FxHashSet<_> = browsing_context_changes
             .drain()
             .filter_map(|(browsing_context_id, mut pipeline_reloader)| {
@@ -5338,14 +5431,104 @@ where
         webview_id: WebViewId,
     ) -> Option<SessionHistoryTraversalRequest> {
         let webview = self.webviews.get_mut(&webview_id)?;
-        if webview.ongoing_history_traversal_request.is_some() {
+        if webview.ongoing_history_traversal_request.is_some() ||
+            webview.checked_history_traversal_request.is_some()
+        {
             return None;
         }
 
         let traversal_request = webview
             .session_history_traversal_request_queue
             .pop_front()?;
+        let asked = self.ask_documents_before_traversal(&traversal_request);
+        if !asked.is_empty() {
+            let webview = self.webviews.get_mut(&webview_id)?;
+            webview.checked_history_traversal_request = Some(OngoingHistoryTraversalRequest {
+                traversal_request,
+                pipelines_awaiting_activation: asked,
+            });
+            return None;
+        }
         self.apply_session_history_traversal_request(traversal_request)
+    }
+
+    /// Step 12 of <https://html.spec.whatwg.org/multipage/#apply-the-history-step>
+    ///
+    /// Fire the `beforeunload` events of the documents that this traversal replaces. Returns the
+    /// pipelines that will answer. Documents without a listener do not have to be asked.
+    fn ask_documents_before_traversal(
+        &self,
+        traversal_request: &SessionHistoryTraversalRequest,
+    ) -> FxHashSet<PipelineId> {
+        let Some(webview) = self.webviews.get(&traversal_request.webview_id) else {
+            return Default::default();
+        };
+        let (entries, steps) = match traversal_request.direction {
+            TraversalDirection::Forward(steps) => (&webview.session_history.future, steps),
+            TraversalDirection::Back(steps) => (&webview.session_history.past, steps),
+        };
+        let Some(first) = entries.len().checked_sub(steps) else {
+            return Default::default();
+        };
+        entries[first..]
+            .iter()
+            .filter_map(|diff| match diff {
+                SessionHistoryDiff::BrowsingContext {
+                    browsing_context_id,
+                    ..
+                } => self.browsing_contexts.get(browsing_context_id),
+                _ => None,
+            })
+            .filter(|context| {
+                self.all_descendant_browsing_contexts_iter(context.id)
+                    .filter_map(|context| self.pipelines.get(&context.pipeline_id))
+                    .any(|pipeline| pipeline.has_beforeunload_listener)
+            })
+            .map(|context| context.pipeline_id)
+            .collect::<FxHashSet<_>>()
+            .into_iter()
+            .filter(|pipeline_id| {
+                self.pipelines.get(pipeline_id).is_some_and(|pipeline| {
+                    pipeline
+                        .event_loop
+                        .send(ScriptThreadMessage::CheckUnload(*pipeline_id))
+                        .is_ok()
+                })
+            })
+            .collect()
+    }
+
+    /// A document has answered whether a history traversal may replace it.
+    fn handle_unload_checked(
+        &mut self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+        allowed: bool,
+    ) {
+        let Some(webview) = self.webviews.get_mut(&webview_id) else {
+            return;
+        };
+        let Some(checked) = webview.checked_history_traversal_request.as_mut() else {
+            return;
+        };
+        if !checked.pipelines_awaiting_activation.remove(&pipeline_id) ||
+            (allowed && !checked.pipelines_awaiting_activation.is_empty())
+        {
+            return;
+        }
+        let Some(checked) = webview.checked_history_traversal_request.take() else {
+            return;
+        };
+        let completed = if allowed {
+            self.apply_session_history_traversal_request(checked.traversal_request)
+        } else {
+            Some(checked.traversal_request)
+        };
+        if let Some(traversal_request) = completed {
+            self.notify_embedder_of_completed_session_history_traversal_request(&traversal_request);
+            self.finish_webview_navigation_if_idle(webview_id, true /* aborted */);
+        }
+        self.apply_queued_session_history_traversal_requests(webview_id);
     }
 
     /// If the [`ConstellationWebView`] with the given [`WebViewId`] does not have any ongoing

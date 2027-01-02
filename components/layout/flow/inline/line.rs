@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use app_units::Au;
 use bitflags::bitflags;
-use fonts::{FontRef, ShapedTextSlice, TrailingWhiteSpace};
+use fonts::{FontMetrics, FontRef, ShapedTextSlice, TrailingWhiteSpace};
 use itertools::Either;
 use servo_base::text::Utf32CodeUnits;
 use style::Zero;
@@ -25,17 +25,17 @@ use super::{InlineFormattingContextLayout, LineBlockSizes, line_height};
 use crate::cell::ArcRefCell;
 use crate::containing_block::ContainingBlock;
 use crate::flow::inline::TypesetOrientation;
+use crate::flow::inline::ellipsis::PaintedPart;
 use crate::flow::inline::text_run::SharedTextRunData;
 use crate::fragment_tree::{
     BaseFragment, BaseFragmentInfo, BoxFragment, Fragment, FragmentAndLogicalRect,
-    FragmentChildren, FragmentFlags, PhysicalBoxSides, TextFragment, WithLogicalRect,
+    FragmentChildren, FragmentFlags, PhysicalBoxSides, TextFragment, WithLogicalRect, SpecificLayoutInfo,
 };
 use crate::geom::{LogicalRect, LogicalSides, LogicalVec2, PhysicalSize};
 use crate::positioned::{
     AbsolutelyPositionedBox, PositioningContext, PositioningContextLength, StaticPositionRect,
     relative_adjustement,
 };
-use crate::style_ext::ComputedValuesExt;
 
 /// A block axis offset in the line that is an offset from the line-over edge with increasing
 /// positives values moving toward the line-under edge. In some cases line-over is not block-start,
@@ -158,6 +158,10 @@ pub(super) struct LineItemLayoutInlineContainerState {
     /// relative to the inline formatting context itself.
     relative_offset: LogicalVec2<Au>,
 
+    /// The start and end of the border boxes of contained block-level boxes in the block axis,
+    /// relative to the line.
+    block_level_extent: Option<(Au, Au)>,
+
     /// If this inline box establishes a containing block for positioned elements, this
     /// is a fresh positioning context to contain them. Otherwise, this holds the starting
     /// offset in the *parent* positioning context so that static positions can be updated
@@ -186,6 +190,7 @@ impl LineItemLayoutInlineContainerState {
             content_box_offset_in_line,
             baseline_offset_from_line_over,
             relative_offset,
+            block_level_extent: None,
             positioning_context_or_start_offset_in_parent,
         }
     }
@@ -212,7 +217,7 @@ impl LineItemLayoutInlineContainerState {
 /// according to their baselines and also handling absolutely positioned children.
 pub(super) struct LineItemLayout<'layout_data, 'layout> {
     /// The state of the overall [`super::InlineFormattingContext`] layout.
-    layout: &'layout mut InlineFormattingContextLayout<'layout_data>,
+    pub layout: &'layout mut InlineFormattingContextLayout<'layout_data>,
 
     /// The set of [`LineItemLayoutInlineContainerState`] created while laying out items
     /// on this line. This does not include the current level of recursion.
@@ -231,10 +236,10 @@ pub(super) struct LineItemLayout<'layout_data, 'layout> {
 
     /// Whether this is a phantom line box.
     /// <https://drafts.csswg.org/css-inline-3/#invisible-line-boxes>
-    is_phantom_line: bool,
+    pub is_phantom_line: bool,
 
     /// Whether this line contains only a block-level box.
-    for_block_level: bool,
+    pub for_block_level: bool,
 
     /// The cumulative relative offset of all the current inline boxes due to relative positioning.
     cumulative_relative_offset: LogicalVec2<Au>,
@@ -392,8 +397,9 @@ impl LineItemLayout<'_, '_> {
     }
 
     pub(super) fn layout(&mut self, line_items: Vec<LineItem>) -> Vec<FragmentAndLogicalRect> {
-        let line_item_iterator = self.reorder_line_items_for_bidi(line_items);
-        for item in line_item_iterator.into_iter().by_ref() {
+        let mut line_items: Vec<_> = self.reorder_line_items_for_bidi(line_items).collect();
+        let ellipsis = self.replace_end_with_ellipsis(&mut line_items);
+        for item in line_items {
             // When preparing to lay out a new line item, start and end inline boxes, so that the current
             // inline box state reflects the item's parent. Items in the line are not necessarily in tree
             // order due to BiDi and other reordering so the inline box of the item could potentially be
@@ -427,6 +433,10 @@ impl LineItemLayout<'_, '_> {
         // Move back to the root of the inline box tree, so that all boxes are ended.
         self.prepare_layout_for_inline_box(None);
 
+        if let Some(ellipsis) = ellipsis {
+            self.layout_ellipsis(ellipsis);
+        }
+
         std::mem::take(&mut self.current_state.fragments_and_logical_rect)
     }
 
@@ -453,7 +463,7 @@ impl LineItemLayout<'_, '_> {
         if self.is_phantom_line {
             Au::zero()
         } else {
-            state.base.font_metrics.line_height
+            state.base.font_metrics.ascent + state.base.font_metrics.descent
         }
     }
 
@@ -580,15 +590,35 @@ impl LineItemLayout<'_, '_> {
             size: content_size,
         };
 
+        let physical_content_size = content_size.to_physical_size(containing_block_writing_mode);
+        let block_in_inline = inner_state.block_level_extent.map(|(start, end)| {
+            let outer_extent = self.current_state.block_level_extent.get_or_insert((start, end));
+            outer_extent.0 = outer_extent.0.min(start);
+            outer_extent.1 = outer_extent.1.max(end);
+            SpecificLayoutInfo::BlockInInline(
+                LogicalRect {
+                    start_corner: LogicalVec2 {
+                        inline: -inner_state.content_box_offset_in_line.inline,
+                        block: start,
+                    },
+                    size: LogicalVec2 {
+                        inline: containing_block.inline_size(),
+                        block: end - start,
+                    },
+                }
+                .to_physical(containing_block_writing_mode, content_size),
+            )
+        });
+
         let mut fragment = BoxFragment::new_with_writing_mode_override(
             inline_box.base.base_fragment_info,
             inline_box.base.style.clone(),
             FragmentChildren(inner_state.fragments_and_logical_rect),
             // Previously all the fragment's children were positioned relative to the linebox,
             // but they need to be made relative to this fragment.
-            content_size.to_physical_size(containing_block_writing_mode),
+            physical_content_size,
             PhysicalBoxSides::from_logical(padding, border, margin, containing_block_writing_mode),
-            None, /* specific_layout_info */
+            block_in_inline,
             containing_block_writing_mode,
         );
         if self.for_block_level {
@@ -636,22 +666,36 @@ impl LineItemLayout<'_, '_> {
         };
         let font_metrics = &inline_box_state.base.font_metrics;
         let style = &inline_box_state.base.style;
-        let line_gap = font_metrics.line_height;
+        let content_size = font_metrics.ascent + font_metrics.descent;
+
+        let half_leading = |line_height: Au| {
+            let half_leading = (line_height - content_size).scale_by(0.5);
+            inline_box_state
+                .base
+                .default_font
+                .as_ref()
+                .map_or(half_leading, |font| {
+                    font.descriptor.floor_to_device_pixels(half_leading)
+                })
+        };
 
         // The baseline offset that we have in `Self::baseline_offset` is relative to the baseline,
         // so we need to make it relative to the line-over edge.
         match inline_box_state.base.style.get_baseline_shift() {
             BaselineShift::Keyword(BaselineShiftKeyword::Top) => {
                 let line_height = line_height(style, font_metrics, &inline_box_state.base.flags);
-                LineRelativeBlockOffset((line_height - line_gap).scale_by(0.5))
+                LineRelativeBlockOffset(half_leading(line_height))
             },
             BaselineShift::Keyword(BaselineShiftKeyword::Center) => {
-                LineRelativeBlockOffset((self.line_metrics.block_size - line_gap).scale_by(0.5))
+                LineRelativeBlockOffset(
+                    (self.line_metrics.block_size - content_size).scale_by(0.5),
+                )
             },
             BaselineShift::Keyword(BaselineShiftKeyword::Bottom) => {
                 let line_height = line_height(style, font_metrics, &inline_box_state.base.flags);
-                let half_leading = (line_height - line_gap).scale_by(0.5);
-                LineRelativeBlockOffset(self.line_metrics.block_size - line_height + half_leading)
+                LineRelativeBlockOffset(
+                    self.line_metrics.block_size - line_height + half_leading(line_height),
+                )
             },
             _ => {
                 self.line_metrics.baseline_offset_from_line_over +
@@ -673,7 +717,7 @@ impl LineItemLayout<'_, '_> {
             self.current_state.content_box_offset_in_line.block
     }
 
-    fn layout_text_run(&mut self, text_item: TextRunLineItem) {
+    pub(super) fn layout_text_run(&mut self, text_item: TextRunLineItem) {
         if text_item.shaped_text_slice.is_none() && !text_item.is_empty_for_text_cursor {
             return;
         }
@@ -698,15 +742,10 @@ impl LineItemLayout<'_, '_> {
         // The block-start of the TextRun is often zero (meaning it has the same font metrics as the
         // inline box's strut), but for children of the inline formatting context root or for
         // fallback fonts that use baseline relative alignment, it might be different.
-        let typographic_mode = text_item
-            .text_fragment_run_data
-            .inline_styles
-            .style
-            .borrow()
-            .typographic_mode();
-        let font_metrics = text_item.font.metrics(typographic_mode);
+        let font_metrics = &text_item.container_font_metrics;
 
-        let block_size = font_metrics.line_height;
+        // Like in other browsers, the gap between the lines of the font is not a part of the text.
+        let block_size = font_metrics.ascent + font_metrics.descent;
         let block_start = self.block_start_position_in_current_container(
             self.current_state.baseline_offset_from_line_over - font_metrics.ascent,
             block_size,
@@ -718,7 +757,7 @@ impl LineItemLayout<'_, '_> {
         let content_rect = LogicalRect {
             start_corner,
             size: LogicalVec2 {
-                block: font_metrics.line_height,
+                block: block_size,
                 inline: inline_advance,
             },
         };
@@ -740,11 +779,13 @@ impl LineItemLayout<'_, '_> {
                     font,
                     font_key,
                     orientation: text_item.orientation,
+                    baseline_offset: font_metrics.ascent,
                     shaped_text_slice: text_item.shaped_text_slice,
                     justification_adjustment: self.justification_adjustment,
                     character_range_in_dom_node: text_item.character_range_in_dom_node,
                     is_empty_for_text_cursor: text_item.is_empty_for_text_cursor,
                     synthetic_oblique: text_item.font.synthetic_oblique(),
+                    painted_part: text_item.painted_part,
                 })),
                 content_rect,
             ));
@@ -897,13 +938,23 @@ impl LineItemLayout<'_, '_> {
         // Block-level boxes are always placed at the logical origin of the line.
         content_rect.start_corner.inline -= self.current_state.content_box_offset_in_line.inline;
         content_rect.start_corner.block -= self.line_metrics.block_start_offset;
+        if let Some(fragment) = block_level.fragment.retrieve_box_fragment() {
+            let writing_mode = self.layout.containing_block().style.writing_mode;
+            let padding = LogicalSides::from_physical(&fragment.padding(), writing_mode);
+            let border = LogicalSides::from_physical(&fragment.border(), writing_mode);
+            let content_start = content_rect.start_corner.block;
+            self.current_state.block_level_extent = Some((
+                content_start - padding.block_start - border.block_start,
+                content_start + content_rect.size.block + padding.block_end + border.block_end,
+            ));
+        }
         self.current_state
             .fragments_and_logical_rect
             .push(block_level);
     }
 
     #[inline]
-    fn containing_block(&self) -> &ContainingBlock<'_> {
+    pub(super) fn containing_block(&self) -> &ContainingBlock<'_> {
         self.layout.containing_block()
     }
 
@@ -983,6 +1034,9 @@ pub(super) struct TextRunLineItem {
     pub text_fragment_run_data: Arc<SharedTextRunData>,
     /// The font used when shaping a [`TextRunSegment`].
     pub font: FontRef,
+    /// The metrics of the first font of the inline container. Like in other browsers, they
+    /// determine the area of the text, even if it uses another font.
+    pub container_font_metrics: Arc<FontMetrics>,
     /// The BiDi [`Level`] used when shaping a [`TextRunSegment`].
     pub bidi_level: Level,
     /// The orientation to use when shaping a [`TextRunSegment`].
@@ -995,6 +1049,8 @@ pub(super) struct TextRunLineItem {
     /// Whether or not this [`TextFragment`] is an empty fragment added for the
     /// benefit of placing a text cursor on an otherwise empty editable line.
     pub is_empty_for_text_cursor: bool,
+    /// The part of the text that is painted, if an ellipsis replaces the rest.
+    pub painted_part: Option<PaintedPart>,
 }
 
 impl TextRunLineItem {

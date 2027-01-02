@@ -56,7 +56,7 @@ use crate::dom::html::htmloptgroupelement::HTMLOptGroupElement;
 use crate::dom::html::htmloptionelement::HTMLOptionElement;
 use crate::dom::html::htmlhrelement::HTMLHRElement;
 use crate::dom::html::htmloptionscollection::HTMLOptionsCollection;
-use crate::dom::node::{ChildrenMutation, Node, NodeTraits,  UnbindContext};
+use crate::dom::node::{BindContext, ChildrenMutation, Node, NodeTraits, UnbindContext};
 use crate::dom::nodelist::NodeList;
 use crate::dom::shadowroot::ShadowRoot;
 use crate::dom::shadowroot::ua_shadowroot::{CreateUAShadowRootForSelf, UAShadowRoot};
@@ -72,9 +72,24 @@ const SELECT_BOX_STYLE: &str = "
     display: flex;
     align-items: center;
     gap: 4px;
+    appearance: inherit;
 ";
 
-const TEXT_CONTAINER_STYLE: &str = "flex: 1;";
+const TEXT_CONTAINER_STYLE: &str = "
+    flex: 1;
+    min-width: 0;
+    min-height: 1lh;
+    overflow-x: clip;
+    white-space: pre;
+";
+
+/// The labels of all options, one per line. They take no space in the block axis and are never
+/// shown, but make the select as wide as its widest option, whichever one is selected.
+const SIZER_STYLE: &str = "
+    height: 0;
+    overflow-y: clip;
+    visibility: hidden;
+";
 
 const CHEVRON_CONTAINER_STYLE: &str = "
     background-image: url('data:image/svg+xml,<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"180\" height=\"180\" viewBox=\"0 0 180 180\"> <path d=\"M10 50h160L90 130z\" style=\"fill:currentcolor\"/> </svg>');
@@ -84,9 +99,6 @@ const CHEVRON_CONTAINER_STYLE: &str = "
 
     vertical-align: middle;
     line-height: 1;
-    display: inline-block;
-    width: 0.75em;
-    height: 0.75em;
 ";
 
 #[derive(JSTraceable, MallocSizeOf)]
@@ -137,6 +149,11 @@ pub(crate) struct HTMLSelectElement {
     removing_all_options: Cell<bool>,
     validity_state: ValidityStateData,
     shadow_tree: DomRefCell<Option<ShadowTree>>,
+    /// Whether the contents of the [`ShadowTree`] are outdated. They are only updated before
+    /// layout, since otherwise adding many options would go through all of them each time.
+    shadow_tree_is_stale: Cell<bool>,
+    /// Whether the children of this element have to be assigned to [`ShadowTree::slot`] again.
+    slot_is_stale: Cell<bool>,
 }
 
 /// Holds handles to all elements in the UA shadow tree
@@ -144,6 +161,7 @@ pub(crate) struct HTMLSelectElement {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 struct ShadowTree {
     selected_option: Dom<Text>,
+    sizer: Dom<Text>,
     select_box: Dom<Element>,
     list_box: Dom<Element>,
     slot: Dom<HTMLSlotElement>,
@@ -168,13 +186,28 @@ impl UAShadowRoot<ShadowTree> for HTMLSelectElement {
             .AppendChild(cx, text_container.upcast::<Node>())
             .unwrap();
 
+        // This precedes the selected option, so that the last baseline is the one of that option.
+        let sizer_container = self.create_element_in_ua_shadowroot(cx, local_name!("div"));
+        sizer_container.set_string_attribute(cx, &local_name!("style"), SIZER_STYLE.into());
+        let sizer = Text::new(cx, DOMString::new(), &document);
+        sizer_container
+            .upcast::<Node>()
+            .AppendChild(cx, sizer.upcast::<Node>())
+            .unwrap();
+        text_container
+            .upcast::<Node>()
+            .AppendChild(cx, sizer_container.upcast::<Node>())
+            .unwrap();
+
         let text = Text::new(cx, DOMString::new(), &document);
         text_container
             .upcast::<Node>()
             .AppendChild(cx, text.upcast::<Node>())
             .unwrap();
 
-        let chevron_container = self.create_element_in_ua_shadowroot(cx, local_name!("div"));
+        let chevron_container =
+            self.create_element_in_ua_shadowroot(cx, LocalName::from("rook-select-chevron"));
+        // The user agent stylesheet sets the size, and hides it when `appearance` is `none`.
         chevron_container.set_string_attribute(
             cx,
             &local_name!("style"),
@@ -199,6 +232,7 @@ impl UAShadowRoot<ShadowTree> for HTMLSelectElement {
             .safe_borrow_mut(cx.no_gc())
             .insert(ShadowTree {
                 selected_option: text.as_traced(),
+                sizer: sizer.as_traced(),
                 select_box: select_box.as_traced(),
                 list_box: list_box.as_traced(),
                 slot: slot.as_traced(),
@@ -230,6 +264,8 @@ impl HTMLSelectElement {
             labels_node_list: Default::default(),
             user_validity: Cell::new(false),
             removing_all_options: Cell::new(false),
+            shadow_tree_is_stale: Cell::new(true),
+            slot_is_stale: Cell::new(true),
             validity_state: Default::default(),
             shadow_tree: Default::default(),
         }
@@ -366,7 +402,7 @@ impl HTMLSelectElement {
         // Step 3. Run the selectedness setting algorithm given selectElement.
         self.selectedness_setting_algorithm(cx);
         self.update_related_validity_states(cx);
-        self.update_shadow_tree(cx);
+        self.mark_shadow_tree_as_stale();
         // Step 4. Update a select's descendant selectedcontent elements
         // given selectElement.
         self.update_a_selects_descendant_selectedcontent_elements(cx);
@@ -468,8 +504,28 @@ impl HTMLSelectElement {
         }
     }
 
+    pub(crate) fn mark_shadow_tree_as_stale(&self) {
+        if !self.shadow_tree_is_stale.replace(true) && self.upcast::<Node>().is_connected() {
+            self.owner_document()
+                .add_select_with_stale_shadow_tree(self);
+        }
+    }
+
+    /// Called before layout.
     pub(crate) fn update_shadow_tree(&self, cx: &mut JSContext) {
+        if !self.shadow_tree_is_stale.replace(false) {
+            return;
+        }
         let shadow_tree = self.shadow_tree(cx);
+        if self.slot_is_stale.replace(false) {
+            let items = self
+                .upcast::<Node>()
+                .children()
+                .filter_map(DomRoot::downcast::<Element>)
+                .map(ElementOrText::Element)
+                .collect();
+            shadow_tree.slot.Assign(cx, items);
+        }
         let rows = self.display_size();
         if shadow_tree.rows.replace(rows) != rows {
             let (summary, list) = if rows > 1 {
@@ -484,7 +540,9 @@ impl HTMLSelectElement {
         let selected_options = self.selected_options(cx.no_gc());
         let selected_options_count = selected_options.len();
 
-        let displayed_text = if selected_options_count == 1 {
+        let displayed_text = if selected_options_count == 0 {
+            String::new()
+        } else if selected_options_count == 1 {
             let first_selected_option = self
                 .selected_option(cx.no_gc())
                 .or_else(|| self.list_of_options(cx.no_gc()).next());
@@ -503,6 +561,22 @@ impl HTMLSelectElement {
             .selected_option
             .upcast::<CharacterData>()
             .SetData(cx, displayed_text.trim().into());
+
+        // Collect the labels that determine the width of this select.
+        let labels = if self.display_size() > 1 {
+            String::new()
+        } else {
+            itertools::join(
+                self.list_of_options(cx.no_gc()).map(|option| {
+                    itertools::join(option.displayed_label().str().split_whitespace(), " ")
+                }),
+                "\n",
+            )
+        };
+        let sizer = shadow_tree.sizer.upcast::<CharacterData>();
+        if *sizer.data() != *labels {
+            sizer.SetData(cx, labels.into());
+        }
     }
 
     pub(crate) fn selected_option<'b>(
@@ -682,7 +756,7 @@ impl HTMLSelectElement {
 
         if selection_did_change {
             self.update_related_validity_states(cx);
-            self.update_shadow_tree(cx);
+            self.mark_shadow_tree_as_stale();
             self.send_update_notifications();
         }
     }
@@ -692,7 +766,7 @@ impl HTMLSelectElement {
     pub(crate) fn refresh_selection(&self, cx: &mut JSContext) {
         self.selectedness_setting_algorithm(cx.no_gc());
         self.update_related_validity_states(cx);
-        self.update_shadow_tree(cx);
+        self.mark_shadow_tree_as_stale();
         self.update_a_selects_descendant_selectedcontent_elements(cx);
     }
 
@@ -969,7 +1043,7 @@ impl HTMLSelectElementMethods<crate::DomTypeHolder> for HTMLSelectElement {
         }
 
         self.update_related_validity_states(cx);
-        self.update_shadow_tree(cx);
+        self.mark_shadow_tree_as_stale();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-select-selectedindex>
@@ -1007,7 +1081,7 @@ impl HTMLSelectElementMethods<crate::DomTypeHolder> for HTMLSelectElement {
 
         if selection_did_change {
             self.update_related_validity_states(cx);
-            self.update_shadow_tree(cx);
+            self.mark_shadow_tree_as_stale();
         }
     }
 
@@ -1105,6 +1179,16 @@ impl VirtualMethods for HTMLSelectElement {
         }
     }
 
+    fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
+        if let Some(super_type) = self.super_type() {
+            super_type.bind_to_tree(cx, context);
+        }
+        // The document may not know about it yet, or it may be another document now.
+        if self.shadow_tree_is_stale.replace(false) {
+            self.mark_shadow_tree_as_stale();
+        }
+    }
+
     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
         self.super_type().unwrap().unbind_from_tree(cx, context);
         self.owner_document_unrooted(cx.no_gc())
@@ -1117,12 +1201,8 @@ impl VirtualMethods for HTMLSelectElement {
             s.children_changed(cx, mutation);
         }
 
-        self.update_shadow_tree(cx);
-        let items = self.upcast::<Node>().children()
-            .filter_map(DomRoot::downcast::<Element>)
-            .map(ElementOrText::Element)
-            .collect();
-        self.shadow_tree(cx).slot.Assign(cx, items);
+        self.slot_is_stale.set(true);
+        self.mark_shadow_tree_as_stale();
     }
 
     fn parse_plain_attribute(&self, local_name: &LocalName, value: DOMString) -> AttrValue {

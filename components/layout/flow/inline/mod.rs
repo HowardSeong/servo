@@ -69,6 +69,7 @@
 //!
 
 pub mod construct;
+pub(crate) mod ellipsis;
 mod full_width;
 pub mod inline_box;
 pub mod line;
@@ -103,6 +104,7 @@ use servo_arc::Arc as ServoArc;
 use servo_base::text::{Utf8CodeUnits, Utf32CodeUnits};
 use style::Zero;
 use style::computed_values::text_wrap_mode::T as TextWrapMode;
+use style::computed_values::text_wrap_style::T as TextWrapStyle;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::computed_values::word_break::T as WordBreak;
 use style::context::{QuirksMode, SharedStyleContext};
@@ -111,7 +113,7 @@ use style::properties::ComputedValues;
 use style::values::computed::BaselineShift;
 use style::values::generics::box_::BaselineShiftKeyword;
 use style::values::generics::font::LineHeight;
-use style::values::specified::box_::BaselineSource;
+use style::values::specified::box_::{BaselineSource, DisplayInside};
 use style::values::specified::text::TextAlignKeyword;
 use style::values::specified::{AlignmentBaseline, DominantBaseline, TextAlignLast, TextJustify};
 use text_run::{TextRun, get_font_for_first_font_for_style};
@@ -145,10 +147,6 @@ use crate::layout_box_base::LayoutBoxBase;
 use crate::positioned::{AbsolutelyPositionedBox, PositioningContext};
 use crate::sizing::{ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult};
 use crate::style_ext::{ComputedValuesExt, PaddingBorderMargin};
-
-// From gfxFontConstants.h in Firefox.
-static FONT_SUBSCRIPT_OFFSET_RATIO: f32 = 0.20;
-static FONT_SUPERSCRIPT_OFFSET_RATIO: f32 = 0.34;
 
 #[derive(Debug, MallocSizeOf)]
 pub(crate) struct InlineFormattingContext {
@@ -756,6 +754,8 @@ struct LineBlockSizes {
     /// ascent and descent (plus half the line gap when `line-height` is `normal`). For atomics this
     /// is the margin box.
     content_area_size: BaselineRelativeSize,
+    /// The sizes of the tallest boxes that are aligned to the top and to the bottom of the line.
+    edge_aligned_sizes: (Au, Au),
 }
 
 impl LineBlockSizes {
@@ -764,6 +764,7 @@ impl LineBlockSizes {
             line_height: Au::zero(),
             layout_bounds_size: None,
             content_area_size: BaselineRelativeSize::zero(),
+            edge_aligned_sizes: Default::default(),
         }
     }
 
@@ -788,6 +789,10 @@ impl LineBlockSizes {
             line_height: self.line_height.max(other.line_height),
             layout_bounds_size,
             content_area_size: self.content_area_size.max(&other.content_area_size),
+            edge_aligned_sizes: (
+                self.edge_aligned_sizes.0.max(other.edge_aligned_sizes.0),
+                self.edge_aligned_sizes.1.max(other.edge_aligned_sizes.1),
+            ),
         }
     }
 
@@ -809,9 +814,20 @@ impl LineBlockSizes {
     ///  > to minimize the line box height. If such boxes are tall enough, there are multiple
     ///  > solutions and CSS 2 does not define the position of the line box's baseline (i.e.,
     ///  > the position of the strut, see below).
+    ///
+    /// Like other browsers, this keeps the baseline next to the edge that the tallest of these boxes
+    /// is aligned to.
     fn find_baseline_offset(&self) -> LineRelativeBlockOffset {
         match self.layout_bounds_size.as_ref() {
-            Some(size) => LineRelativeBlockOffset::new(size.ascent),
+            Some(size) => {
+                let (top, bottom) = self.edge_aligned_sizes;
+                let space_above = if bottom > top {
+                    (bottom - (size.ascent + size.descent)).max(Au::zero())
+                } else {
+                    Au::zero()
+                };
+                LineRelativeBlockOffset::new(size.ascent + space_above)
+            },
             None => {
                 // This is the case mentioned above where there are multiple solutions.
                 // This code is putting the baseline roughly in the middle of the line.
@@ -865,6 +881,7 @@ impl UnbreakableSegmentUnderConstruction {
                 line_height: Au::zero(),
                 layout_bounds_size: None,
                 content_area_size: BaselineRelativeSize::zero(),
+                edge_aligned_sizes: Default::default(),
             },
             emergency_wrap_at: None,
             line_items: Vec::new(),
@@ -1097,6 +1114,12 @@ struct InlineFormattingContextLayout<'layout_data> {
     /// same, or `None` if the contents of the lines depend on that size in some other way.
     lines_with_same_breaks: Option<Range<Au>>,
 
+    /// A smaller inline size to break lines at, so that they get a similar length.
+    balanced_inline_size: Option<Au>,
+
+    /// Like `lines_with_same_breaks`, but only for the breaks between words.
+    sizes_with_same_breaks: Range<Au>,
+
     /// The currently white-space-collapse setting of this line. This is stored on the
     /// [`InlineFormattingContextLayout`] because when a soft wrap opportunity is defined
     /// by the boundary between two characters, the white-space-collapse property of their
@@ -1112,14 +1135,40 @@ struct InlineFormattingContextLayout<'layout_data> {
     /// Whether block-level boxes inside this inline formatting context should ignore their
     /// margins for the purpose of stretching in the block axis.
     ignore_block_margins_for_stretch: LogicalSides1D<bool>,
+
+    /// The number of lines to show, from `line-clamp`.
+    line_clamp: Option<u32>,
+
+    /// The number of lines finished so far, without phantom lines and block-level boxes. This is
+    /// only counted if there is a `line_clamp`.
+    line_count: u32,
+
+    /// Whether no content can follow the current line.
+    finishing_last_line: bool,
+
+    /// Whether the line that is being laid out is the last one shown and others follow.
+    line_is_clamped: bool,
+
+    /// The block size of the lines that are shown if others follow.
+    clamped_block_size: Option<Au>,
 }
 
 impl InlineFormattingContextLayout<'_> {
-    /// Whether the given size is larger than the inline size of the containing block. This
-    /// records for which other inline sizes the answer is the same.
+    /// The size that lines must not exceed if they can be broken, leaving floats aside.
+    pub(super) fn line_breaking_inline_size(&self) -> Au {
+        self.balanced_inline_size
+            .unwrap_or_else(|| self.containing_block().inline_size())
+    }
+
+    /// Whether the given size is larger than the inline size to break lines at. This records for
+    /// which other inline sizes the answer is the same.
     fn exceeds_inline_size(&mut self, size: Au) -> bool {
-        let exceeds = size > self.containing_block().inline_size();
-        if let Some(inline_sizes) = &mut self.lines_with_same_breaks {
+        let exceeds = size > self.line_breaking_inline_size();
+        for inline_sizes in self
+            .lines_with_same_breaks
+            .iter_mut()
+            .chain([&mut self.sizes_with_same_breaks])
+        {
             if exceeds {
                 inline_sizes.end.min_assign(size);
             } else {
@@ -1363,8 +1412,23 @@ impl InlineFormattingContextLayout<'_> {
             .push(LineItem::InlineEndBoxPaddingBorderMargin(inline_box_state));
     }
 
+    /// Returns the number of the line that was finished, the number of lines to show, and whether
+    /// other lines follow, if the lines are limited by `line-clamp`.
+    fn count_line(&mut self) -> Option<(u32, u32, bool)> {
+        if let Some(state) = self.sequential_layout_state.as_deref_mut() &&
+            let Some(line_clamp) = &mut state.line_clamp
+        {
+            line_clamp.line_count += 1;
+            return Some((line_clamp.line_count, line_clamp.max_lines, true));
+        }
+        let line_clamp = self.line_clamp?;
+        self.line_count += 1;
+        Some((self.line_count, line_clamp, !self.finishing_last_line))
+    }
+
     fn finish_last_line(&mut self) {
         // First, process any deferred forced line breaks.
+        self.finishing_last_line = true;
         self.possibly_flush_deferred_forced_line_break();
 
         // We are at the end of the IFC, and we need to do a few things to make sure that
@@ -1372,7 +1436,9 @@ impl InlineFormattingContextLayout<'_> {
         //
         // A soft wrap opportunity makes it so the current segment is placed on a new line
         // if it doesn't fit on the current line under construction.
+        self.finishing_last_line = false;
         self.process_soft_wrap_opportunity();
+        self.finishing_last_line = true;
 
         // `process_soft_line_wrap_opportunity` does not commit the segment to a line if
         // there is no line wrapping, so this forces the segment into the current line.
@@ -1467,6 +1533,19 @@ impl InlineFormattingContextLayout<'_> {
             block_end_position
         };
 
+        let mut line_is_hidden = false;
+        self.line_is_clamped = false;
+        if !is_phantom_line &&
+            !self.current_line.for_block_level &&
+            let Some((line_number, line_clamp, others_follow)) = self.count_line()
+        {
+            line_is_hidden = line_number > line_clamp;
+            self.line_is_clamped = line_number == line_clamp && others_follow;
+            if self.line_is_clamped {
+                self.clamped_block_size = Some(block_end_position);
+            }
+        }
+
         // Set up the new line now that we no longer need the old one.
         let mut line_to_layout = std::mem::replace(
             &mut self.current_line,
@@ -1554,12 +1633,19 @@ impl InlineFormattingContextLayout<'_> {
                 start_positioning_context_length,
             );
 
-        let fragment = Fragment::Positioning(PositioningFragment::new_anonymous(
+        let mut fragment = PositioningFragment::new_anonymous(
             self.root_nesting_level.style.clone(),
             line_size,
             FragmentChildren(fragments),
             true, /* is_line_box */
-        ));
+        );
+        if line_is_hidden && let Some(fragment) = Arc::get_mut(&mut fragment) {
+            fragment
+                .base
+                .flags
+                .insert(FragmentFlags::REPLACED_BY_ELLIPSIS);
+        }
+        let fragment = Fragment::Positioning(fragment);
         self.fragments
             .push(WithLogicalRect::new(fragment, logical_line_rect));
     }
@@ -1804,7 +1890,6 @@ impl InlineFormattingContextLayout<'_> {
         &mut self,
         potential_line_size: &LogicalVec2<Au>,
     ) -> bool {
-        let containing_block = self.containing_block();
         let available_line_space = if self.sequential_layout_state.is_some() {
             self.current_line
                 .placement_among_floats
@@ -1812,7 +1897,7 @@ impl InlineFormattingContextLayout<'_> {
                 .size
         } else {
             LogicalVec2 {
-                inline: containing_block.inline_size(),
+                inline: self.line_breaking_inline_size(),
                 block: MAX_AU,
             }
         };
@@ -1995,18 +2080,21 @@ impl InlineFormattingContextLayout<'_> {
             segment_flags,
         );
 
+        let container_font_metrics = self.current_inline_container_state().font_metrics.clone();
         let current_inline_box_identifier = self.current_inline_box_identifier();
         self.push_line_item_to_unbreakable_segment(LineItem::TextRun(
             current_inline_box_identifier,
             TextRunLineItem {
                 text_fragment_run_data: text_run.run_data.clone(),
                 font,
+                container_font_metrics,
                 bidi_level,
                 orientation,
                 shaped_text_slice: Some(slice),
                 base_fragment_info: text_run.base_fragment_info,
                 character_range_in_dom_node: character_range,
                 is_empty_for_text_cursor: false,
+                painted_part: None,
             },
         ));
     }
@@ -2041,12 +2129,14 @@ impl InlineFormattingContextLayout<'_> {
                 shaped_text_slice: None,
                 text_fragment_run_data: caret_placeholder.run_data,
                 base_fragment_info: caret_placeholder.base_fragment_info,
+                container_font_metrics: inline_container_state.font_metrics.clone(),
                 font,
                 bidi_level: Level::ltr(),
                 orientation: TypesetOrientation::Horizontal,
                 character_range_in_dom_node: caret_placeholder.character_index..
                     caret_placeholder.character_index + Utf32CodeUnits(1),
                 is_empty_for_text_cursor: true,
+                painted_part: None,
             },
         ));
 
@@ -2525,6 +2615,94 @@ impl InlineFormattingContext {
             return result;
         }
 
+        // Like other browsers, leave blocks alone if they have forced line breaks or floats.
+        let is_balanced = *containing_block.style.get_text_wrap_style() == TextWrapStyle::Balance &&
+            sequential_layout_state.as_ref().is_none_or(|state| {
+                state.line_clamp.is_none() && !state.has_floats_below_current_position()
+            }) &&
+            !self.text_content().contains('\n') &&
+            !self.inline_items.iter().any(|item| {
+                matches!(
+                    item,
+                    InlineItem::OutOfFlowFloatBox(..) | InlineItem::BlockLevel(..)
+                )
+            });
+        if !is_balanced {
+            return self
+                .layout_with_inline_size(
+                    layout_context,
+                    positioning_context,
+                    containing_block,
+                    sequential_layout_state,
+                    collapsible_with_parent_start_margin,
+                    ignore_block_margins_for_stretch,
+                    None,
+                )
+                .0;
+        }
+
+        let mut state = sequential_layout_state;
+        let initial_state = state.as_deref().cloned();
+        let positioning_context_length = positioning_context.len();
+        let mut layout = |balanced_inline_size| {
+            positioning_context.truncate(&positioning_context_length);
+            if let (Some(state), Some(initial_state)) = (state.as_deref_mut(), &initial_state) {
+                state.clone_from(initial_state);
+            }
+            self.layout_with_inline_size(
+                layout_context,
+                positioning_context,
+                containing_block,
+                state.as_deref_mut(),
+                collapsible_with_parent_start_margin,
+                ignore_block_margins_for_stretch,
+                balanced_inline_size,
+            )
+        };
+
+        // Find the smallest inline size that does not need more lines.
+        const MAX_LINES: usize = 6;
+        let (result, sizes) = layout(None);
+        let line_count = result.fragments.0.len();
+        let max_lines = line_clamp(containing_block.style)
+            .map_or(MAX_LINES, |line_clamp| MAX_LINES.min(line_clamp as usize));
+        if !(2..=max_lines).contains(&line_count) {
+            return result;
+        }
+        let (mut too_small, mut large_enough) =
+            (Au::zero(), sizes.start.min(containing_block.inline_size()));
+        while large_enough - too_small > Au::from_px(1) {
+            let middle = too_small + (large_enough - too_small) / 2;
+            let (result, sizes) = layout(Some(middle));
+            if result.fragments.0.len() <= line_count {
+                large_enough = sizes.start.min(middle);
+            } else {
+                // All sizes up to the end of this range lead to the same lines.
+                too_small = (sizes.end - Au(1)).max(middle).min(large_enough);
+            }
+        }
+        let (mut result, _) = layout(Some(large_enough));
+        // Breaks inside of words do not take part in the ranges above.
+        if result.fragments.0.len() > line_count {
+            result = layout(None).0;
+        }
+        *self.reusable_lines.borrow_mut() = None;
+        result
+    }
+
+    /// Break the lines at `balanced_inline_size` instead of the size of the containing block. This
+    /// also returns the range of sizes that lead to the same breaks between words.
+    #[expect(clippy::too_many_arguments)]
+    fn layout_with_inline_size(
+        &self,
+        layout_context: &LayoutContext,
+        positioning_context: &mut PositioningContext,
+        containing_block: &ContainingBlock,
+        sequential_layout_state: Option<&mut SequentialLayoutState>,
+        collapsible_with_parent_start_margin: CollapsibleWithParentStartMargin,
+        ignore_block_margins_for_stretch: LogicalSides1D<bool>,
+        balanced_inline_size: Option<Au>,
+    ) -> (IndependentFormattingContextLayoutResult, Range<Au>) {
         // Clear any cached inline fragments from previous layouts.
         for inline_box in self.inline_boxes.iter() {
             inline_box.borrow().base.clear_fragments();
@@ -2583,9 +2761,16 @@ impl InlineFormattingContext {
             have_deferred_soft_wrap_opportunity: false,
             depends_on_block_constraints: false,
             lines_with_same_breaks: lines_can_be_reused.then_some(Au::zero()..MAX_AU),
+            balanced_inline_size,
+            sizes_with_same_breaks: Au::zero()..MAX_AU,
             white_space_collapse: style_text.white_space_collapse,
             text_wrap_mode: style_text.text_wrap_mode,
             ignore_block_margins_for_stretch,
+            line_clamp: line_clamp(style),
+            line_count: 0,
+            finishing_last_line: false,
+            line_is_clamped: false,
+            clamped_block_size: None,
         };
 
         for (index, item) in self.inline_items.iter().enumerate() {
@@ -2629,10 +2814,15 @@ impl InlineFormattingContext {
         }
 
         layout.finish_last_line();
-        let (content_block_size, collapsible_margins_in_children, baselines) =
+        let clamped_block_size = layout.clamped_block_size;
+        let (mut content_block_size, collapsible_margins_in_children, baselines) =
             layout.placement_state.finish();
+        if let Some(clamped_block_size) = clamped_block_size {
+            content_block_size = content_block_size.min(clamped_block_size);
+        }
 
         let inline_sizes = layout.lines_with_same_breaks;
+        let sizes_with_same_breaks = layout.sizes_with_same_breaks;
         let result = IndependentFormattingContextLayoutResult {
             fragments: FragmentChildren(layout.fragments),
             content_block_size,
@@ -2654,7 +2844,7 @@ impl InlineFormattingContext {
                     .collect(),
             })
         });
-        result
+        (result, sizes_with_same_breaks)
     }
 
     /// Get the result of the last layout for a containing block with a different inline size,
@@ -2890,6 +3080,19 @@ impl InlineFormattingContext {
     }
 }
 
+/// The number of lines that a legacy vertical box shows. The style system turns such boxes into
+/// block containers, see `adjust_for_webkit_line_clamp`.
+pub(super) fn line_clamp(style: &ComputedValues) -> Option<u32> {
+    let style_box = style.get_box();
+    let lines = style_box.line_clamp.max_lines.lines.as_ref()?.0;
+    if style_box.original_display.inside() != DisplayInside::WebkitBox ||
+        style_box.display.inside() == DisplayInside::WebkitBox
+    {
+        return None;
+    }
+    u32::try_from(lines).ok()
+}
+
 impl InlineContainerState {
     fn new(
         style: ServoArc<ComputedValues>,
@@ -2913,6 +3116,7 @@ impl InlineContainerState {
                 &style,
                 &font_metrics,
                 &font_metrics,
+                default_font.as_ref(),
                 &flags,
             )
         };
@@ -2954,15 +3158,24 @@ impl InlineContainerState {
         style: &ComputedValues,
         font_metrics: &FontMetrics,
         font_metrics_of_first_font: &FontMetrics,
+        first_font: Option<&FontRef>,
         flags: &InlineContainerStateFlags,
     ) -> LineBlockSizes {
         let line_height = line_height(style, font_metrics, flags);
+        // Like in Chrome, the baseline stays on whole device pixels.
+        let half_leading = |leading: Au| {
+            let half_leading = leading.scale_by(0.5);
+            first_font.map_or(half_leading, |font| {
+                font.descriptor.floor_to_device_pixels(half_leading)
+            })
+        };
 
         if !is_baseline_relative(baseline_shift) {
             return LineBlockSizes {
                 line_height,
                 layout_bounds_size: None,
                 content_area_size: BaselineRelativeSize::zero(),
+                edge_aligned_sizes: edge_aligned_sizes(baseline_shift, line_height),
             };
         }
 
@@ -2977,10 +3190,8 @@ impl InlineContainerState {
         let mut ascent = font_metrics.ascent;
         let mut descent = font_metrics.descent;
         if style.get_font().line_height == LineHeight::Normal {
-            let half_leading_from_line_gap =
-                (font_metrics.line_height - descent - ascent).scale_by(0.5);
-            ascent += half_leading_from_line_gap;
-            descent += half_leading_from_line_gap;
+            ascent += half_leading(font_metrics.line_height - descent - ascent);
+            descent = font_metrics.line_height - ascent;
         }
 
         // The ascent and descent we use for computing the line's final line height isn't
@@ -3006,12 +3217,11 @@ impl InlineContainerState {
         if style.get_font().line_height != LineHeight::Normal {
             ascent = font_metrics_of_first_font.ascent;
             descent = font_metrics_of_first_font.descent;
-            let half_leading = (line_height - (ascent + descent)).scale_by(0.5);
             // We want the sum of `ascent` and `descent` to equal `line_height`.
-            // If we just add `half_leading` to both, then we may not get `line_height`
+            // If we just add the half to both, then we may not get `line_height`
             // due to precision limitations of `Au`. Instead, we set `descent` to
             // the value that will guarantee the correct sum.
-            ascent += half_leading;
+            ascent += half_leading(line_height - (ascent + descent));
             descent = line_height - ascent;
         }
 
@@ -3019,6 +3229,7 @@ impl InlineContainerState {
             line_height,
             layout_bounds_size: Some(BaselineRelativeSize { ascent, descent }),
             content_area_size,
+            edge_aligned_sizes: Default::default(),
         }
     }
 
@@ -3033,6 +3244,7 @@ impl InlineContainerState {
             &self.style,
             font_metrics,
             font_metrics_of_first_font,
+            self.default_font.as_ref(),
             &self.flags,
         )
     }
@@ -3091,10 +3303,13 @@ impl InlineContainerState {
                 // <https://drafts.csswg.org/css2/#valdef-vertical-align-middle>
                 // "Align the vertical midpoint of the box with the baseline of the parent
                 // box plus half the x-height of the parent."
-                (child_block_size.content_area_size.ascent -
-                    child_block_size.content_area_size.descent -
-                    self.font_metrics.x_height) /
-                    2
+                //
+                // Like for `text-top`, the box includes the half-leading.
+                let child_box = child_block_size
+                    .layout_bounds_size
+                    .as_ref()
+                    .unwrap_or(&child_block_size.content_area_size);
+                (child_box.ascent - child_box.descent - self.font_metrics.x_height) / 2
             },
             AlignmentBaseline::TextBottom => {
                 // From <https://www.w3.org/TR/CSS2/visudet.html#propdef-vertical-align>
@@ -3126,11 +3341,16 @@ impl InlineContainerState {
         child_baseline_shift: &BaselineShift,
         child_block_size: &LineBlockSizes,
     ) -> Au {
-        let block_size = self.get_block_size_contribution(
-            child_baseline_shift,
-            &self.font_metrics,
-            &self.font_metrics,
-        );
+        // The specification leaves the offsets of `sub` and `super` to the browser. These are the ones
+        // of the other browsers, which don't depend on the line height.
+        let script_offset = |divisor: f32| {
+            self.style
+                .get_font()
+                .font_size
+                .computed_size()
+                .px()
+                .mul_add(1. / divisor, 1.)
+        };
         self.baseline_offset +
             self.resolve_alignment_baseline_for_child(
                 child_alignment_baseline,
@@ -3148,10 +3368,10 @@ impl InlineContainerState {
                     BaselineShiftKeyword::Center,
                 ) => Au::zero(),
                 BaselineShift::Keyword(BaselineShiftKeyword::Sub) => {
-                    block_size.resolve().scale_by(FONT_SUBSCRIPT_OFFSET_RATIO)
+                    Au::from_f32_px(script_offset(5.))
                 },
                 BaselineShift::Keyword(BaselineShiftKeyword::Super) => {
-                    -block_size.resolve().scale_by(FONT_SUPERSCRIPT_OFFSET_RATIO)
+                    -Au::from_f32_px(script_offset(3.))
                 },
                 BaselineShift::Length(length_percentage) => {
                     -length_percentage.to_used_value(child_block_size.line_height)
@@ -3311,6 +3531,10 @@ impl IndependentFormattingContext {
                 line_height: block_size,
                 layout_bounds_size: None,
                 content_area_size: BaselineRelativeSize::zero(),
+                edge_aligned_sizes: edge_aligned_sizes(
+                    self.style().get_baseline_shift(),
+                    block_size,
+                ),
             }
         } else {
             let baseline_relative_size = BaselineRelativeSize { ascent, descent };
@@ -3318,6 +3542,7 @@ impl IndependentFormattingContext {
                 line_height: block_size,
                 layout_bounds_size: Some(baseline_relative_size.clone()),
                 content_area_size: baseline_relative_size,
+                edge_aligned_sizes: Default::default(),
             }
         };
 
@@ -3472,6 +3697,14 @@ fn effective_baseline_shift(
     }
 }
 
+fn edge_aligned_sizes(baseline_shift: &BaselineShift, size: Au) -> (Au, Au) {
+    match baseline_shift {
+        BaselineShift::Keyword(BaselineShiftKeyword::Top) => (size, Au::zero()),
+        BaselineShift::Keyword(BaselineShiftKeyword::Bottom) => (Au::zero(), size),
+        _ => Default::default(),
+    }
+}
+
 fn is_baseline_relative(baseline_shift: &BaselineShift) -> bool {
     !matches!(
         baseline_shift,
@@ -3563,6 +3796,9 @@ struct ContentSizesComputation<'layout_data> {
     ending_inline_pbm_stack: Vec<Au>,
     /// Stack of [`TextWrapMode`] of ongoing inline boxes.
     text_wrap_mode_stack: Vec<(TextWrapMode, bool)>,
+    /// The [`TextWrapMode`] that decides whether the line can break before the next text. This is
+    /// the one of the preceding content, like in layout.
+    text_wrap_mode_before_next_text: TextWrapMode,
     /// Whether the inline content size depends on block constraints.
     depends_on_block_constraints: bool,
 }
@@ -3638,6 +3874,13 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
                 self.commit_pending_opening_pbm_for_inline_boxes();
                 self.add_inline_size(length);
                 self.text_wrap_mode_stack.pop();
+                // Between two elements, their nearest common ancestor decides. But a collapsible
+                // space at the end of an unwrappable element still belongs to that element.
+                if self.text_wrap_mode_before_next_text != TextWrapMode::Nowrap ||
+                    self.pending_whitespace.max_content == Au::zero()
+                {
+                    self.text_wrap_mode_before_next_text = *self.text_wrap_mode();
+                }
             },
             InlineItem::TextRun(text_run) => {
                 let text_run = &*text_run.borrow();
@@ -3664,7 +3907,8 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
             },
             InlineItem::Atomic(atomic, offset_in_text, _level) => {
                 let can_wrap = self.text_wrap_mode() == &TextWrapMode::Wrap;
-                if can_wrap &&
+                // Like for text, the preceding content decides about the break before.
+                if self.text_wrap_mode_before_next_text == TextWrapMode::Wrap &&
                     self.had_content_yet_for_min_content &&
                     !inline_formatting_context
                         .previous_character_prevents_soft_wrap_opportunity(*offset_in_text)
@@ -3676,6 +3920,7 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
                 self.commit_pending_whitespace();
                 let outer = self.outer_inline_content_sizes_of_float_or_atomic(&atomic.borrow());
                 self.current_line += outer;
+                self.text_wrap_mode_before_next_text = *self.text_wrap_mode();
 
                 if can_wrap &&
                     !inline_formatting_context
@@ -3757,7 +4002,12 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
         for (run_index, run) in segment.runs.iter().enumerate() {
             // Break before each unbreakable run in this TextRun, except the first unless the
             // linebreaker was set to break before the first run.
-            if can_wrap && (run_index != 0 || break_at_start) {
+            let can_break_before = if run_index == 0 {
+                break_at_start && self.text_wrap_mode_before_next_text == TextWrapMode::Wrap
+            } else {
+                can_wrap
+            };
+            if can_break_before {
                 self.line_break_opportunity();
             }
 
@@ -3798,6 +4048,7 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
                 self.pending_whitespace.max_content += removable_advance;
             }
         }
+        self.text_wrap_mode_before_next_text = style_text.text_wrap_mode;
     }
 
     fn process_preserved_tab(
@@ -3950,6 +4201,7 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
             had_content_yet_for_max_content: false,
             ending_inline_pbm_stack: Vec::new(),
             text_wrap_mode_stack: Vec::new(),
+            text_wrap_mode_before_next_text: *constraint_space.style.get_text_wrap_mode(),
             depends_on_block_constraints: false,
         }
         .traverse(inline_formatting_context)

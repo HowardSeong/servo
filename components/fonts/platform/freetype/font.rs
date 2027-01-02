@@ -263,6 +263,7 @@ impl PlatformFontMethods for PlatformFont {
         // impossible or impractical to determine the x-height, a value of
         // 0.5em should be used."
         let mut x_height = 0.5 * em_height;
+        let mut cap_height = None;
         let mut average_advance = 0.0;
 
         if let Ok(os2) = font_ref.and_then(|font_ref| font_ref.os2()) {
@@ -277,6 +278,11 @@ impl PlatformFontMethods for PlatformFont {
             if !sx_height.is_zero() {
                 x_height = sx_height as f64 * y_scale;
             }
+
+            cap_height = os2
+                .s_cap_height()
+                .filter(|height| *height > 0)
+                .map(|height| Au::from_f64_px(height as f64 * y_scale));
 
             let x_average_char_width = os2.x_avg_char_width();
             if !x_average_char_width.is_zero() {
@@ -311,6 +317,7 @@ impl PlatformFontMethods for PlatformFont {
             strikeout_offset: Au::from_f64_px(strikeout_offset),
             leading: Au::from_f64_px(leading),
             x_height: Au::from_f64_px(x_height),
+            cap_height,
             em_size: Au::from_f64_px(em_height),
             ascent: Au::from_f64_px(max_ascent),
             descent: Au::from_f64_px(max_descent),

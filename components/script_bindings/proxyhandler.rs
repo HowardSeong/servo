@@ -16,7 +16,7 @@ use js::glue::{
     SetProxyReservedSlot, UncheckedUnwrapObject,
 };
 use js::jsapi::{
-    DOMProxyShadowsResult, GetObjectRealmOrNull, GetRealmPrincipals, GetStaticPrototype,
+    CallArgs, DOMProxyShadowsResult, GetObjectRealmOrNull, GetRealmPrincipals, GetStaticPrototype,
     Handle as RawHandle, HandleId as RawHandleId, HandleObject as RawHandleObject,
     HandleValue as RawHandleValue, HandleValueArray, IsWeakMapObject, IsWindowProxy,
     JS_IsDeadWrapper, JSErrNum, JSFunctionSpec, JSITER_HIDDEN, JSITER_OWNONLY, JSITER_SYMBOLS,
@@ -29,7 +29,7 @@ use js::jsid::SymbolId;
 use js::jsval::{ObjectValue, UndefinedValue};
 use js::realm::{AutoRealm, CurrentRealm};
 use js::rust::wrappers2::{
-    AppendToIdVector, Call, GetObjectProto, GetRealmKeyObject, GetWeakMapEntry, GetWellKnownSymbol,
+    AppendToIdVector, Call, GetObjectProto, JS_CallFunctionName, GetRealmKeyObject, GetWeakMapEntry, GetWellKnownSymbol,
     JS_AlreadyHasOwnPropertyById, JS_AtomizeAndPinString, JS_AtomizeUCStringN, JS_DefineFunctions,
     JS_DefineProperties, JS_DefinePropertyById, JS_DeletePropertyById, JS_StringToId,
     JS_ValueToSource, JS_WrapObject, JS_WrapValue, NewWeakMapObject, RUST_INTERNED_STRING_TO_JSID,
@@ -58,6 +58,38 @@ use crate::str::DOMString;
 /// and a property holder which stores objects that are used in cross origin
 /// realms.
 pub const CROSS_ORIGIN_PROPERTY_HOLDER_WEAK_MAP_SLOT: u32 = 1;
+
+/// Make a proxy callable, see [`call_item`].
+pub(crate) unsafe extern "C" fn is_callable(_: *mut JSObject) -> bool {
+    true
+}
+
+/// The legacy caller of `HTMLAllCollection`, which does the same as its `item` method.
+///
+/// # Safety
+/// `cx` and `args` must point to valid values.
+pub(crate) unsafe extern "C" fn call_item(
+    cx: *mut RawJSContext,
+    proxy: RawHandleObject,
+    args: *const CallArgs,
+) -> bool {
+    // SAFETY: it is safe to construct a JSContext from engine hook.
+    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+    let args = unsafe { &*args };
+    let arguments = HandleValueArray {
+        length_: args.argc_.min(1) as usize,
+        elements_: args.argv_,
+    };
+    unsafe {
+        JS_CallFunctionName(
+            &mut cx,
+            Handle::from_raw(proxy),
+            c"item".as_ptr(),
+            &arguments,
+            MutableHandle::from_raw(args.rval()),
+        )
+    }
+}
 
 /// Determine if this id shadows any existing properties for this proxy.
 ///

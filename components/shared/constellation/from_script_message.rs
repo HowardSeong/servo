@@ -152,6 +152,16 @@ pub enum ServiceWorkerState {
     Redundant,
 }
 
+/// The scroll position of a document that is discarded or reloaded.
+/// <https://html.spec.whatwg.org/multipage/#she-scroll-position>
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct SavedScrollPosition {
+    pub x: f32,
+    pub y: f32,
+    /// Whether the scroll restoration mode is "manual".
+    pub manual: bool,
+}
+
 /// can be passed to `LoadUrl` to load a page with GET/POST
 /// parameters or headers
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -187,6 +197,8 @@ pub struct LoadData {
     /// <https://fetch.spec.whatwg.org/#concept-request-history-navigation-flag>
     /// A request has an associated history-navigation flag. Unless stated otherwise, it is unset.
     pub history_navigation: bool,
+    /// The scroll position to restore when this is a reload or a history navigation.
+    pub scroll_position: Option<SavedScrollPosition>,
     /// The result of evaluating a javascript scheme url.
     pub js_eval_result: Option<String>,
     /// The referrer.
@@ -249,6 +261,7 @@ impl LoadData {
             reload_navigation: false,
             navigation_snapshot_id: None,
             history_navigation: false,
+            scroll_position: None,
             js_eval_result: None,
             referrer,
             referrer_policy,
@@ -916,6 +929,12 @@ pub enum ScriptToConstellationMessage {
     NavigatedToFragment(ServoUrl, NavigationHistoryBehavior),
     /// HTMLIFrameElement Forward or Back traversal.
     TraverseHistory(SessionHistoryTraversalRequest),
+    /// The document has an event listener that may ask the user before it is unloaded.
+    BeforeUnloadListenerAdded,
+    /// The answer to `ScriptThreadMessage::CheckUnload`, which tells if the document may be unloaded.
+    UnloadChecked(bool),
+    /// The scroll position of a document that is unloaded, in case it is loaded again later.
+    SaveScrollPosition(SavedScrollPosition),
     /// Inform the constellation of a pushed history state.
     PushHistoryState(HistoryStateId, ServoUrl),
     /// Inform the constellation of a replaced history state.

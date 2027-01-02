@@ -144,7 +144,7 @@ impl HTMLOptionElement {
         // This is not specified, but Servo needs to update the cached validity state and shadow
         // tree of select elements when their descendants change.
         select.perform_validation_and_update(cx, ValidationFlags::all());
-        select.update_shadow_tree(cx);
+        select.mark_shadow_tree_as_stale();
     }
 
     fn pick_if_selected_in_cached_select(&self, cx: &mut JSContext) {
@@ -180,12 +180,10 @@ impl HTMLOptionElement {
         if !self
             .upcast::<Element>()
             .has_attribute(&local_name!("label")) &&
-            let Some(owner_select) = self.cached_nearest_ancestor_select() &&
-            owner_select
-                .selected_option(cx.no_gc())
-                .is_some_and(|selected_option| *self == **selected_option)
+            let Some(owner_select) = self.cached_nearest_ancestor_select()
         {
-            owner_select.update_shadow_tree(cx);
+            // Also the labels of other options determine the width.
+            owner_select.mark_shadow_tree_as_stale();
         }
     }
 
@@ -341,7 +339,7 @@ impl HTMLOptionElement {
             // This is not specified, but Servo needs to update the cached validity state and shadow
             // tree of select elements when their descendants change.
             select.perform_validation_and_update(cx, ValidationFlags::all());
-            select.update_shadow_tree(cx);
+            select.mark_shadow_tree_as_stale();
 
             // Step 6.3. If option's selectedness is true or hasChanged is true, then append select
             // to result.
@@ -370,7 +368,7 @@ impl HTMLOptionElement {
         // Note: This is unspecified, but this is where we update the cached validity
         // and shadow tree when things change in this option element.
         select.perform_validation_and_update(cx, ValidationFlags::all());
-        select.update_shadow_tree(cx);
+        select.mark_shadow_tree_as_stale();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#concept-option-disabled>
@@ -622,7 +620,7 @@ impl VirtualMethods for HTMLOptionElement {
                 // The label of the selected option is displayed inside the select element, so we need to repaint
                 // when it changes
                 if let Some(select_element) = self.cached_nearest_ancestor_select() {
-                    select_element.update_shadow_tree(cx);
+                    select_element.mark_shadow_tree_as_stale();
                 }
             },
             _ => {},

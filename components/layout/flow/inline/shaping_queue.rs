@@ -220,7 +220,9 @@ fn line_break_ignored_for_keep_all(
 /// > properties of a typographic character unit.
 fn suppresses_line_break_for_keep_all(character: char) -> bool {
     let line_break_class = LineBreak::for_char(character);
-    (matches!(
+    // Like in other browsers, symbols like `·` or emoji don't count, although many of them
+    // belong to the classes that the specification lists.
+    matches!(
         GeneralCategory::for_char(character),
         GeneralCategory::UppercaseLetter |
             GeneralCategory::LowercaseLetter |
@@ -230,10 +232,7 @@ fn suppresses_line_break_for_keep_all(character: char) -> bool {
             GeneralCategory::DecimalNumber |
             GeneralCategory::LetterNumber |
             GeneralCategory::OtherNumber
-    ) || matches!(
-        line_break_class,
-        LineBreak::Numeric | LineBreak::Alphabetic | LineBreak::Ambiguous | LineBreak::Ideographic
-    )) &&
+    ) &&
     // From <https://drafts.csswg.org/css-text-4/#lexical-breaking>:
     // > To provide the expected normal behavior for Southeast Asian languages, typographic
     // > character units with line breaking class SA in [UAX14] must be treated as if they

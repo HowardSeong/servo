@@ -44,6 +44,10 @@ pub fn set(preferences: Preferences) {
     // stable gutters compute normally but reserve zero pixels on both edges.
     stylo_static_prefs::set_pref!("layout.css.scrollbar-gutter.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.appearance.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.text-overflow.enabled", true);
+    stylo_static_prefs::set_pref!("layout.css.text-wrap-style.balance.enabled", true);
+    // This value is laid out like `auto`.
+    stylo_static_prefs::set_pref!("layout.css.text-wrap-style.pretty.enabled", true);
     stylo_static_prefs::set_pref!("layout.css.view-transitions.enabled", true);
     // Get list of changes, returning early if the preferences haven't changed.
     let changed = preferences.diff(&PREFERENCES.read().unwrap());
@@ -269,6 +273,8 @@ pub struct Preferences {
     // feature: OffscreenCanvas | #34111 | Web/API/OffscreenCanvas
     pub dom_offscreen_canvas_enabled: bool,
     pub dom_parallel_css_parsing_enabled: bool,
+    /// Do not open new windows for pages without transient user activation.
+    pub dom_popup_blocking_enabled: bool,
     // feature: Permissions API | #31235 | Web/API/Permissions_API
     pub dom_permissions_enabled: bool,
     pub dom_permissions_testing_allowed_in_nonsecure_contexts: bool,
@@ -567,6 +573,7 @@ impl Preferences {
             dom_navigator_protocol_handlers_enabled: false,
             dom_notification_enabled: false,
             dom_parallel_css_parsing_enabled: true,
+            dom_popup_blocking_enabled: false,
             dom_offscreen_canvas_enabled: false,
             dom_permissions_enabled: false,
             dom_permissions_testing_allowed_in_nonsecure_contexts: false,

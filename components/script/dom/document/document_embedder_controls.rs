@@ -39,6 +39,7 @@ use crate::dom::types::{
     Element, HTMLAnchorElement, HTMLElement, HTMLImageElement, HTMLInputElement, HTMLSelectElement,
     Window,
 };
+use crate::download::save;
 use crate::messaging::MainThreadScriptMsg;
 
 #[derive(JSTraceable, MallocSizeOf)]
@@ -318,6 +319,11 @@ impl DocumentEmbedderControls {
                     enabled: true,
                 },
                 ContextMenuItem::Item {
+                    label: "Save Link".into(),
+                    action: ContextMenuAction::SaveLink,
+                    enabled: true,
+                },
+                ContextMenuItem::Item {
                     label: "Copy Link".into(),
                     action: ContextMenuAction::CopyLink,
                     enabled: true,
@@ -336,6 +342,11 @@ impl DocumentEmbedderControls {
                 ContextMenuItem::Item {
                     label: "Open Image in New View".into(),
                     action: ContextMenuAction::OpenImageInNewView,
+                    enabled: true,
+                },
+                ContextMenuItem::Item {
+                    label: "Save Image".into(),
+                    action: ContextMenuAction::SaveImage,
                     enabled: true,
                 },
                 ContextMenuItem::Item {
@@ -512,6 +523,24 @@ impl ContextMenuNodes {
                 if let Some(url) = anchor_element.full_href_url_for_user_interface() {
                     document.event_handler().open_url_in_new_webview(cx, url);
                 };
+            },
+            ContextMenuAction::SaveLink => {
+                let url = self
+                    .anchor_element
+                    .as_ref()
+                    .and_then(|element| element.full_href_url_for_user_interface());
+                if let Some(url) = url {
+                    save(&document, url, None);
+                }
+            },
+            ContextMenuAction::SaveImage => {
+                let url = self
+                    .image_element
+                    .as_ref()
+                    .and_then(|element| element.full_image_url_for_user_interface());
+                if let Some(url) = url {
+                    save(&document, url, None);
+                }
             },
             ContextMenuAction::CopyImageLink => {
                 let Some(image_element) = &self.image_element else {

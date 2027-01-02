@@ -79,6 +79,10 @@ pub struct Pipeline {
     /// Has this pipeline reported the end of its load? (No matter aborted or not)
     pub load_finished: bool,
 
+    /// Whether the document has had a `beforeunload` event listener, and has to be asked before
+    /// a history traversal replaces it.
+    pub has_beforeunload_listener: bool,
+
     /// The title of this pipeline's document.
     pub title: String,
 
@@ -150,6 +154,7 @@ impl Pipeline {
             history_state_id: None,
             completely_loaded: false,
             load_finished: false,
+            has_beforeunload_listener: false,
             title: String::new(),
             focus_sequence: FocusSequenceNumber::default(),
             // Assume that every new Pipeline has an active document until told otherwise.

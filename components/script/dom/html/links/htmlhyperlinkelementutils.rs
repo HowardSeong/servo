@@ -27,6 +27,7 @@ use crate::dom::mouseevent::MouseEvent;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::svg::svgaelement::SVGAElement;
 use crate::dom::urlhelper::UrlHelper;
+use crate::download::download_hyperlink;
 use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 
 pub(crate) trait HyperlinkElement {
@@ -627,7 +628,18 @@ impl<T: HyperlinkElement + DerivedFrom<Element> + Castable> Activatable for T {
         // or if the user has expressed a preference to download the hyperlink,
         // then download the hyperlink created by element with hyperlinkSuffix set
         // to hyperlinkSuffix and userInvolvement set to userInvolvement.
-        // TODO
+        if let Some(name) = element.get_attribute_string_value(&local_name!("download")) {
+            let document = element.owner_document();
+            let mut href = element
+                .get_attribute_string_value(&local_name!("href"))
+                .unwrap_or_default();
+            href.push_str(hyperlink_suffix.as_deref().unwrap_or_default());
+            if let Ok(url) = document.encoding_parse_a_url(&href) &&
+                download_hyperlink(&document, url, &name)
+            {
+                return;
+            }
+        }
 
         // Step 7. Otherwise, follow the hyperlink created by element with hyperlinkSuffix
         // set to hyperlinkSuffix and userInvolvement set to userInvolvement.

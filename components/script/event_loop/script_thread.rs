@@ -2177,6 +2177,9 @@ impl ScriptThread {
                 new_pipeline_id,
                 reason,
             ),
+            ScriptThreadMessage::CheckUnload(pipeline_id) => {
+                self.handle_check_unload(cx, pipeline_id)
+            },
             ScriptThreadMessage::UpdateHistoryState(pipeline_id, history_state_id, url) => {
                 self.handle_update_history_state_msg(cx, pipeline_id, history_state_id, url)
             },
@@ -3314,6 +3317,20 @@ impl ScriptThread {
         }
     }
 
+    /// Step 12 of <https://html.spec.whatwg.org/multipage/#apply-the-history-step>
+    fn handle_check_unload(&self, cx: &mut JSContext, pipeline_id: PipelineId) {
+        let document = self.documents.borrow().find_document(pipeline_id);
+        let Some(document) = document else {
+            // The constellation does not wait for documents that exit.
+            return;
+        };
+        let mut realm = enter_auto_realm(cx, &*document);
+        let allowed = document.check_if_unloading_is_cancelled(&mut realm);
+        document
+            .window()
+            .send_to_constellation(ScriptToConstellationMessage::UnloadChecked(allowed));
+    }
+
     /// Handles activity change message
     fn handle_set_document_activity_msg(
         &self,
@@ -3336,6 +3353,13 @@ impl ScriptThread {
 
         let document = self.documents.borrow().find_document(id);
         if let Some(document) = document {
+            if activity != DocumentActivity::FullyActive && document.is_fully_active() {
+                // The next traversal replaces this document. Its tasks do not run any more, but the
+                // previous traversal still has to be observable.
+                let mut realm = enter_auto_realm(cx, &*document);
+                let history = document.history(&mut realm);
+                while history.apply_pending_activation(&mut realm) {}
+            }
             document.set_activity(cx, activity);
             return;
         }
@@ -3525,7 +3549,7 @@ impl ScriptThread {
     fn handle_unload_document(&self, cx: &mut JSContext, pipeline_id: PipelineId) {
         let document = self.documents.borrow().find_document(pipeline_id);
         if let Some(document) = document {
-            document.unload(cx, false);
+            document.unload(cx);
         }
     }
 
@@ -3588,7 +3612,16 @@ impl ScriptThread {
         let Some(window) = self.documents.borrow().find_window(pipeline_id) else {
             return warn!("update history state after pipeline {pipeline_id} closed.",);
         };
-        window.History(cx).activate_state(cx, history_state_id, url);
+        // The events of a previous change to this document are queued, and come first.
+        let history = window.History(cx);
+        history.add_pending_activation(history_state_id, url);
+        let history = Trusted::new(&*history);
+        window
+            .task_manager()
+            .dom_manipulation_task_source()
+            .queue(task!(activate_history_state: move |cx| {
+                history.root().apply_pending_activation(cx);
+            }));
     }
 
     fn handle_remove_history_states(
@@ -3961,6 +3994,18 @@ impl ScriptThread {
         origin: MutableOrigin,
         inherited_cookie_url: Option<ServoUrl>,
     ) -> DomRoot<Document> {
+        // The previous document still is the active one of its browsing context for its events, and
+        // what it saves in them is available to the new document.
+        let previous_document = self
+            .window_proxies
+            .find_window_proxy(incomplete.browsing_context_id)
+            .and_then(|window_proxy| window_proxy.currently_active())
+            .filter(|pipeline_id| *pipeline_id != incomplete.pipeline_id)
+            .and_then(ScriptThread::find_document);
+        if let Some(document) = previous_document {
+            document.fire_unload_events(cx);
+        }
+
         let webview_id = incomplete.webview_id();
         let script_to_constellation_chan = ScriptToConstellationChan {
             sender: self.senders.pipeline_to_constellation_sender.clone(),
@@ -4186,6 +4231,9 @@ impl ScriptThread {
         if incomplete.throttled {
             window.set_throttled(true);
             document.sync_webview_visibility(cx);
+        }
+        if let Some(position) = incomplete.load_data.scroll_position {
+            document.history(cx).set_position_to_restore(position);
         }
         if let Some(request) = incomplete.load_data.navigation_snapshot_id {
             crate::dom::navigation::Navigation::restore_snapshot(cx, &window, request);
@@ -4660,7 +4708,11 @@ impl ScriptThread {
             false,
             self.resource_threads.core_thread.clone(),
         );
-        NavigationListener::new(request_builder, self.senders.self_sender.clone())
+        NavigationListener::new(
+            request_builder,
+            self.senders.self_sender.clone(),
+            self.senders.pipeline_to_embedder_sender.clone(),
+        )
             .initiate_fetch(&self.resource_threads.core_thread, None);
         self.incomplete_loads.borrow_mut().push(incomplete);
     }
@@ -4853,7 +4905,11 @@ impl ScriptThread {
             false,
             self.resource_threads.core_thread.clone(),
         );
-        NavigationListener::new(request_builder, self.senders.self_sender.clone())
+        NavigationListener::new(
+            request_builder,
+            self.senders.self_sender.clone(),
+            self.senders.pipeline_to_embedder_sender.clone(),
+        )
             .initiate_fetch(&self.resource_threads.core_thread, response_init);
     }
 

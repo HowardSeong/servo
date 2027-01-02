@@ -322,11 +322,22 @@ impl Location {
             if let Some(copy_url) = f(document.url())? {
                 // Step 5: Terminate these steps if copyURL is null.
                 // Step 6: Location-object navigate to copyURL.
+                // <https://html.spec.whatwg.org/multipage/#location-object-navigate>
+                // Step 3. A document that is still loading is replaced, unless the user
+                // caused the navigation.
+                let history_handling = if !document.completely_loaded() &&
+                    !GlobalScope::incumbent()
+                        .is_some_and(|global| global.as_window().has_transient_activation())
+                {
+                    NavigationHistoryBehavior::Replace
+                } else {
+                    NavigationHistoryBehavior::Auto
+                };
                 self.navigate(
                     cx,
                     document.window(),
                     copy_url,
-                    NavigationHistoryBehavior::Push,
+                    history_handling,
                     NavigationType::Normal,
                 )?;
             }

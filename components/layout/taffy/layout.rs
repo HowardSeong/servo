@@ -1189,15 +1189,25 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                     height: block_size + pb_sum.block,
                 };
                 let size = inputs.known_dimensions.unwrap_or(computed_size);
+                let mut baselines = layout.baselines;
+                if style
+                    .establishes_scroll_container(independent_context.base_fragment_info().flags)
+                {
+                    baselines = baselines.clamp_to_border_box(
+                        pbm.padding.block_start + pbm.border.block_start,
+                        Au::from_f32_px(block_size),
+                        pbm.padding.block_end + pbm.border.block_end,
+                    );
+                }
 
                 taffy::LayoutOutput {
                     size,
                     baselines: taffy::Baselines {
-                        first: layout.baselines.first.map(|baseline| {
+                        first: baselines.first.map(|baseline| {
                             (baseline + pbm.padding.block_start + pbm.border.block_start)
                                 .to_f32_px()
                         }),
-                        last: layout.baselines.last.map(|baseline| {
+                        last: baselines.last.map(|baseline| {
                             (baseline + pbm.padding.block_start + pbm.border.block_start)
                                 .to_f32_px()
                         }),
@@ -1242,6 +1252,18 @@ impl taffy::LayoutGridContainer for TaffyContainerContext<'_> {
         wrapper.vertical_mode = self.vertical_tracks().then_some(self.style.writing_mode);
         wrapper.subgrid = self.subgrid;
         wrapper.measuring_inline = self.measuring_inline;
+        // The content sizes do not depend on the minimum and maximum either, except for the number of
+        // repeated tracks.
+        let has_repeated_columns = || {
+            matches!(
+                &self.style.get_position().grid_template_columns,
+                style::values::specified::GenericGridTemplateComponent::TrackList(list)
+                    if list.has_auto_repeat()
+            )
+        };
+        wrapper.has_final_inline_size = (!self.measuring_inline || !has_repeated_columns()) &&
+            !self.vertical_tracks() &&
+            !self.style.writing_mode.is_vertical();
         wrapper
     }
 

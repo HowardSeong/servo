@@ -363,7 +363,7 @@ impl ReplacedContents {
         let mut previous = None;
         node.custom_highlights(&context.style_context)
             .into_iter()
-            .map(|(_, layer)| {
+            .map(|(_, layer, _)| {
                 let color = *layer.get_inherited_text().get_color();
                 let background = layer
                     .get_background_color()

@@ -6,14 +6,14 @@
 //! Any redirects that are encountered are followed. Whenever a non-redirect
 //! response is received, it is forwarded to the appropriate script thread.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::Sender;
-use embedder_traits::ViewportDetails;
 use embedder_traits::user_contents::UserContentManagerId;
-use http::header;
+use embedder_traits::{ScriptToEmbedderChan, ViewportDetails};
+use http::{StatusCode, header};
 use js::context::JSContext;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::fetch_controller::FetchController;
@@ -23,8 +23,8 @@ use net_traits::request::{
 };
 use net_traits::response::ResponseInit;
 use net_traits::{
-    BoxedFetchCallback, CoreResourceThread, DOCUMENT_ACCEPT_HEADER_VALUE, FetchResponseMsg,
-    Metadata, ReferrerPolicy, fetch_async, set_default_accept_language,
+    BoxedFetchCallback, CoreResourceThread, DOCUMENT_ACCEPT_HEADER_VALUE, FetchMetadata,
+    FetchResponseMsg, Metadata, ReferrerPolicy, fetch_async, set_default_accept_language,
 };
 use script_bindings::error::{Error, ErrorResult};
 use script_bindings::inheritance::Castable;
@@ -48,6 +48,7 @@ use crate::dom::html::htmliframeelement::HTMLIFrameElement;
 use crate::dom::node::node::NodeTraits;
 use crate::dom::window::Window;
 use crate::dom::windowproxy::WindowProxy;
+use crate::download::{DownloadSink, is_download};
 use crate::event_loop::script_thread::ScriptThread;
 use crate::messaging::MainThreadScriptMsg;
 
@@ -58,6 +59,9 @@ pub struct NavigationListener {
     // Whether or not results are sent to the main thread. After a redirect results are no longer sent,
     // as the main thread has already started a new request.
     send_results_to_main_thread: Cell<bool>,
+    embedder: ScriptToEmbedderChan,
+    /// Set if the response is saved, and not displayed.
+    download: OnceCell<DownloadSink>,
 }
 
 impl NavigationListener {
@@ -68,11 +72,14 @@ impl NavigationListener {
     pub fn new(
         request_builder: RequestBuilder,
         main_thread_sender: Sender<MainThreadScriptMsg>,
+        embedder: ScriptToEmbedderChan,
     ) -> NavigationListener {
         NavigationListener {
             request_builder,
             main_thread_sender,
             send_results_to_main_thread: Cell::new(true),
+            embedder,
+            download: OnceCell::new(),
         }
     }
 
@@ -89,7 +96,7 @@ impl NavigationListener {
         );
     }
 
-    fn notify_fetch(&self, message: FetchResponseMsg) {
+    fn notify_fetch(&self, mut message: FetchResponseMsg) {
         // If we've already asked the main thread to redirect the response, then stop sending results
         // for this fetch. The main thread has already replaced it.
         if !self.send_results_to_main_thread.get() {
@@ -99,6 +106,27 @@ impl NavigationListener {
         // If this is a redirect, don't send any more message after this one.
         if Self::http_redirect_metadata(&message).is_some() {
             self.send_results_to_main_thread.set(false);
+        }
+
+        if let Some(download) = self.download.get() {
+            download.process(message);
+            return;
+        }
+        if let FetchResponseMsg::ProcessResponse(_, Ok(metadata)) = &mut message &&
+            self.send_results_to_main_thread.get() &&
+            is_download(metadata.metadata()) &&
+            let Some(webview_id) = self.request_builder.target_webview_id &&
+            let Some(download) =
+                DownloadSink::new(webview_id, &self.embedder, metadata.metadata(), None)
+        {
+            let _ = self.download.set(download);
+            // The current document remains, like for a response without contents.
+            let mut metadata = metadata.metadata().clone();
+            metadata.status = StatusCode::NO_CONTENT.into();
+            message = FetchResponseMsg::ProcessResponse(
+                self.request_builder.id,
+                Ok(FetchMetadata::Unfiltered(metadata)),
+            );
         }
 
         let pipeline_id = self
@@ -342,6 +370,7 @@ pub(crate) fn navigate(
     if force_reload {
         // Step 7. If entry's document state's reload pending is true, then set request's reload-navigation flag.
         load_data.reload_navigation = true;
+        load_data.scroll_position = Some(document.history(cx).scroll_position());
     }
 
     // Step 2. Let sourceSnapshotParams be the result of snapshotting source snapshot params given sourceDocument.
@@ -457,8 +486,6 @@ pub(crate) fn navigate(
 
     // Step 18. If navigable's ongoing navigation is "traversal", then:
     // TODO
-    // Step 19. Set the ongoing navigation for navigable to navigationId.
-    // TODO
 
     // Step 20. If url's scheme is "javascript", then:
     if load_data.url.scheme() == "javascript" {
@@ -507,6 +534,12 @@ pub(crate) fn navigate(
         return Ok(());
     }
 
+    // Step 19. Set the ongoing navigation for navigable to navigationId.
+    //
+    // Note: This cancels a planned navigation of a form. `javascript:` URLs do not, because they
+    // are commonly used in links which submit a form in their click handler.
+    window.set_ongoing_navigation();
+
     // Step 23. If sourceDocument is navigable's container document, then reserve deferred
     // fetch quota for navigable's container given url's origin.
     // TODO: Implement this.
@@ -517,7 +550,7 @@ pub(crate) fn navigate(
 
     // Step 24.1. Let unloadPromptCanceled be the result of checking if unloading
     // is canceled for navigable's active document's inclusive descendant navigables.
-    let unload_prompt_canceled = document.check_if_unloading_is_cancelled(cx, false);
+    let unload_prompt_canceled = document.check_if_unloading_is_cancelled(cx);
     // Step 24.2. If unloadPromptCanceled is not "continue",
     // or navigable's ongoing navigation is no longer navigationId:
     //

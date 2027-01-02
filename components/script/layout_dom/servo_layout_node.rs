@@ -22,7 +22,7 @@ use servo_url::ServoUrl;
 use style;
 use style::context::SharedStyleContext;
 use style::dom::{LayoutIterator, NodeInfo};
-use style::properties::ComputedValues;
+use style::properties::{ComputedValues, LonghandId, PropertyDeclarationId};
 use style::selector_parser::PseudoElement;
 
 use super::ServoLayoutElement;
@@ -311,7 +311,7 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
     fn custom_highlights(
         &self,
         context: &SharedStyleContext,
-    ) -> Vec<(RangeAny<Utf32CodeUnits>, Arc<ComputedValues>)> {
+    ) -> Vec<(RangeAny<Utf32CodeUnits>, Arc<ComputedValues>, bool)> {
         use servo_base::text::Utf16CodeUnits;
         if !self.pseudo_element_chain.is_empty() {
             return vec![];
@@ -332,11 +332,22 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
             }
             node = unsafe { current.dangerous_flat_tree_parent() };
         }
+        let sets_text_color = |style: &ComputedValues| {
+            style.rules().self_and_ancestors().any(|node| {
+                node.style_source().is_some_and(|source| {
+                    let block = source.read(node.cascade_level().guard(&context.guards));
+                    [LonghandId::Color, LonghandId::WebkitTextFillColor]
+                        .into_iter()
+                        .any(|id| block.contains(PropertyDeclarationId::Longhand(id)))
+                })
+            })
+        };
         ranges
             .iter()
             .filter_map(|(name, start, end)| {
                 let name = style::Atom::from(name.as_str());
                 let mut inherited = None;
+                let mut has_text_color = false;
                 for ancestor in ancestors.iter().rev() {
                     if let Some(style) = context.stylist.highlight_style(
                         &context.guards,
@@ -345,6 +356,7 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
                         &ancestor.style(context),
                         inherited.as_deref(),
                     ) {
+                        has_text_color |= sets_text_color(&style);
                         inherited = Some(style);
                     }
                 }
@@ -357,7 +369,7 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
                 } else {
                     RangeAny::new(None, None)
                 };
-                Some((range, style))
+                Some((range, style, has_text_color))
             })
             .collect()
     }

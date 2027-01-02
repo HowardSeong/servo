@@ -114,6 +114,7 @@ fn parse_font_face_descriptors(
         display,
         feature_settings,
         line_gap_override,
+        size_adjust,
         width,
         style,
         unicode_range,
@@ -134,6 +135,7 @@ fn parse_font_face_descriptors(
         font-weight: {weight};
         font-width: {width};
         line-gap-override: {line_gap_override};
+        size-adjust: {size_adjust};
         unicode-range: {unicode_range};
         {maybe_sources}
     "
@@ -176,6 +178,7 @@ pub(crate) struct FontFaceDescriptors {
     display: DOMString,
     feature_settings: DOMString,
     line_gap_override: DOMString,
+    size_adjust: DOMString,
     style: DOMString,
     unicode_range: DOMString,
     variation_settings: DOMString,
@@ -191,6 +194,7 @@ impl From<&FontFaceInputDescriptors> for FontFaceDescriptors {
             display: descriptors.display.clone(),
             feature_settings: descriptors.featureSettings.clone(),
             line_gap_override: descriptors.lineGapOverride.clone(),
+            size_adjust: descriptors.sizeAdjust.clone(),
             style: descriptors.style.clone(),
             unicode_range: descriptors.unicodeRange.clone(),
             variation_settings: descriptors.variationSettings.clone(),
@@ -206,17 +210,26 @@ impl From<&FontFaceInputDescriptors> for FontFaceDescriptors {
 /// Converts the descriptors of a `@font-face` rule (as defined by stylo) to
 /// the the IDL `FontFaceDescriptors` dictionary used by the JS interface.
 fn serialize_parsed_descriptors(descriptors: &Descriptors) -> FontFaceDescriptors {
+    // Descriptors that the rule does not have are serialized as an empty string.
+    let or_initial = |value: String, initial: &str| -> DOMString {
+        if value.is_empty() {
+            initial.into()
+        } else {
+            value.into()
+        }
+    };
     FontFaceDescriptors {
-        ascent_override: descriptors.ascent_override.to_css_string().into(),
-        descent_override: descriptors.descent_override.to_css_string().into(),
-        display: descriptors.font_display.to_css_string().into(),
-        feature_settings: descriptors.font_feature_settings.to_css_string().into(),
-        line_gap_override: descriptors.line_gap_override.to_css_string().into(),
-        style: descriptors.font_style.to_css_string().into(),
-        unicode_range: descriptors.unicode_range.to_css_string().into(),
-        variation_settings: descriptors.font_variation_settings.to_css_string().into(),
-        weight: descriptors.font_weight.to_css_string().into(),
-        width: descriptors.font_width.to_css_string().into(),
+        ascent_override: or_initial(descriptors.ascent_override.to_css_string(), "normal"),
+        descent_override: or_initial(descriptors.descent_override.to_css_string(), "normal"),
+        display: or_initial(descriptors.font_display.to_css_string(), "auto"),
+        feature_settings: or_initial(descriptors.font_feature_settings.to_css_string(), "normal"),
+        line_gap_override: or_initial(descriptors.line_gap_override.to_css_string(), "normal"),
+        size_adjust: or_initial(descriptors.size_adjust.to_css_string(), "100%"),
+        style: or_initial(descriptors.font_style.to_css_string(), "normal"),
+        unicode_range: or_initial(descriptors.unicode_range.to_css_string(), "U+0-10FFFF"),
+        variation_settings: or_initial(descriptors.font_variation_settings.to_css_string(), "normal"),
+        weight: or_initial(descriptors.font_weight.to_css_string(), "normal"),
+        width: or_initial(descriptors.font_width.to_css_string(), "normal"),
     }
 }
 
@@ -265,6 +278,7 @@ impl FontFace {
                     display: DOMString::new(),
                     feature_settings: DOMString::new(),
                     line_gap_override: DOMString::new(),
+                    size_adjust: DOMString::new(),
                     style: DOMString::new(),
                     unicode_range: DOMString::new(),
                     variation_settings: DOMString::new(),
@@ -679,6 +693,18 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
     fn SetLineGapOverride(&self, value: DOMString) -> ErrorResult {
         let mut new_descriptors = self.descriptors.borrow().clone();
         new_descriptors.line_gap_override = value;
+        self.validate_and_set_descriptors(new_descriptors)
+    }
+
+    /// <https://drafts.csswg.org/css-fonts-5/#size-adjust-desc>
+    fn SizeAdjust(&self) -> DOMString {
+        self.descriptors.borrow().size_adjust.clone()
+    }
+
+    /// <https://drafts.csswg.org/css-fonts-5/#size-adjust-desc>
+    fn SetSizeAdjust(&self, value: DOMString) -> ErrorResult {
+        let mut new_descriptors = self.descriptors.borrow().clone();
+        new_descriptors.size_adjust = value;
         self.validate_and_set_descriptors(new_descriptors)
     }
 

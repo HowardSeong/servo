@@ -103,9 +103,11 @@ pub enum ContextMenuAction {
 
     CopyLink,
     OpenLinkInNewWebView,
+    SaveLink,
 
     CopyImageLink,
     OpenImageInNewView,
+    SaveImage,
 
     Cut,
     Copy,

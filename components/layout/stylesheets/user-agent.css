@@ -442,6 +442,14 @@ legend {
   padding-inline: 2px;
 }
 
+/* The rendered legend is as wide as its content. */
+:where(fieldset) > legend:where(:first-of-type) {
+  justify-self: start;
+}
+legend[align="left" i] { justify-self: left; }
+legend[align="center" i] { justify-self: center; }
+legend[align="right" i] { justify-self: right; }
+
 iframe:not([seamless]) { border: 2px inset; }
 iframe[seamless] { display: block; }
 video { object-fit: contain; }

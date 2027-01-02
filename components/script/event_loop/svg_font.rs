@@ -87,6 +87,8 @@ fn font_to_fontdescriptor(font: &Font) -> FontDescriptor {
         synthesis_style: FontSynthesisStyle::Auto,
         synthesis_small_caps: FontSynthesis::Auto,
         optical_sizing: FontOpticalSizing::Auto,
+        device_pixel_ratio: Au::from_px(1),
+        overrides: Default::default(),
     }
 }
 
@@ -102,6 +104,8 @@ fn fallback_descriptor() -> FontDescriptor {
         synthesis_style: FontSynthesisStyle::Auto,
         synthesis_small_caps: FontSynthesis::Auto,
         optical_sizing: FontOpticalSizing::Auto,
+        device_pixel_ratio: Au::from_px(1),
+        overrides: Default::default(),
     }
 }
 

@@ -169,7 +169,8 @@ pub(crate) trait StyleBlockOwner {
         let data = node.child_text_content();
         let doc = self.style_element().owner_document();
         let global = &self.style_element().owner_global();
-        if global.call_on_csp_list(|csp_list| {
+        // The policy of the page doesn't apply to the parts that make up a control.
+        if !node.is_in_ua_widget() && global.call_on_csp_list(|csp_list| {
             csp_list.should_elements_inline_type_behavior_be_blocked(
                 cx,
                 global,

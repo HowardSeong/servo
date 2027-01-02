@@ -4,26 +4,31 @@
 
 use std::cell::Cell;
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 
 use dom_struct::dom_struct;
+use euclid::Vector2D;
 use js::context::JSContext;
 use js::jsapi::Heap;
 use js::jsval::{JSVal, NullValue, UndefinedValue};
 use js::rust::{HandleValue, MutableHandleValue};
 use net_traits::CoreResourceMsg;
 use profile_traits::generic_channel;
+use rustc_hash::FxHashMap;
+use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_base::generic_channel::GenericSend;
 use servo_base::id::HistoryStateId;
 use servo_constellation_traits::{
-    HistoryTraversalSource, ScriptToConstellationMessage, SessionHistoryTraversalRequest,
+    HistoryTraversalSource, SavedScrollPosition, ScriptToConstellationMessage, SessionHistoryTraversalRequest,
     StructuredSerializedData, TraversalDirection,
 };
 use servo_url::ServoUrl;
+use webrender_api::units::LayoutPixel;
 
-use crate::dom::bindings::codegen::Bindings::HistoryBinding::HistoryMethods;
+use crate::dom::bindings::codegen::Bindings::HistoryBinding::{HistoryMethods, ScrollRestoration};
 use crate::dom::bindings::codegen::Bindings::LocationBinding::Location_Binding::LocationMethods;
-use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
+use crate::dom::bindings::codegen::Bindings::WindowBinding::{ScrollBehavior, WindowMethods};
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
@@ -42,6 +47,13 @@ enum PushOrReplace {
     Replace,
 }
 
+/// What a session history entry of this document needs to restore its scroll position.
+#[derive(Clone, Copy)]
+struct ScrollData {
+    restoration: ScrollRestoration,
+    offset: Vector2D<f32, LayoutPixel>,
+}
+
 /// <https://html.spec.whatwg.org/multipage/#the-history-interface>
 #[dom_struct]
 pub(crate) struct History {
@@ -52,6 +64,20 @@ pub(crate) struct History {
     state: Heap<JSVal>,
     #[no_trace]
     state_id: Cell<Option<HistoryStateId>>,
+    /// The scroll restoration mode of the active entry.
+    scroll_restoration: Cell<ScrollRestoration>,
+    /// The entries of this document that are not active, but have been before.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Small"]
+    scroll_data: DomRefCell<FxHashMap<Option<HistoryStateId>, ScrollData>>,
+    /// The position to restore while this document loads, and the last one that was reached.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Small"]
+    position_to_restore: Cell<Option<(Vector2D<f32, LayoutPixel>, Vector2D<f32, LayoutPixel>)>>,
+    /// Traversals within this document that have not been applied yet.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Small"]
+    pending_activations: DomRefCell<VecDeque<(Option<HistoryStateId>, ServoUrl)>>,
 }
 
 impl History {
@@ -62,6 +88,10 @@ impl History {
             navigation: Dom::from_ref(navigation),
             state: Heap::default(),
             state_id: Cell::new(None),
+            scroll_restoration: Cell::new(ScrollRestoration::Auto),
+            scroll_data: Default::default(),
+            position_to_restore: Default::default(),
+            pending_activations: Default::default(),
         }
     }
 
@@ -82,6 +112,72 @@ impl History {
         DomRoot::from_ref(&self.navigation)
     }
 
+    /// Whether the browser may scroll to the position of an entry or to its fragment.
+    pub(crate) fn restores_scrolling(&self) -> bool {
+        self.scroll_restoration.get() == ScrollRestoration::Auto
+    }
+
+    pub(crate) fn scroll_position(&self) -> SavedScrollPosition {
+        let offset = self.window.scroll_offset_no_reflow();
+        // A document that is unloaded early has not reached its own position yet.
+        let offset = self
+            .position_to_restore
+            .get()
+            .filter(|(_, reached)| *reached == offset)
+            .map_or(offset, |(target, _)| target);
+        SavedScrollPosition {
+            x: offset.x,
+            y: offset.y,
+            manual: !self.restores_scrolling(),
+        }
+    }
+
+    pub(crate) fn set_position_to_restore(&self, position: SavedScrollPosition) {
+        if position.manual {
+            self.scroll_restoration.set(ScrollRestoration::Manual);
+        } else {
+            let target = Vector2D::new(position.x, position.y);
+            self.position_to_restore
+                .set(Some((target, Vector2D::zero())));
+        }
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#restore-scroll-position-data>
+    ///
+    /// The document may still be too short, so this is called more than once. Returns whether
+    /// the position was restored. It is not if something else has scrolled the document.
+    pub(crate) fn restore_position_while_loading(&self, cx: &mut JSContext) -> bool {
+        let Some((target, reached)) = self.position_to_restore.get() else {
+            return false;
+        };
+        if !self.restores_scrolling() || self.window.scroll_offset_no_reflow() != reached {
+            self.position_to_restore.set(None);
+            return false;
+        }
+        if target != reached {
+            self.window
+                .scroll(cx, target.x, target.y, ScrollBehavior::Instant);
+            self.position_to_restore
+                .set(Some((target, self.window.scroll_offset_no_reflow())));
+        }
+        true
+    }
+
+    pub(crate) fn stop_restoring_position(&self) {
+        self.position_to_restore.set(None);
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#save-persisted-state>
+    fn save_scroll_data(&self) {
+        self.scroll_data.borrow_mut().insert(
+            self.state_id.get(),
+            ScrollData {
+                restoration: self.scroll_restoration.get(),
+                offset: self.window.scroll_offset_no_reflow(),
+            },
+        );
+    }
+
     /// Give each fragment entry its own traversal identity, even when two URLs
     /// are identical. Location changes inherit only the Navigation API state.
     pub(crate) fn commit_same_document(
@@ -98,6 +194,9 @@ impl History {
             ScriptToConstellationMessage::PushHistoryState(id, url.clone())
         };
         self.window.send_to_constellation(message);
+        if !replace {
+            self.save_scroll_data();
+        }
         self.state_id.set(Some(id));
         self.state.set(NullValue());
         self.window.Document().set_url(url.clone());
@@ -131,6 +230,22 @@ impl History {
         Ok(())
     }
 
+    pub(crate) fn add_pending_activation(&self, state_id: Option<HistoryStateId>, url: ServoUrl) {
+        self.pending_activations
+            .borrow_mut()
+            .push_back((state_id, url));
+    }
+
+    /// Returns whether there was one.
+    pub(crate) fn apply_pending_activation(&self, cx: &mut JSContext) -> bool {
+        let activation = self.pending_activations.borrow_mut().pop_front();
+        let Some((state_id, url)) = activation else {
+            return false;
+        };
+        self.activate_state(cx, state_id, url);
+        true
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#history-traversal>
     /// Steps 5-16
     pub(crate) fn activate_state(
@@ -149,12 +264,19 @@ impl History {
         let hash_changed = old_url.fragment() != url.fragment();
 
         // Step 8
-        if let Some(fragment) = url.fragment() {
-            document.scroll_to_the_fragment(cx, fragment);
+        if hash_changed {
+            document.update_target_element(cx, url.fragment());
         }
 
         // Step 11
         let state_changed = state_id != self.state_id.get();
+        let mut scroll_data = None;
+        if state_changed {
+            self.save_scroll_data();
+            scroll_data = self.scroll_data.borrow_mut().remove(&state_id);
+            self.scroll_restoration
+                .set(scroll_data.map_or(ScrollRestoration::Auto, |data| data.restoration));
+        }
         self.state_id.set(state_id);
         let serialized_data = match state_id {
             Some(state_id) => {
@@ -207,6 +329,19 @@ impl History {
             );
         }
 
+        // <https://html.spec.whatwg.org/multipage/#restore-scroll-position-data>
+        // The handlers of popstate may have changed the contents, or the mode.
+        if state_changed && self.restores_scrolling() && self.state_id.get() == state_id {
+            if let Some(ScrollData { offset, .. }) = scroll_data {
+                if offset != self.window.scroll_offset_no_reflow() {
+                    self.window
+                        .scroll(cx, offset.x, offset.y, ScrollBehavior::Instant);
+                }
+            } else if let Some(fragment) = url.fragment() {
+                document.scroll_to_the_fragment(cx, fragment);
+            }
+        }
+
         self.navigation.finish_traversal(cx, state_id);
 
         // Step 16.3
@@ -227,6 +362,9 @@ impl History {
     }
 
     pub(crate) fn remove_states(&self, states: Vec<HistoryStateId>) {
+        self.scroll_data
+            .borrow_mut()
+            .retain(|id, _| id.is_none_or(|id| !states.contains(&id)));
         let _ = self
             .window
             .as_global_scope()
@@ -284,6 +422,14 @@ impl History {
             None => document.url(),
         };
 
+        // <https://html.spec.whatwg.org/multipage/#url-and-history-update-steps>
+        // Step 4. If document's is initial about:blank is true, then set historyHandling to
+        // "replace".
+        let push_or_replace = if document.is_initial_about_blank() {
+            PushOrReplace::Replace
+        } else {
+            push_or_replace
+        };
         let replace = matches!(push_or_replace, PushOrReplace::Replace);
         let Ok(event) = self.navigation.begin_history_change(cx, &new_url, replace, false) else {
             return Ok(());
@@ -293,6 +439,7 @@ impl History {
         let state_id = match push_or_replace {
             PushOrReplace::Push => {
                 let state_id = HistoryStateId::new();
+                self.save_scroll_data();
                 self.state_id.set(Some(state_id));
                 let msg = ScriptToConstellationMessage::PushHistoryState(state_id, new_url.clone());
                 let _ = self
@@ -398,6 +545,23 @@ impl HistoryMethods<crate::DomTypeHolder> for History {
             return Err(Error::Security(Some("Document is not fully active".into())));
         }
         retval.set(self.state.get());
+        Ok(())
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-history-scroll-restoration>
+    fn GetScrollRestoration(&self) -> Fallible<ScrollRestoration> {
+        if !self.window.Document().is_fully_active() {
+            return Err(Error::Security(Some("Document is not fully active".into())));
+        }
+        Ok(self.scroll_restoration.get())
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-history-scroll-restoration>
+    fn SetScrollRestoration(&self, value: ScrollRestoration) -> ErrorResult {
+        if !self.window.Document().is_fully_active() {
+            return Err(Error::Security(Some("Document is not fully active".into())));
+        }
+        self.scroll_restoration.set(value);
         Ok(())
     }
 

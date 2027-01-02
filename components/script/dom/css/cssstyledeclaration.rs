@@ -341,7 +341,18 @@ impl CSSStyleDeclaration {
         })
     }
 
+    /// The children of a `select` are only assigned to its slot before layout, which
+    /// decides whether they are in the flat tree.
+    fn update_flat_tree(&self, cx: &mut JSContext) {
+        if self.is_computed_style()
+            && let CSSStyleOwner::Element(element) = &self.owner
+        {
+            element.owner_document().update_select_shadow_trees(cx);
+        }
+    }
+
     fn flush_computed_style(&self, cx: &mut JSContext) {
+        self.update_flat_tree(cx);
         if self.is_computed_style() && !self.is_empty(cx.no_gc())
             && let CSSStyleOwner::Element(element) = &self.owner
         {
@@ -402,6 +413,7 @@ impl CSSStyleDeclaration {
                 panic!("get_computed_style called on CSSStyleDeclaration with a CSSRule owner")
             },
             CSSStyleOwner::Element(ref element) => {
+                self.update_flat_tree(cx);
                 if self.is_empty(cx.no_gc()) {
                     return DOMString::new();
                 }
@@ -599,6 +611,16 @@ impl CSSStyleDeclaration {
     }
 }
 
+/// The name under which a list of declarations shows a property. `line-clamp` is only available
+/// under its older name.
+fn listed_name(name: &str) -> &str {
+    if name == "line-clamp" {
+        "-webkit-line-clamp"
+    } else {
+        name
+    }
+}
+
 pub(crate) static ENABLED_LONGHAND_PROPERTIES: LazyLock<Vec<LonghandId>> = LazyLock::new(|| {
     // The 'all' shorthand contains all the enabled longhands with 2 exceptions:
     // 'direction' and 'unicode-bidi', so these must be added afterward.
@@ -741,6 +763,7 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
 
     /// <https://drafts.csswg.org/cssom/#dom-cssstyledeclaration-item>
     fn IndexedGetter(&self, cx: &mut JSContext, index: u32) -> Option<DOMString> {
+        self.update_flat_tree(cx);
         let no_gc = cx.no_gc();
         // > The item(index) method must return the property name of
         // > the CSS declaration at position index. If there is no indexth object
@@ -751,7 +774,7 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
         if self.is_computed_style() {
             // Readonly style declarations are used for getComputedStyle.
             if let Some(longhand) = ENABLED_LONGHAND_PROPERTIES.get(index as usize) {
-                return Some(DOMString::from(longhand.name()));
+                return Some(DOMString::from(listed_name(longhand.name())));
             }
             self.flush_computed_style(cx);
             let mut names = self.computed_custom_names(cx.no_gc());
@@ -764,7 +787,7 @@ impl CSSStyleDeclarationMethods<crate::DomTypeHolder> for CSSStyleDeclaration {
         self.owner.with_block(|pdb| match pdb {
             CSSPropertyDeclarationBlockRef::PropertyDeclarationBlock(pdb_inner) => {
                 let declaration = pdb_inner.declarations().get(index as usize)?;
-                Some(DOMString::from(declaration.id().name()))
+                Some(DOMString::from(listed_name(&declaration.id().name())))
             },
             CSSPropertyDeclarationBlockRef::FontFaceRule(rule_inner) => {
                 let descriptor_id_at_index = rule_inner.descriptors.at(index as usize)?;

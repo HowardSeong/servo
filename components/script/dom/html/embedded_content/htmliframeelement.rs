@@ -363,6 +363,28 @@ impl HTMLIFrameElement {
         self.pending_pipeline_id.get() == self.about_blank_pipeline_id.get()
     }
 
+    /// Steps 1-2 of <https://html.spec.whatwg.org/multipage/#navigate-an-iframe-or-frame>, and
+    /// step 12 of <https://html.spec.whatwg.org/multipage/#navigate>.
+    fn history_handling_for(&self, url: &ServoUrl) -> NavigationHistoryBehavior {
+        let content_document = self.pipeline_id().and_then(ScriptThread::find_document);
+        let replace = match content_document {
+            Some(document) => {
+                document.is_initial_about_blank() ||
+                    !document.completely_loaded() ||
+                    (document.url() == *url &&
+                        self.owner_document().origin().same_origin(&*document.origin()))
+            },
+            // The document is in another script thread. It blocks the load event of this
+            // document until it is loaded.
+            None => self.load_blocker.borrow().is_some(),
+        };
+        if replace {
+            NavigationHistoryBehavior::Replace
+        } else {
+            NavigationHistoryBehavior::Push
+        }
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#navigate-an-iframe-or-frame>
     fn navigate_an_iframe_or_frame(
         &self,
@@ -370,17 +392,8 @@ impl HTMLIFrameElement {
         load_data: LoadData,
         mode: ProcessingMode,
     ) {
-        // Step 2. If element's content navigable's active document is not completely loaded,
-        // then set historyHandling to "replace".
-        let history_handling = if !self
-            .GetContentDocument()
-            .is_some_and(|doc| doc.completely_loaded())
-        {
-            NavigationHistoryBehavior::Replace
-        } else {
-            // Step 1. Let historyHandling be "auto".
-            NavigationHistoryBehavior::Auto
-        };
+        // Steps 1-2.
+        let history_handling = self.history_handling_for(&load_data.url);
         // Step 3. If element is an iframe, then set element's pending resource-timing start time
         // to the current high resolution time given element's node document's relevant global object.
         // TODO
@@ -601,7 +614,7 @@ impl HTMLIFrameElement {
         let history_handling = if is_about_blank {
             NavigationHistoryBehavior::Replace
         } else {
-            NavigationHistoryBehavior::Push
+            self.history_handling_for(&load_data.url)
         };
 
         let target_snapshot_params = snapshot_self(self);

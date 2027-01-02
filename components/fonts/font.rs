@@ -14,7 +14,9 @@ use euclid::default::Rect;
 use euclid::num::Zero;
 use font_types::{BigEndian, F48Dot16, NameId};
 use fonts_traits::tag::{CBDT, COLR, ITAL, SBIX, SLNT, SMCP, WDTH, WGHT};
-use fonts_traits::{FontDescriptor, FontFaceRuleInfo, FontTemplateDescriptor, SkrifaFont};
+use fonts_traits::{
+    FontDescriptor, FontFaceRuleInfo, FontFactor, FontTemplateDescriptor, SkrifaFont,
+};
 use harfrust::{Advances, NominalGlyphs};
 use hashlink::LruCache;
 use icu_locale_core::subtags::Language;
@@ -55,9 +57,9 @@ use webrender_api::{
 use crate::font_context::{DeferredFace, SkrifaFontCache};
 use crate::font_feature_values::ResolvedFontVariantAlternates;
 use crate::platform::font::{FontTable, PlatformFont};
-use crate::platform::font_list::fallback_font_families;
+use crate::platform::font_list::{fallback_font_families, generic_font_family_for_language};
 use crate::{
-    EmojiPresentationPreference, FallbackFontSelectionOptions, FontContext, FontData,
+    CjkLanguage, EmojiPresentationPreference, FallbackFontSelectionOptions, FontContext, FontData,
     FontDataAndIndex, FontDataError, FontIdentifier, FontTemplateRef, FontTemplateRefMethods,
     LocalFontIdentifier, ShapedText, Shaper, compute_used_font_features, float_to_fixed,
     unicode_script_to_iso15924_tag,
@@ -172,6 +174,7 @@ pub struct FontMetrics {
     pub strikeout_offset: Au,
     pub leading: Au,
     pub x_height: Au,
+    pub cap_height: Option<Au>,
     pub em_size: Au,
     pub ascent: Au,
     pub descent: Au,
@@ -543,12 +546,10 @@ impl Font {
                 .or(x)
                 .or(zero)?
         };
-        let family = self.family_name();
         // Full-width CJK averages are unsuitable for Latin input columns.
-        // Legacy Courier uses its fixed cell without an ascent allowance.
         if let Some(width) = zero
             && width > 0.0
-            && (average > width * 1.7 || family.as_deref() == Some("Courier"))
+            && average > width * 1.7
         {
             return Some((width, width));
         }
@@ -560,13 +561,7 @@ impl Font {
         // Round up advances only in the upper half of a device pixel.
         // Rounding all fractional widths compounds the error for long fields.
         let average = average.max((average * scale).round() / scale);
-        let mut maximum = (maximum.to_f64_px() * scale).round();
-        // Match WebKit and Blink's Mac ascent adjustment for the legacy
-        // system faces, without affecting line height elsewhere (crbug.com/445830).
-        if cfg!(target_os = "macos") && matches!(family.as_deref(), Some("Times" | "Helvetica")) {
-            let descent = (metrics.descent.to_f64_px() * scale).round();
-            maximum += ((maximum + descent) * 0.15).round();
-        }
+        let maximum = (maximum.to_f64_px() * scale).round();
         Some((average, (maximum / scale).max(average)))
     }
 
@@ -574,7 +569,34 @@ impl Font {
     /// alphabetic baseline of the font.
     pub fn horizontal_metrics(&self) -> &Arc<FontMetrics> {
         self.horizontal_metrics
-            .get_or_init(|| Arc::new(self.handle.metrics()))
+            .get_or_init(|| Arc::new(self.round_metrics(self.handle.metrics())))
+    }
+
+    /// Like Chrome, use whole device pixels, so that all lines of a font have the same distance.
+    fn round_metrics(&self, mut metrics: FontMetrics) -> FontMetrics {
+        let round = |length| self.descriptor.round_to_device_pixels(length);
+        let overrides = &self.descriptor.overrides;
+        let or_override = |length, factor: Option<FontFactor>| {
+            round(factor.map_or(length, |factor| factor.of(self.descriptor.pt_size)))
+        };
+        let line_gap = or_override(
+            metrics.line_height - metrics.ascent - metrics.descent,
+            overrides.line_gap,
+        );
+        metrics.ascent = or_override(metrics.ascent, overrides.ascent);
+        metrics.descent = or_override(metrics.descent, overrides.descent);
+        // These fonts are meant to replace fonts of Microsoft that have taller lines. All browsers
+        // on this platform adjust them like this.
+        if cfg!(target_os = "macos") &&
+            matches!(
+                self.family_name().as_deref(),
+                Some("Times" | "Helvetica" | "Courier")
+            )
+        {
+            metrics.ascent += round((metrics.ascent + metrics.descent).scale_by(0.15));
+        }
+        metrics.line_height = metrics.ascent + metrics.descent + line_gap;
+        metrics
     }
 
     /// Return the vertical metrics of this font, synthesizing when necessary. The ascent and
@@ -699,6 +721,7 @@ impl Font {
                 strikeout_offset,
                 leading,
                 x_height: Au::from_f64_px(x_height),
+                cap_height: horizontal_metrics.cap_height,
                 em_size: horizontal_metrics.em_size,
                 ascent: Au::from_f64_px(ascent),
                 descent: Au::from_f64_px(descent),
@@ -927,7 +950,7 @@ impl Font {
         self: &Arc<Self>,
         font_context: &FontContext,
     ) -> Option<FontRef> {
-        const SMALL_CAPS_SCALE_FACTOR: f32 = 0.8; // Matches Firefox (see gfxFont.h)
+        const SMALL_CAPS_SCALE_FACTOR: f32 = 0.7; // Matches Chrome
 
         // This prevents reference cycles when the two fonts end up being the same due to rounding.
         let small_caps_pt_size = self.descriptor.pt_size.scale_by(SMALL_CAPS_SCALE_FACTOR);
@@ -1295,6 +1318,9 @@ pub struct FallbackKey {
     unicode_block: Option<UnicodeBlock>,
     language: Language,
     presentation_preference: EmojiPresentationPreference,
+    /// The character, if the system chose a font for only this character. The fonts for Han
+    /// characters overlap, so the choice must not depend on the characters that came before.
+    character: Option<char>,
 }
 
 impl FallbackKey {
@@ -1304,7 +1330,14 @@ impl FallbackKey {
             unicode_block: options.character.block(),
             language: options.language,
             presentation_preference: options.presentation_preference,
+            character: None,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn for_character(mut self, character: char) -> Self {
+        self.character = Some(character);
+        self
     }
 }
 
@@ -1324,22 +1357,103 @@ pub struct FontGroup {
     /// It's unclear if this is the right thing to do. Perhaps fallbacks should
     /// always be stored here as it's quite likely that they will be used again.
     fallbacks: RwLock<FxHashMap<FallbackKey, FontRef>>,
+    /// The language of the text, if it has its own default fonts.
+    cjk_language: Option<CjkLanguage>,
 }
 
 impl FontGroup {
     pub(crate) fn new(style: &FontStyleStruct, descriptor: FontDescriptor) -> FontGroup {
+        let cjk_language = CjkLanguage::from_tag(&style._x_lang.0);
+        // Text without a `font-family` gets the default font, which is not a serif font in all
+        // languages.
+        let has_initial_family = style.font_family.is_initial;
         let families: SmallVec<[FontGroupFamily; 8]> = style
             .font_family
             .families
             .iter()
-            .map(FontGroupFamily::local_or_web)
+            .map(|family| {
+                if let SingleFontFamily::Generic(generic) = family &&
+                    let Some(language) = cjk_language
+                {
+                    let generic = match has_initial_family {
+                        true => GenericFontFamily::None,
+                        false => *generic,
+                    };
+                    if let Some(name) = generic_font_family_for_language(language, generic) {
+                        return FontGroupFamily::local(name);
+                    }
+                }
+                FontGroupFamily::local_or_web(family)
+            })
             .collect();
 
         FontGroup {
             descriptor,
             families,
             fallbacks: Default::default(),
+            cjk_language,
         }
+    }
+
+    /// The font for text whose families are all missing.
+    fn standard_family(&self) -> FontGroupFamily {
+        self.cjk_language
+            .and_then(|language| generic_font_family_for_language(language, GenericFontFamily::None))
+            .map_or_else(
+                || FontFamilyDescriptor::default().into(),
+                FontGroupFamily::local,
+            )
+    }
+
+    /// Like Chrome, use the default font of the language for its characters, and otherwise the
+    /// one that the system considers to go with the first font. This also returns whether it is the
+    /// font of the language.
+    #[cfg(target_os = "macos")]
+    fn find_cjk_fallback(
+        &self,
+        font_context: &FontContext,
+        options: &FallbackFontSelectionOptions,
+        template_predicate: &impl Fn(FontTemplateRef) -> bool,
+        font_predicate: &impl Fn(&FontRef) -> bool,
+    ) -> Option<(FontRef, bool)> {
+        let script = Script::from(options.character);
+        // This includes the punctuation that is only used in these languages.
+        let is_cjk = matches!(
+            script,
+            Script::Han | Script::Hiragana | Script::Katakana | Script::Bopomofo | Script::Hangul
+        ) || matches!(options.character, '\u{3000}'..='\u{303f}' | '\u{ff00}'..='\u{ffef}');
+        if !is_cjk || options.presentation_preference == EmojiPresentationPreference::Emoji {
+            return None;
+        }
+        let find = |family: FontGroupFamily| {
+            family
+                .templates(font_context, &self.descriptor)
+                .find_map(|template| {
+                    template.font_if_matches(
+                        font_context,
+                        &self.descriptor,
+                        template_predicate,
+                        font_predicate,
+                    )
+                })
+        };
+        if (script != Script::Hangul || self.cjk_language == Some(CjkLanguage::Korean)) &&
+            self.cjk_language.is_some() &&
+            let Some(font) = find(self.standard_family())
+        {
+            return Some((font, true));
+        }
+        let (family_name, template) = self
+            .first(font_context)?
+            .find_fallback_family_using_system_font_api(options)?;
+        // Choose the weight from all fonts of the family. The fonts of the system interface are
+        // not listed.
+        let font = find(FontGroupFamily::local(&family_name)).or_else(|| {
+            font_context
+                .font(template, &self.descriptor)
+                .filter(font_predicate)
+        })?;
+        Some((font, false))
     }
 
     /// Return a single already-resolved primary font only when every printable
@@ -1448,6 +1562,30 @@ impl FontGroup {
             return font_or_synthesized_small_caps(fallback.clone());
         }
 
+        #[cfg(target_os = "macos")]
+        {
+            let character_key = (fallback_key.script == Script::Han)
+                .then(|| fallback_key.clone().for_character(options.character));
+            if let Some(key) = &character_key &&
+                let Some(fallback) = self.fallbacks.read().get(key)
+            {
+                return font_or_synthesized_small_caps(fallback.clone());
+            }
+            if let Some((font, is_standard)) = self.find_cjk_fallback(
+                font_context,
+                &options,
+                &char_in_template,
+                &font_has_glyph_and_presentation,
+            ) {
+                let key = match character_key {
+                    Some(key) if !is_standard => key,
+                    _ => fallback_key,
+                };
+                self.fallbacks.write().insert(key, font.clone());
+                return font_or_synthesized_small_caps(font);
+            }
+        }
+
         if let Some(font) = self.find_fallback_using_system_font_list(
             font_context,
             options.clone(),
@@ -1541,20 +1679,14 @@ impl FontGroup {
         template_predicate: &impl Fn(FontTemplateRef) -> bool,
         font_predicate: &impl Fn(&FontRef) -> bool,
     ) -> Option<FontRef> {
-        iter::once(FontFamilyDescriptor::default())
+        iter::once(self.standard_family())
             .chain(
                 fallback_font_families(options)
                     .into_iter()
-                    .map(|family_name| {
-                        let family = SingleFontFamily::FamilyName(FamilyName {
-                            name: family_name.into(),
-                            syntax: FontFamilyNameSyntax::Quoted,
-                        });
-                        FontFamilyDescriptor::new(family, FontSearchScope::Local)
-                    }),
+                    .map(FontGroupFamily::local),
             )
-            .find_map(|family_descriptor| {
-                FontGroupFamily::from(family_descriptor)
+            .find_map(|family| {
+                family
                     .templates(font_context, &self.descriptor)
                     .find_map(|template| {
                         template.font_if_matches(
@@ -1640,6 +1772,14 @@ impl From<FontFamilyDescriptor> for FontGroupFamily {
 }
 
 impl FontGroupFamily {
+    fn local(name: &str) -> FontGroupFamily {
+        let family = SingleFontFamily::FamilyName(FamilyName {
+            name: name.into(),
+            syntax: FontFamilyNameSyntax::Quoted,
+        });
+        FontFamilyDescriptor::new(family, FontSearchScope::Local).into()
+    }
+
     fn local_or_web(family: &SingleFontFamily) -> FontGroupFamily {
         FontFamilyDescriptor::new(family.clone(), FontSearchScope::Any).into()
     }

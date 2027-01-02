@@ -3504,6 +3504,8 @@ class CGWrapMethod(CGAbstractMethod):
                 return "false"
 
         is_proxy = python_bool_to_rust(self.descriptor.proxy)
+        # There is no extended attribute for this, because no other interface may ever do it.
+        emulates_undefined = python_bool_to_rust(self.descriptor.interface.identifier.name == "HTMLAllCollection")
         cross_origin = python_bool_to_rust(self.descriptor.proxy and self.descriptor.isMaybeCrossOriginObject())
         if self.descriptor.proxy:
             proxy_handler = f"Some(RegisterBindings::proxy_handlers::{self.descriptor.interface.identifier.name}.load(std::sync::atomic::Ordering::Acquire))"
@@ -3519,6 +3521,7 @@ class CGWrapMethod(CGAbstractMethod):
                 let init = crate::wrap::WrapConfig {{
                     is_maybe_cross_origin_object: {cross_origin},
                     is_proxy: {is_proxy},
+                    emulates_undefined: {emulates_undefined},
                     proxy_handler: {proxy_handler},
                     class: {c},
                     proto_object_fn: {proto_object_fn},
@@ -4349,6 +4352,12 @@ class CGDefineProxyHandler(CGAbstractMethod):
         ):
             getOwnEnumerablePropertyKeys = "getOwnEnumerablePropertyKeys::<D>"
 
+        call = "None"
+        isCallable = "None"
+        if self.descriptor.interface.identifier.name == "HTMLAllCollection":
+            call = "Some(proxyhandler::call_item)"
+            isCallable = "Some(proxyhandler::is_callable)"
+
         return CGGeneric(f"""
 init_proxy_handler_dom_class::<D>();
 
@@ -4368,7 +4377,7 @@ let traps = ProxyTraps {{
     has: None,
     get: Some(get::<D>),
     set: {customSet},
-    call: None,
+    call: {call},
     construct: None,
     hasOwn: Some(hasOwn::<D>),
     getOwnEnumerablePropertyKeys: Some({getOwnEnumerablePropertyKeys}),
@@ -4381,7 +4390,7 @@ let traps = ProxyTraps {{
     trace: Some({TRACE_HOOK_NAME}::<D>),
     finalize: Some({FINALIZE_HOOK_NAME}::<D>),
     objectMoved: None,
-    isCallable: None,
+    isCallable: {isCallable},
     isConstructor: None,
 }};
 

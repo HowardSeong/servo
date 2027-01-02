@@ -128,6 +128,13 @@ pub struct SessionHistoryChange {
     pub viewport_details: ViewportDetails,
 }
 
+impl SessionHistoryChange {
+    /// Whether this loads the discarded document of an existing session history entry.
+    pub(crate) fn is_traversal(&self) -> bool {
+        matches!(self.replace, Some(NeedsToReload::Yes(..)))
+    }
+}
+
 /// Represents a pipeline or discarded pipeline in a history entry.
 // FIXME: https://github.com/servo/servo/issues/34591
 #[expect(clippy::large_enum_variant)]

@@ -44,7 +44,7 @@ pub(crate) trait CreateUAShadowRootForSelf<ShadowTree>:
         local_name: LocalName,
     ) -> DomRoot<Element> {
         let document = self.owner_document();
-        Element::create(
+        let element = Element::create(
             cx,
             QualName::new(None, ns!(html), local_name),
             None,
@@ -52,7 +52,10 @@ pub(crate) trait CreateUAShadowRootForSelf<ShadowTree>:
             ElementCreator::ScriptCreated,
             CustomElementCreationMode::Asynchronous,
             None,
-        )
+        );
+        // Mark it before it is inserted: its attributes may be set before that.
+        element.upcast::<Node>().mark_in_ua_widget();
+        element
     }
 
     fn shadow_tree(&self, cx: &mut JSContext) -> Ref<'_, ShadowTree>;
@@ -74,7 +77,7 @@ pub(crate) trait SpecificShadowTree<ElementType, ShadowTreeHolder> {
         document: &Document,
         local_name: LocalName,
     ) -> DomRoot<Element> {
-        Element::create(
+        let element = Element::create(
             cx,
             QualName::new(None, ns!(html), local_name),
             None,
@@ -82,7 +85,10 @@ pub(crate) trait SpecificShadowTree<ElementType, ShadowTreeHolder> {
             ElementCreator::ScriptCreated,
             CustomElementCreationMode::Asynchronous,
             None,
-        )
+        );
+        // Mark it before it is inserted: its attributes may be set before that.
+        element.upcast::<Node>().mark_in_ua_widget();
+        element
     }
 }
 

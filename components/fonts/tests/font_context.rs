@@ -340,6 +340,8 @@ mod font_context {
             synthesis_style: FontSynthesisStyle::Auto,
             synthesis_small_caps: FontSynthesis::Auto,
             optical_sizing: FontOpticalSizing::Auto,
+            device_pixel_ratio: Au::from_px(1),
+            overrides: Default::default(),
         };
 
         let family = SingleFontFamily::FamilyName(FamilyName {

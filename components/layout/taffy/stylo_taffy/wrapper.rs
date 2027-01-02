@@ -23,6 +23,8 @@ pub struct TaffyStyloStyle<'grid, T: Deref<Target = ComputedValues>> {
     pub style: T,
     pub vertical_mode: Option<style::logical_geometry::WritingMode>,
     pub measuring_inline: bool,
+    /// The inline size of this container is determined elsewhere, with its minimum and maximum.
+    pub has_final_inline_size: bool,
     pub(crate) intrinsic_inline_minimum: Option<f32>,
     pub rtl: bool,
     pub baseline_shift: Option<crate::taffy::subgrid::BaselineShift>,
@@ -131,6 +133,7 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<'_, T> {
             subgrid: None,
             vertical_mode: None,
             measuring_inline: false,
+            has_final_inline_size: false,
             intrinsic_inline_minimum: None,
             rtl: false,
             baseline_shift: None,
@@ -242,6 +245,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<'_,
         if let Some(inline) = self.intrinsic_inline_minimum {
             minimum.width = taffy::LengthPercentageAuto::length(inline);
         }
+        if self.has_final_inline_size {
+            minimum.width = taffy::style_helpers::auto();
+        }
         minimum
     }
 
@@ -251,10 +257,15 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<'_,
             return taffy::style_helpers::zero();
         }
         let position_styles = self.style.get_position();
-        self.grid_size(taffy::Size {
+        let mut maximum = self.grid_size(taffy::Size {
             width: convert::max_size(&position_styles.max_width),
             height: convert::max_size(&position_styles.max_height),
-        })
+        });
+        // Otherwise the tracks would not grow to a larger intrinsic minimum of the container.
+        if self.has_final_inline_size {
+            maximum.width = taffy::style_helpers::auto();
+        }
+        maximum
     }
 
     #[inline]

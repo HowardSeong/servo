@@ -58,6 +58,7 @@ use crate::dom::svg::svgrect::SVGRect;
 
 mod bounds;
 mod paint;
+mod presentation;
 use self::bounds::GraphicsBounds;
 
 #[dom_struct]
@@ -221,6 +222,9 @@ impl SVGSVGElement {
     // intact and materialize their computed values on the image copy.
     fn resolve_document_context(&self, cx: &mut JSContext, copy: &Node, for_paint: bool) {
         let document = self.owner_document();
+        let has_style_sheet = copy.traverse_preorder(ShadowIncluding::No).any(|node| {
+            node.is::<crate::dom::svg::svgstyleelement::SVGStyleElement>()
+        });
         let original = self.upcast::<Node>().traverse_preorder(ShadowIncluding::No);
         for (source, target) in original.zip(copy.traverse_preorder(ShadowIncluding::No)) {
             let Some(svg) = source.downcast::<SVGElement>() else {
@@ -230,6 +234,17 @@ impl SVGSVGElement {
             let Some(target) = target.downcast::<Element>() else {
                 continue;
             };
+            let parent = (!std::ptr::eq(source, self.upcast::<Element>()))
+                .then(|| source.upcast::<Node>().GetParentElement())
+                .flatten();
+            presentation::write_computed_style(
+                cx,
+                source,
+                parent.as_deref(),
+                target,
+                has_style_sheet,
+                for_paint,
+            );
             // Keep paint boundaries in step with the flat-tree walk in
             // layout, including groups hidden by an external stylesheet.
             if for_paint && matches!(&**source.local_name(), "g" | "a" | "foreignObject") &&

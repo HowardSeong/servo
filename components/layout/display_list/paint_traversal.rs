@@ -394,6 +394,13 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                 );
             },
             Fragment::Positioning(positioning_fragment) if positioning_fragment.is_line_box() => {
+                if positioning_fragment
+                    .base
+                    .flags
+                    .contains(FragmentFlags::REPLACED_BY_ELLIPSIS)
+                {
+                    return;
+                }
                 let state = state.push_positioning_fragment(positioning_fragment);
                 let line_box_rect =
                     PhysicalRect::new(state.origin, positioning_fragment.base.rect().size);
@@ -462,6 +469,13 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         // it during this phase. Instead it is painted when the stacking context or container
         // is processed.
         if !at_stacking_context_root && box_fragment.stacking_context_type().is_some() {
+            return;
+        }
+        if box_fragment
+            .base
+            .flags
+            .contains(FragmentFlags::REPLACED_BY_ELLIPSIS)
+        {
             return;
         }
 

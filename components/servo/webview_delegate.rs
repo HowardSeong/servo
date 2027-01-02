@@ -8,14 +8,14 @@ use std::rc::Rc;
 use embedder_traits::{
     AlertResponse, AllowOrDeny, AuthenticationResponse, BluetoothDeviceDescription,
     ConfirmResponse, ConsoleLogLevel, ContextMenuAction, ContextMenuElementInformation,
-    ContextMenuItem, EmbedderControlId, EmbedderControlResponse, FilePickerRequest, FilterPattern,
+    ContextMenuItem, Download, DownloadData, EmbedderControlId, EmbedderControlResponse, FilePickerRequest, FilterPattern,
     InputEventId, InputEventResult, InputMethodType, LoadStatus, MediaSessionEvent,
     NewWebViewDetails, Notification, PermissionFeature, PromptResponse, RgbColor, ScreenGeometry,
     SelectElementOptionOrOptgroup, SelectElementRequest, SimpleDialogRequest, TraversalId,
     WebResourceRequest, WebResourceResponse, WebResourceResponseMsg,
 };
 use paint_api::rendering_context::RenderingContext;
-use servo_base::generic_channel::{GenericCallback, GenericSender, SendError};
+use servo_base::generic_channel::{GenericCallback, GenericReceiver, GenericSender, SendError};
 use servo_base::id::{CursorId, PipelineId};
 use servo_constellation_traits::EmbedderToConstellationMessage;
 use tokio::sync::mpsc::UnboundedSender as TokioSender;
@@ -33,6 +33,7 @@ use crate::{RegisterOrUnregister, Servo, WebView, WebViewBuilder};
 pub struct NavigationRequest {
     pub url: Url,
     pub(crate) pipeline_id: PipelineId,
+    pub(crate) navigation_id: u64,
     pub(crate) constellation_proxy: ConstellationProxy,
     pub(crate) response_sent: bool,
 }
@@ -43,6 +44,7 @@ impl NavigationRequest {
         self.constellation_proxy
             .send(EmbedderToConstellationMessage::AllowNavigationResponse(
                 self.pipeline_id,
+                self.navigation_id,
                 true,
             ));
         self.response_sent = true;
@@ -53,6 +55,7 @@ impl NavigationRequest {
         self.constellation_proxy
             .send(EmbedderToConstellationMessage::AllowNavigationResponse(
                 self.pipeline_id,
+                self.navigation_id,
                 false,
             ));
         self.response_sent = true;
@@ -65,6 +68,7 @@ impl Drop for NavigationRequest {
             self.constellation_proxy
                 .send(EmbedderToConstellationMessage::AllowNavigationResponse(
                     self.pipeline_id,
+                    self.navigation_id,
                     true,
                 ));
         }
@@ -743,7 +747,8 @@ impl SimpleDialog {
 }
 
 impl SimpleDialog {
-    fn id(&self) -> EmbedderControlId {
+    /// Return the [`EmbedderControlId`] associated with this dialog.
+    pub fn id(&self) -> EmbedderControlId {
         match self {
             SimpleDialog::Alert(alert_dialog) => alert_dialog.id,
             SimpleDialog::Confirm(confirm_dialog) => confirm_dialog.id,
@@ -1013,6 +1018,16 @@ pub trait WebViewDelegate {
     /// Whether or not to allow a [`WebView`] to load a URL in its main frame or one of its
     /// nested `<iframe>`s. [`NavigationRequest`]s are accepted by default.
     fn request_navigation(&self, _webview: WebView, _navigation_request: NavigationRequest) {}
+    /// Save a resource that the page does not display. Dropping the receiver cancels the download,
+    /// which is the default.
+    fn start_download(
+        &self,
+        _webview: WebView,
+        _download: Download,
+        _data: GenericReceiver<DownloadData>,
+    ) {
+    }
+
     /// Whether or not to allow a [`WebView`]  to unload a `Document` in its main frame or one
     /// of its nested `<iframe>`s. By default, unloads are allowed.
     fn request_unload(&self, _webview: WebView, _unload_request: AllowOrDenyRequest) {}

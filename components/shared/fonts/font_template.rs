@@ -17,7 +17,10 @@ use style::font_face::{ComputedFontStyleRange, ComputedFontWeightRange, Computed
 use style::values::computed::font::FontWeight;
 
 use crate::tag::{WDTH, WGHT};
-use crate::{CSSFontFaceDescriptors, FontDescriptor, FontFaceRuleInfo, FontIdentifier, SkrifaFont};
+use crate::{
+    CSSFontFaceDescriptors, FontDescriptor, FontFaceRuleInfo, FontIdentifier, FontOverrides,
+    SkrifaFont,
+};
 
 /// A reference to a [`FontTemplate`] with shared ownership and mutability.
 #[derive(Clone, Debug, MallocSizeOf)]
@@ -46,6 +49,7 @@ pub struct FontTemplateDescriptor {
     pub width: ComputedFontWidthRange,
     pub style: ComputedFontStyleRange,
     pub unicode_range: Option<Vec<RangeInclusive<u32>>>,
+    pub overrides: FontOverrides,
 }
 
 impl Default for FontTemplateDescriptor {
@@ -99,6 +103,7 @@ impl FontTemplateDescriptor {
             width: ComputedFontWidthRange(width, width),
             style: ComputedFontStyleRange(style, style),
             unicode_range: None,
+            overrides: Default::default(),
         }
     }
 
@@ -168,6 +173,7 @@ impl FontTemplateDescriptor {
         if let Some(ref unicode_range) = css_font_template_descriptors.unicode_range {
             self.unicode_range = Some(unicode_range.clone());
         }
+        self.overrides = css_font_template_descriptors.overrides.clone();
     }
 }
 

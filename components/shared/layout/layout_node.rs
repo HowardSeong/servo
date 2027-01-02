@@ -211,11 +211,12 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
     /// Returned offsets are counted in `char`s in the `self.text_content()` string.
     fn text_node_selection(&self) -> Option<RangeAny<Utf32CodeUnits>>;
 
-    /// Registered text ranges and their highlight pseudo styles, in paint order.
+    /// Registered text ranges and their highlight pseudo styles, in paint order, and whether these
+    /// set the color of the text. Otherwise it keeps the color that it has below this highlight.
     fn custom_highlights(
         &self,
         context: &SharedStyleContext,
-    ) -> Vec<(RangeAny<Utf32CodeUnits>, Arc<ComputedValues>)>;
+    ) -> Vec<(RangeAny<Utf32CodeUnits>, Arc<ComputedValues>, bool)>;
 
     /// For a text node, whether a caret should be painted when the selection is an empty range
     /// (start == end)

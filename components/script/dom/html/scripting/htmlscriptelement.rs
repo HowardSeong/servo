@@ -707,7 +707,9 @@ impl HTMLScriptElement {
         let global = &doc.global();
 
         // Step 19. CSP.
+        // The policy of the page doesn't apply to the script of the media controls.
         if !element.has_attribute(&local_name!("src")) &&
+            !element.upcast::<Node>().is_in_ua_widget() &&
             global.call_on_csp_list(|csp_list| {
                 csp_list.should_elements_inline_type_behavior_be_blocked(
                     cx,

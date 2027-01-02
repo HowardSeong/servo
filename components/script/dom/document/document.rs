@@ -187,6 +187,7 @@ use crate::dom::hashchangeevent::HashChangeEvent;
 use crate::dom::history::History;
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::html::htmlbaseelement::HTMLBaseElement;
+use crate::dom::html::htmlallcollection::HTMLAllCollection;
 use crate::dom::html::htmlcollection::{CollectionFilter, HTMLCollection};
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlembedelement::HTMLEmbedElement;
@@ -234,7 +235,7 @@ use crate::dom::touchevent::TouchEvent as DomTouchEvent;
 use crate::dom::touchlist::TouchList;
 use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
 use crate::dom::trustedtypes::trustedtypepolicyfactory::TrustedTypePolicyFactory;
-use crate::dom::types::{HTMLCanvasElement, VisibilityStateEntry};
+use crate::dom::types::{HTMLCanvasElement, HTMLSelectElement, VisibilityStateEntry};
 use crate::dom::uievent::UIEvent;
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollingBox};
 use crate::dom::window::{PerformReflow, Window};
@@ -524,6 +525,7 @@ pub(crate) struct Document {
     links: MutNullableDom<HTMLCollection>,
     forms: MutNullableDom<HTMLCollection>,
     scripts: MutNullableDom<HTMLCollection>,
+    all: MutNullableDom<HTMLAllCollection>,
     anchors: MutNullableDom<HTMLCollection>,
     applets: MutNullableDom<HTMLCollection>,
     children: MutNullableDom<HTMLCollection>,
@@ -681,6 +683,8 @@ pub(crate) struct Document {
     /// A set of dirty HTML canvas elements that need their WebRender images updated the
     /// next time the rendering is updated.
     dirty_canvases: DomRefCell<Vec<Dom<HTMLCanvasElement>>>,
+    /// The `<select>` elements whose shadow tree has to be updated before layout.
+    selects_with_stale_shadow_tree: DomRefCell<Vec<Dom<HTMLSelectElement>>>,
     /// Whether or not animated images need to have their contents updated.
     has_pending_animated_image_update: Cell<bool>,
     /// Reject recursive calls from script input listeners.
@@ -1456,6 +1460,11 @@ impl Document {
             condition.insert(RestyleReason::PendingRestyles);
         }
 
+        // Updating these changes the DOM, which happens at the beginning of the next reflow.
+        if !self.selects_with_stale_shadow_tree.borrow().is_empty() {
+            condition.insert(RestyleReason::DOMChanged);
+        }
+
         condition
     }
 
@@ -1622,9 +1631,7 @@ impl Document {
         // Step 6. Let fragmentBytes be the result of percent-decoding fragment.
         let fragment_bytes = percent_decode(fragment.as_bytes());
         // Step 7. Let decodedFragment be the result of running UTF-8 decode without BOM on fragmentBytes.
-        let Ok(decoded_fragment) = fragment_bytes.decode_utf8() else {
-            return None;
-        };
+        let decoded_fragment = fragment_bytes.decode_utf8_lossy();
         // Step 8. Set potentialIndicatedElement to the result of finding a potential indicated element given document and decodedFragment.
         if let Some(potential_indicated_element) =
             self.find_a_potential_indicated_element(cx, &decoded_fragment)
@@ -1638,6 +1645,16 @@ impl Document {
         }
         // Step 11. Return null.
         None
+    }
+
+    /// Update the target element for a new fragment without scrolling to it.
+    pub(crate) fn update_target_element(&self, cx: &mut JSContext, fragment: Option<&str>) {
+        let indicated_part =
+            fragment.and_then(|fragment| self.select_indicated_part(cx, fragment));
+        let target = indicated_part
+            .as_ref()
+            .and_then(|part| part.downcast::<Element>());
+        self.set_target_element(cx.no_gc(), target);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#scroll-to-the-fragment-identifier>
@@ -2696,12 +2713,19 @@ impl Document {
             }));
     }
 
+    /// The active documents of the frames in this document. They are collected first, because
+    /// the events of each one might modify the list of frames.
+    ///
+    /// TODO: This does not include documents in other script threads.
+    fn child_documents(&self) -> Vec<DomRoot<Document>> {
+        self.iframes()
+            .iter()
+            .filter_map(|iframe| ScriptThread::find_document(iframe.pipeline_id()?))
+            .collect()
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#checking-if-unloading-is-canceled>
-    pub(crate) fn check_if_unloading_is_cancelled(
-        &self,
-        cx: &mut JSContext,
-        recursive_flag: bool,
-    ) -> bool {
+    pub(crate) fn check_if_unloading_is_cancelled(&self, cx: &mut JSContext) -> bool {
         // TODO: Step 1, increase the event loop's termination nesting level by 1.
         // Step 2
         self.incr_ignore_opens_during_unload_counter();
@@ -2725,13 +2749,14 @@ impl Document {
         }
         let mut can_unload = true;
         // TODO: Step 8, also check sandboxing modals flag.
+        // A page can only ask if the user has interacted with it.
         let default_prevented = event.DefaultPrevented();
         let return_value_not_empty = !event
             .downcast::<BeforeUnloadEvent>()
             .unwrap()
             .ReturnValue()
             .is_empty();
-        if default_prevented || return_value_not_empty {
+        if (default_prevented || return_value_not_empty) && self.window.has_sticky_activation() {
             let (chan, port) = generic_channel::channel().expect("Failed to create IPC channel!");
             let msg = EmbedderMsg::AllowUnload(self.webview_id(), chan);
             self.send_to_embedder(msg);
@@ -2742,14 +2767,9 @@ impl Document {
                 .is_none_or(|allowed| allowed == AllowOrDeny::Allow);
         }
         // Step 9
-        if !recursive_flag {
-            // `check_if_unloading_is_cancelled` might cause futher modifications to the DOM so collecting here prevents
-            // a double borrow if the `IFrameCollection` needs to be validated again.
-            let iframes: Vec<_> = self.iframes().iter().collect();
-            for iframe in &iframes {
-                // TODO: handle the case of cross origin iframes.
-                let document = iframe.owner_document();
-                can_unload = document.check_if_unloading_is_cancelled(cx, true);
+        if can_unload {
+            for document in self.child_documents() {
+                can_unload = document.check_if_unloading_is_cancelled(cx);
                 if !document.salvageable() {
                     self.salvageable.set(false);
                 }
@@ -2764,12 +2784,46 @@ impl Document {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#unload-a-document>
-    pub(crate) fn unload(&self, cx: &mut JSContext, recursive_flag: bool) {
+    pub(crate) fn unload(&self, cx: &mut JSContext) {
+        if self.window_detached() {
+            return;
+        }
+
+        self.fire_unload_events(cx);
+
+        // Step 13
+        for document in self.child_documents() {
+            document.unload(cx);
+            if !document.salvageable() {
+                self.salvageable.set(false);
+            }
+        }
+
+        // Step 18. Run any unloading document cleanup steps for oldDocument that are defined by this specification and other applicable specifications.
+        self.unloading_cleanup_steps(cx);
+
+        // https://w3c.github.io/FileAPI/#lifeTime
+        self.window.as_global_scope().clean_up_all_file_resources();
+
+        // Step 20. If oldDocument's salvageable state is false, then destroy oldDocument.
+        // TODO
+    }
+
+    /// The steps of <https://html.spec.whatwg.org/multipage/#unload-a-document> that are visible
+    /// to the page and its frames. They run before the new document takes the place of this one,
+    /// while the rest of the unloading waits for the constellation.
+    pub(crate) fn fire_unload_events(&self, cx: &mut JSContext) {
         if self.window_detached() {
             return;
         }
 
         // TODO: Step 1, increase the event loop's termination nesting level by 1.
+
+        // The document may be discarded before the user returns to it.
+        let position = self.history(cx).scroll_position();
+        self.window
+            .send_to_constellation(ScriptToConstellationMessage::SaveScrollPosition(position));
+
         // Step 2
         self.incr_ignore_opens_during_unload_counter();
         // Step 3-6 If oldDocument's page showing is true:
@@ -2798,8 +2852,8 @@ impl Document {
                 cx,
                 self.window.upcast(),
                 atom!("unload"),
-                EventBubbles::Bubbles,
-                EventCancelable::Cancelable,
+                EventBubbles::DoesNotBubble,
+                EventCancelable::NotCancelable,
             );
             event.set_trusted(true);
             let event_target = self.window.upcast::<EventTarget>();
@@ -2814,31 +2868,12 @@ impl Document {
         // TODO: Step 8, decrease the event loop's termination nesting level by 1.
 
         // Step 13
-        if !recursive_flag {
-            // `unload` might cause futher modifications to the DOM so collecting here prevents
-            // a double borrow if the `IFrameCollection` needs to be validated again.
-            let iframes: Vec<_> = self.iframes().iter().collect();
-            for iframe in &iframes {
-                // TODO: handle the case of cross origin iframes.
-                let document = iframe.owner_document();
-                document.unload(cx, true);
-                if !document.salvageable() {
-                    self.salvageable.set(false);
-                }
-            }
+        for document in self.child_documents() {
+            document.fire_unload_events(cx);
         }
-
-        // Step 18. Run any unloading document cleanup steps for oldDocument that are defined by this specification and other applicable specifications.
-        self.unloading_cleanup_steps(cx);
-
-        // https://w3c.github.io/FileAPI/#lifeTime
-        self.window.as_global_scope().clean_up_all_file_resources();
 
         // Step 15, End
         self.decr_ignore_opens_during_unload_counter();
-
-        // Step 20. If oldDocument's salvageable state is false, then destroy oldDocument.
-        // TODO
     }
 
     /// <https://html.spec.whatwg.org/multipage/#completely-finish-loading>
@@ -2981,8 +3016,14 @@ impl Document {
                 // Step 9.13. Queue the navigation timing entry for the Document.
                 document.global().performance(cx).queue_navigation_entry();
 
+                let restored = document.history(cx).restore_position_while_loading(cx);
+                document.history(cx).stop_restoring_position();
                 if let Some(fragment) = document.url().fragment() {
-                    document.scroll_to_the_fragment(cx, fragment);
+                    if !restored && document.history(cx).restores_scrolling() {
+                        document.scroll_to_the_fragment(cx, fragment);
+                    } else {
+                        document.update_target_element(cx, Some(fragment));
+                    }
                 }
             }));
 
@@ -3237,6 +3278,7 @@ impl Document {
                 update_with_current_instant(&document.navigation_timing.dom_content_loaded_event_start);
                 // Step 6.2. Fire an event named DOMContentLoaded at the Document object, with its bubbles attribute initialized to true.
                 document.upcast::<EventTarget>().fire_bubbling_event(cx, atom!("DOMContentLoaded"));
+                document.history(cx).restore_position_while_loading(cx);
                 // Step 6.3. Set the Document's load timing info's DOM content loaded event end time to
                 // the current high resolution time given the Document's relevant global object.
                 update_with_current_instant(&document.navigation_timing.dom_content_loaded_event_end);
@@ -3753,6 +3795,27 @@ impl Document {
             did_have_these_media_controls,
             "Trying to unregister unknown media controls"
         );
+    }
+
+    pub(crate) fn add_select_with_stale_shadow_tree(&self, select: &HTMLSelectElement) {
+        self.selects_with_stale_shadow_tree
+            .borrow_mut()
+            .push(Dom::from_ref(select));
+    }
+
+    pub(crate) fn update_select_shadow_trees(&self, cx: &mut JSContext) {
+        if self.selects_with_stale_shadow_tree.borrow().is_empty() {
+            return;
+        }
+        let selects: Vec<_> = self
+            .selects_with_stale_shadow_tree
+            .borrow_mut()
+            .drain(..)
+            .map(|select| select.as_rooted())
+            .collect();
+        for select in selects {
+            select.update_shadow_tree(cx);
+        }
     }
 
     pub(crate) fn mark_canvas_as_dirty(&self, canvas: &Dom<HTMLCanvasElement>) {
@@ -4885,6 +4948,7 @@ impl Document {
             links: Default::default(),
             forms: Default::default(),
             scripts: Default::default(),
+            all: Default::default(),
             anchors: Default::default(),
             applets: Default::default(),
             children: Default::default(),
@@ -4949,6 +5013,7 @@ impl Document {
             shadow_roots_styles_changed: Cell::new(false),
             media_controls: DomRefCell::new(HashMap::new()),
             dirty_canvases: DomRefCell::new(Default::default()),
+            selects_with_stale_shadow_tree: DomRefCell::new(Default::default()),
             has_pending_animated_image_update: Cell::new(false),
             executing_edit_command: Cell::new(false),
             selection: MutNullableDom::new(None),
@@ -7719,6 +7784,12 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
                 element.is::<HTMLScriptElement>()
             })
         })
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-document-all>
+    fn All(&self, cx: &mut JSContext) -> DomRoot<HTMLAllCollection> {
+        self.all
+            .or_init(|| HTMLAllCollection::new(cx, &self.window, self))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-anchors>

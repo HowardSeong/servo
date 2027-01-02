@@ -1090,6 +1090,33 @@ pub(crate) fn in_flow_offset_parent(
 }
 
 #[inline]
+/// An inline box starts where its first part starts, but like in other browsers, its size covers
+/// all lines. Other boxes only use their first fragment.
+pub(crate) fn process_offset_size_query(
+    layout_thread: &LayoutThread,
+    node: ServoLayoutNode<'_>,
+) -> Size2D<Au, CSSPixel> {
+    node.with_fragments(|fragments| {
+        let Some(first) = fragments.first() else {
+            return Default::default();
+        };
+        if fragments.len() == 1 ||
+            !first
+                .retrieve_box_fragment()
+                .is_some_and(|fragment| fragment.with_style().is_inline_box())
+        {
+            return first.offset_size();
+        }
+        fragments
+            .iter()
+            .filter_map(|fragment| {
+                fragment.cumulative_box_area_rect(BoxAreaType::Border, layout_thread.into())
+            })
+            .reduce(|union, rect| union.union(&rect))
+            .map_or_else(|| first.offset_size(), |union| union.size)
+    })
+}
+
 pub fn process_offset_parent_query(
     layout_thread: &LayoutThread,
     scroll_tree: &ScrollTree,
@@ -1121,6 +1148,8 @@ pub fn process_offset_parent_query(
             .cast_unit()
     });
     border_box = border_box.translate(cumulative_sticky_offsets.unwrap_or_default());
+
+    border_box.size = process_offset_size_query(layout_thread, node);
 
     // 2.  If the offsetParent of the element is null return the x-coordinate of the left
     //     border edge of the first CSS layout box associated with the element, relative to

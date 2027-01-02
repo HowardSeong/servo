@@ -24,14 +24,18 @@ use style::properties::ComputedValues;
 use style_traits::CSSPixel;
 use webrender_api::{FontInstanceKey, ImageKey};
 
-use super::{BaseFragment, BoxFragment, HoistedSharedFragment, PositioningFragment, Tag};
+use super::{
+    BaseFragment, BoxFragment, HoistedSharedFragment, PositioningFragment, SpecificLayoutInfo, Tag,
+};
 use crate::SharedStyle;
 use crate::cell::{ArcRefCell, RefOrAtomicRef};
 use crate::flow::inline::TypesetOrientation;
+use crate::flow::inline::ellipsis::PaintedPart;
 use crate::flow::inline::text_run::SharedTextRunData;
 use crate::fragment_tree::FragmentStatus;
 use crate::geom::{LogicalRect, LogicalSides, LogicalVec2, PhysicalPoint, PhysicalRect};
 use crate::layout_impl::LayoutThread;
+use crate::style_ext::ComputedValuesExt;
 
 #[derive(Clone, MallocSizeOf)]
 pub(crate) enum Fragment {
@@ -131,6 +135,9 @@ pub(crate) struct TextFragment {
     /// The orientation of the text in this [`TextFragment`]. This may be different
     /// from other fragments produced by the same `TextRun`.
     pub orientation: TypesetOrientation,
+    /// The distance from the line-over edge of this [`TextFragment`] to the baseline. This is the
+    /// ascent of the first font of the inline container, which may be another font.
+    pub baseline_offset: Au,
     #[conditional_malloc_size_of]
     pub shaped_text_slice: Option<Arc<ShapedTextSlice>>,
     /// Extra space to add for each justification opportunity.
@@ -143,6 +150,8 @@ pub(crate) struct TextFragment {
     pub is_empty_for_text_cursor: bool,
     /// Whether or not this [`TextFragment`] is using a font that has synthetic oblique.
     pub synthetic_oblique: bool,
+    /// The part of the text that is painted, if an ellipsis replaces the rest.
+    pub painted_part: Option<PaintedPart>,
 }
 
 #[derive(MallocSizeOf)]
@@ -328,6 +337,18 @@ impl Fragment {
             Fragment::LayoutRoot(layout_root_fragment) => layout_root_fragment
                 .inner()
                 .cumulative_box_area_rect(area, cumulative_content_rect_calculation),
+            Fragment::Box(fragment)
+                if matches!(
+                    area,
+                    BoxAreaType::Content | BoxAreaType::Padding | BoxAreaType::Border
+                ) && let Some(SpecificLayoutInfo::BlockInInline(rect)) =
+                    fragment.specific_layout_info().as_deref() =>
+            {
+                Some(fragment.offset_by_cumulative_content_offset(
+                    &rect.translate(fragment.base.rect().origin.to_vector()),
+                    cumulative_content_rect_calculation,
+                ))
+            },
             Fragment::Box(fragment) | Fragment::Float(fragment) => Some(match area {
                 BoxAreaType::Content => {
                     fragment.cumulative_content_box_rect(cumulative_content_rect_calculation)
@@ -660,6 +681,23 @@ impl TextFragment {
         } else {
             self.character_range_in_dom_node.end
         })
+    }
+
+    /// The area of this [`TextFragment`], made larger for a font that is taller than it.
+    pub(crate) fn rect_with_font_extents(&self) -> PhysicalRect<Au> {
+        let metrics = self.font.metrics(self.style().typographic_mode());
+        let rect = self.base.rect();
+        let block_size = if self.orientation == TypesetOrientation::Horizontal {
+            rect.height()
+        } else {
+            rect.width()
+        };
+        let over = metrics.ascent - self.baseline_offset;
+        let under = metrics.descent - (block_size - self.baseline_offset);
+        let inflation = self
+            .orientation
+            .line_under_offset_to_physical(over.max(under).max(Au::zero()));
+        rect.inflate(inflation.x.abs(), inflation.y.abs())
     }
 
     fn scrollable_overflow_for_parent(&self) -> PhysicalRect<Au> {

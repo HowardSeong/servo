@@ -52,7 +52,7 @@ pub enum EmbedderToConstellationMessage {
     /// Exit the constellation.
     Exit,
     /// Whether to allow script to navigate.
-    AllowNavigationResponse(PipelineId, bool),
+    AllowNavigationResponse(PipelineId, u64, bool),
     /// Request to load a page, with optionally additional data in [`URLRequest`].
     LoadUrl(WebViewId, UrlRequest),
     /// Request to traverse the joint session history of the provided browsing context.

@@ -306,6 +306,20 @@ input[type="range"]:disabled::slider-thumb {
   border-color: rgba(180, 180, 180);
 }
 
+/* The arrow in the shadow tree of a select. It inherits `appearance` from the select. Like for
+   checkboxes, the marked rule is omitted for appearance:none, so that it isn't displayed. */
+rook-select-chevron {
+  appearance: inherit;
+  display: none;
+}
+
+rook-select-chevron {
+  -moz-default-appearance: checkbox;
+  display: block;
+  width: 0.75em;
+  height: 0.75em;
+}
+
 /* Checkbox and radio button inputs */
 input[type="checkbox"],
 input[type="radio"] {

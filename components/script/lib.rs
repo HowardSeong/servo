@@ -29,6 +29,7 @@ extern crate script_bindings;
 pub(crate) mod browsing_context;
 pub(crate) mod conversions;
 mod css;
+mod download;
 mod fetch;
 #[macro_use]
 mod dom;

@@ -338,6 +338,13 @@ fn font_template_descriptor_from_font(font: &Font) -> FontTemplateDescriptor {
     FontTemplateDescriptor::new(weight, width, style)
 }
 
+pub(crate) fn generic_font_family_for_language(
+    _: crate::CjkLanguage,
+    _: GenericFontFamily,
+) -> Option<&'static str> {
+    None
+}
+
 pub(crate) fn default_system_generic_font_family(
     generic: GenericFontFamily,
 ) -> LowercaseFontFamilyName {

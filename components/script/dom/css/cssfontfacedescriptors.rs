@@ -241,6 +241,16 @@ impl CSSFontFaceDescriptorsMethods<crate::DomTypeHolder> for CSSFontFaceDescript
         self.get_descriptor_value(DescriptorId::LineGapOverride)
     }
 
+    /// <https://drafts.csswg.org/css-fonts-5/#size-adjust-desc>
+    fn SizeAdjust(&self) -> DOMString {
+        self.get_descriptor_value(DescriptorId::SizeAdjust)
+    }
+
+    /// <https://drafts.csswg.org/css-fonts-5/#size-adjust-desc>
+    fn Size_adjust(&self) -> DOMString {
+        self.get_descriptor_value(DescriptorId::SizeAdjust)
+    }
+
     fn IndexedGetter(&self, index: u32) -> Option<DOMString> {
         self.get_descriptor_name_by_index(index)
     }

@@ -1597,21 +1597,70 @@ pub fn ends_with_ignore_ascii_case(string: &str, suffix: &str) -> bool {
         string.as_bytes()[string.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
-/// Returns the cached current system locale, or en-US by default.
-pub fn get_current_locale() -> &'static (String, HeaderValue) {
-    static CURRENT_LOCALE: OnceLock<(String, HeaderValue)> = OnceLock::new();
+/// The languages that the user prefers.
+pub struct PreferredLanguages {
+    /// The most preferred language.
+    pub first: String,
+    /// All languages, in order.
+    pub all: Vec<String>,
+    /// The value of `Accept-Language` for all languages.
+    pub header: HeaderValue,
+}
 
-    CURRENT_LOCALE.get_or_init(|| {
+impl PreferredLanguages {
+    /// Like other browsers, this adds the language without a region after the last of its variants,
+    /// because many sites only look for that.
+    pub fn new(locales: impl IntoIterator<Item = String>) -> Self {
+        let base = |locale: &str| locale.split('-').next().unwrap_or_default().to_owned();
+        let locales: Vec<String> = locales
+            .into_iter()
+            .map(|locale| locale.replace('_', "-"))
+            .filter(|locale| HeaderValue::from_str(locale).is_ok() && !locale.is_empty())
+            .collect();
+        let mut all: Vec<String> = Vec::new();
+        for (index, locale) in locales.iter().enumerate() {
+            if !all.contains(locale) {
+                all.push(locale.clone());
+            }
+            let language = base(locale);
+            if !all.contains(&language) &&
+                !locales[index + 1..].iter().any(|next| base(next) == language)
+            {
+                all.push(language);
+            }
+        }
+        if all.is_empty() {
+            all = vec!["en-US".to_owned(), "en".to_owned()];
+        }
+        let header = all
+            .iter()
+            .enumerate()
+            .map(|(index, language)| match index {
+                0 => language.clone(),
+                _ => format!("{language};q=0.{}", 10usize.saturating_sub(index).max(1)),
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        Self {
+            first: all[0].clone(),
+            header: HeaderValue::from_str(&header)
+                .unwrap_or_else(|_| HeaderValue::from_static("en-US")),
+            all,
+        }
+    }
+}
+
+/// Returns the cached preferred languages of the system, or en-US by default.
+pub fn preferred_languages() -> &'static PreferredLanguages {
+    static LANGUAGES: OnceLock<PreferredLanguages> = OnceLock::new();
+
+    LANGUAGES.get_or_init(|| {
         let locale_override = servo_config::pref!(intl_locale_override);
-        let locale = if locale_override.is_empty() {
-            sys_locale::get_locale().unwrap_or_else(|| "en-US".into())
+        if locale_override.is_empty() {
+            PreferredLanguages::new(sys_locale::get_locales())
         } else {
-            locale_override
-        };
-        let header_value = HeaderValue::from_str(&locale)
-            .ok()
-            .unwrap_or_else(|| HeaderValue::from_static("en-US"));
-        (locale, header_value)
+            PreferredLanguages::new(locale_override.split(',').map(|locale| locale.trim().into()))
+        }
     })
 }
 
@@ -1623,8 +1672,7 @@ pub fn set_default_accept_language(headers: &mut HeaderMap) {
         return;
     }
 
-    // To reduce fingerprinting we set only a single language.
-    headers.insert(header::ACCEPT_LANGUAGE, get_current_locale().1.clone());
+    headers.insert(header::ACCEPT_LANGUAGE, preferred_languages().header.clone());
 }
 
 pub static PRIVILEGED_SECRET: LazyLock<u32> = LazyLock::new(|| rng().next_u32());

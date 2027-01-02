@@ -3178,7 +3178,8 @@ impl Element {
                         // Content Security Policy? algorithm returns "Blocked" when executed
                         // upon the attribute's element, "style attribute", and the attribute's value,
                         // then the style rules defined in the attribute's value must not be applied to the element. [CSP]
-                        if global.call_on_csp_list(|csp_list| {
+                        // The policy of the page doesn't apply to the parts that make up a control.
+                        if !self.upcast::<Node>().is_in_ua_widget() && global.call_on_csp_list(|csp_list| {
                             csp_list.should_elements_inline_type_behavior_be_blocked(
                                 cx,
                                 global,

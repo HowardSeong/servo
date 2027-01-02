@@ -277,7 +277,7 @@ impl MimeClassifier {
             mt.essence_str() == "application/ogg"
     }
 
-    fn is_explicit_unknown(mt: &Mime) -> bool {
+    pub fn is_explicit_unknown(mt: &Mime) -> bool {
         mt.type_().as_str() == "unknown" && mt.subtype().as_str() == "unknown" ||
             mt.type_() == mime::APPLICATION && mt.subtype().as_str() == "unknown" ||
             mt.type_() == mime::STAR && mt.subtype() == mime::STAR
@@ -330,7 +330,38 @@ impl MimeClassifier {
     }
 
     fn is_text(mt: &Mime) -> bool {
-        *mt == mime::TEXT_PLAIN || mt.essence_str() == "text/vtt"
+        matches!(mt.essence_str(), "text/plain" | "text/vtt")
+    }
+
+    /// Whether a navigation to this type shows it as text. Text types without a presentation of
+    /// their own are shown, except for the ones that other browsers save because another program
+    /// usually opens them.
+    pub fn is_displayed_as_text(mt: &Mime) -> bool {
+        mt.type_() == mime::TEXT &&
+            !matches!(
+                mt.subtype().as_str(),
+                "calendar" |
+                    "x-calendar" |
+                    "x-vcalendar" |
+                    "vcalendar" |
+                    "vcard" |
+                    "x-vcard" |
+                    "directory" |
+                    "ldif" |
+                    "qif" |
+                    "x-qif" |
+                    "x-csv" |
+                    "x-vcf" |
+                    "rtf" |
+                    "comma-separated-values" |
+                    "csv" |
+                    "tab-separated-values" |
+                    "tsv" |
+                    "ofx" |
+                    "vnd.sun.j2me.app-descriptor" |
+                    "x-ms-iqy" |
+                    "x-ms-odc"
+            )
     }
 
     pub fn is_css(mt: &Mime) -> bool {

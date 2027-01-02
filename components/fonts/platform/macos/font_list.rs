@@ -14,13 +14,14 @@ use objc2_core_text::{
 };
 use servo_base::text::{UnicodeBlock, UnicodeBlockMethod, unicode_plane};
 use style::Atom;
-use style::values::computed::font::GenericFontFamily;
+use style::font_face::ComputedFontWeightRange;
+use style::values::computed::font::{FontWeight, GenericFontFamily};
 use unicode_script::Script;
 
 use crate::platform::add_noto_fallback_families;
 use crate::platform::font::font_template_descriptor_from_ctfont_attributes;
 use crate::{
-    EmojiPresentationPreference, FallbackFontSelectionOptions, FontIdentifier, FontTemplate,
+    CjkLanguage, EmojiPresentationPreference, FallbackFontSelectionOptions, FontIdentifier, FontTemplate,
     LowercaseFontFamilyName,
 };
 
@@ -32,13 +33,14 @@ use crate::{
 /// This list was taken from [Gecko].
 ///
 /// [Gecko]: https://searchfox.org/firefox-main/rev/a032356c115b51a4e98c62fa6dbb313abd4700f5/gfx/thebes/CoreTextFontList.cpp#50
-const DEPRECATED_FONTS: [&str; 115] = [
+const DEPRECATED_FONTS: [&str; 116] = [
     "Hiragino Kaku Gothic Pro",
     "Hiragino Kaku Gothic ProN",
     "Hiragino Kaku Gothic Std",
     "Hiragino Kaku Gothic StdN",
     "Hiragino Maru Gothic Pro",
     "Hiragino Mincho Pro",
+    "Hiragino Mincho ProN",
     "Iowan Old Style",
     "Noto Sans Adlam",
     "Noto Sans Armenian",
@@ -150,6 +152,33 @@ const DEPRECATED_FONTS: [&str; 115] = [
     "Times",
 ];
 
+/// The names of the font of the system interface. This font is not listed, and Core Text only finds
+/// it by [`SYSTEM_FONT_FAMILY`]. Like Chrome, but unlike Safari and Firefox, this leaves out
+/// `-apple-system`, so that the next font of a list is the same one.
+const SYSTEM_FONT_NAMES: [&str; 2] = ["system-ui", "BlinkMacSystemFont"];
+const SYSTEM_FONT_FAMILY: &str = "System Font";
+
+/// The system font is variable. Core Text lists hundreds of instances of its two files, while all
+/// that is needed is one template for each file that covers every weight.
+fn for_each_system_font<F>(mut callback: F)
+where
+    F: FnMut(FontTemplate),
+{
+    for_each_variation(SYSTEM_FONT_FAMILY, |mut template| {
+        let FontIdentifier::Local(identifier) = &template.identifier else {
+            return;
+        };
+        if matches!(
+            &*identifier.postscript_name,
+            ".SFNS-Regular" | ".SFNS-RegularItalic"
+        ) {
+            template.descriptor.weight =
+                ComputedFontWeightRange(FontWeight::from_float(1.), FontWeight::from_float(1000.));
+            callback(template);
+        }
+    });
+}
+
 pub(crate) fn for_each_available_family<F>(mut callback: F)
 where
     F: FnMut(&str),
@@ -161,6 +190,9 @@ where
     }
     for deprecated_font in &DEPRECATED_FONTS {
         callback(deprecated_font);
+    }
+    for name in SYSTEM_FONT_NAMES {
+        callback(name);
     }
 }
 
@@ -200,6 +232,14 @@ pub(crate) fn for_each_variation<F>(family_name: &str, mut callback: F)
 where
     F: FnMut(FontTemplate),
 {
+    if SYSTEM_FONT_NAMES
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(family_name))
+    {
+        for_each_system_font(&mut callback as &mut dyn FnMut(FontTemplate));
+        return;
+    }
+
     debug!("Looking for faces of family: {}", family_name);
 
     let specified_attributes: CFRetained<CFDictionary<CFString, CFType>> =
@@ -289,8 +329,8 @@ pub fn fallback_font_families(options: FallbackFontSelectionOptions) -> Vec<&'st
             UnicodeBlock::HangulJamoExtendedB |
             UnicodeBlock::HangulCompatibilityJamo |
             UnicodeBlock::HangulSyllables => {
-                families.push("Nanum Gothic");
                 families.push("Apple SD Gothic Neo");
+                families.push("Nanum Gothic");
             },
             UnicodeBlock::Arabic => families.push("Geeza Pro"),
             UnicodeBlock::Armenian => families.push("Mshtakan"),
@@ -357,16 +397,42 @@ pub fn fallback_font_families(options: FallbackFontSelectionOptions) -> Vec<&'st
     families
 }
 
+/// The fonts that Chrome uses for the generic families in text of the given language. The families
+/// that are left out do not depend on the language.
+pub(crate) fn generic_font_family_for_language(
+    language: CjkLanguage,
+    generic: GenericFontFamily,
+) -> Option<&'static str> {
+    Some(match (generic, language) {
+        (GenericFontFamily::None | GenericFontFamily::SansSerif, language) => match language {
+            CjkLanguage::Japanese => "Hiragino Kaku Gothic ProN",
+            CjkLanguage::Korean => "Apple SD Gothic Neo",
+            CjkLanguage::SimplifiedChinese => "PingFang SC",
+            CjkLanguage::TraditionalChinese => "PingFang TC",
+        },
+        (GenericFontFamily::Serif, language) => match language {
+            CjkLanguage::Japanese => "Hiragino Mincho ProN",
+            CjkLanguage::Korean => "AppleMyungjo",
+            CjkLanguage::SimplifiedChinese => "Songti SC",
+            CjkLanguage::TraditionalChinese => "Songti TC",
+        },
+        (GenericFontFamily::Monospace, CjkLanguage::Japanese) => "Osaka",
+        (GenericFontFamily::Cursive, CjkLanguage::SimplifiedChinese) => "Kaiti SC",
+        (GenericFontFamily::Cursive, CjkLanguage::TraditionalChinese) => "Kaiti TC",
+        _ => return None,
+    })
+}
+
 pub(crate) fn default_system_generic_font_family(
     generic: GenericFontFamily,
 ) -> LowercaseFontFamilyName {
     match generic {
         GenericFontFamily::None | GenericFontFamily::Serif => "Times",
         GenericFontFamily::SansSerif => "Helvetica",
-        GenericFontFamily::Monospace => "Menlo",
+        GenericFontFamily::Monospace => "Courier",
         GenericFontFamily::Cursive => "Apple Chancery",
         GenericFontFamily::Fantasy => "Papyrus",
-        GenericFontFamily::SystemUi => "Helvetica",
+        GenericFontFamily::SystemUi => SYSTEM_FONT_NAMES[0],
     }
     .into()
 }

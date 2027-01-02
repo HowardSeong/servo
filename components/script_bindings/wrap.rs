@@ -3,11 +3,12 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::OnceLock;
 
 use js::JSCLASS_IS_GLOBAL;
 use js::context::JSContext;
 use js::gc::{HandleObject, MutableHandleObject};
-use js::glue::SetProxyReservedSlot;
+use js::glue::{GetWindowProxyClass, SetProxyReservedSlot};
 use js::jsapi::{JS_SetReservedSlot, JSAutoRealm, JSClass, JSObject};
 use js::jsval::{PrivateValue, UndefinedValue};
 use js::rust::wrappers2::{
@@ -26,9 +27,24 @@ use crate::{DomObject, DomTypes, MutDomObject};
 type ProtoObjectFn = fn(&mut js::context::JSContext, HandleObject, MutableHandleObject);
 
 /// TODO: unforgeable is missing
+/// The class of proxies with `JSCLASS_EMULATES_UNDEFINED`. The macro which defines such classes only
+/// exists in C++, so this copies another one.
+struct ClassOfAll(JSClass);
+
+// SAFETY: Classes are constant, and only point to constant data.
+unsafe impl Send for ClassOfAll {}
+unsafe impl Sync for ClassOfAll {}
+
+static EMULATES_UNDEFINED_CLASS: OnceLock<ClassOfAll> = OnceLock::new();
+
+/// From `js/public/Class.h`.
+const JSCLASS_EMULATES_UNDEFINED: u32 = 1 << 6;
+
 pub(crate) struct WrapConfig {
     pub(crate) is_maybe_cross_origin_object: bool,
     pub(crate) is_proxy: bool,
+    /// Only for `document.all`.
+    pub(crate) emulates_undefined: bool,
     pub(crate) proxy_handler: Option<*const c_void>,
     pub(crate) class: Option<&'static JSClass>,
     // this function has to be more general because we do not have the correct type for globalscope.
@@ -89,12 +105,23 @@ unsafe fn wrap_object(
                     true,
                 ));
             } else {
+                let class: *const JSClass = if config.emulates_undefined {
+                    &EMULATES_UNDEFINED_CLASS
+                        .get_or_init(|| {
+                            let mut class = ptr::read(GetWindowProxyClass());
+                            class.flags |= JSCLASS_EMULATES_UNDEFINED;
+                            ClassOfAll(class)
+                        })
+                        .0
+                } else {
+                    ptr::null()
+                };
                 rval.set(NewProxyObject(
                     cx,
                     handler,
                     Handle::undefined(),
                     canonical_proto.get(),
-                    ptr::null(),
+                    class,
                     false,
                 ));
             };

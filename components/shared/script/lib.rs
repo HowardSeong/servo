@@ -272,6 +272,8 @@ pub enum ScriptThreadMessage {
         PipelineId,
         UpdatePipelineIdReason,
     ),
+    /// Fire the `beforeunload` events before a history traversal replaces this document.
+    CheckUnload(PipelineId),
     /// Updates the history state and url of a given pipeline.
     UpdateHistoryState(PipelineId, Option<HistoryStateId>, ServoUrl),
     /// Removes inaccesible history states.

@@ -11,7 +11,7 @@ use app_units::Au;
 use euclid::default::{Point2D, Rect, Size2D};
 use fonts_traits::tag::{CBDT, COLR, SBIX};
 use fonts_traits::{
-    FontIdentifier, FontTemplateDescriptor, FontTemplateRef, LocalFontIdentifier, SkrifaFont,
+    FontIdentifier, FontTemplateDescriptor, FontTemplateRef, LocalFontIdentifier, SkrifaFont, au_rounded_down,
 };
 use log::debug;
 use objc2_core_foundation::{
@@ -20,8 +20,8 @@ use objc2_core_foundation::{
 use objc2_core_graphics::CGGlyph;
 use objc2_core_text::{
     CTFont, CTFontDescriptor, CTFontManagerCreateFontDescriptorFromData, CTFontOrientation,
-    CTFontSymbolicTraits, CTFontTableOptions, CTFontTableTag, kCTFontSlantTrait,
-    kCTFontSymbolicTrait, kCTFontURLAttribute, kCTFontVariationAttribute, kCTFontWeightTrait,
+    CTFontSymbolicTraits, CTFontTableOptions, CTFontTableTag, CTFontUIFontType, kCTFontFamilyNameKey, kCTFontSlantTrait,
+    kCTFontSymbolicTrait, kCTFontTraitsAttribute, kCTFontURLAttribute, kCTFontVariationAttribute, kCTFontWeightTrait,
     kCTFontWidthTrait,
 };
 use read_fonts::collections::int_set::Domain;
@@ -125,19 +125,6 @@ impl PlatformFont {
         Ok(PlatformFont::new_with_ctfont(ctfont))
     }
 
-    // This is adapted from WebRender glyph rasterizer for macos.
-    // <https://github.com/servo/webrender/blob/main/wr_glyph_rasterizer/src/rasterizer.rs#L1006>
-    fn get_extra_strikes(&self, strike_scale: f64) -> usize {
-        if self.synthetic_bold {
-            let mut bold_offset = unsafe { self.ctfont.size() } / 48.0;
-            if bold_offset < 1.0 {
-                bold_offset = 0.25 + 0.75 * bold_offset;
-            }
-            (bold_offset * strike_scale).max(1.0).round() as usize
-        } else {
-            0
-        }
-    }
 }
 
 impl PlatformFontMethods for PlatformFont {
@@ -229,7 +216,7 @@ impl PlatformFontMethods for PlatformFont {
     }
 
     fn glyph_h_advance(&self, glyph: GlyphId) -> Option<FractionalPixel> {
-        let mut advance = unsafe {
+        let advance = unsafe {
             self.ctfont.advances_for_glyphs(
                 CTFontOrientation::Default,
                 NonNull::from(&mut (glyph.to_u32() as CGGlyph)),
@@ -238,28 +225,7 @@ impl PlatformFontMethods for PlatformFont {
             )
         };
 
-        // Adjust advance if synthetic bold is applied. Adapted from webrender rasterizer
-        // See <https://github.com/servo/webrender/blob/main/wr_glyph_rasterizer/src/platform/macos/font.rs#L595>
-        //
-        // TODO: x_scale and y_scale should be adjusted accordingly once affine transform
-        //      is added to achieve synthetic italic. For now, x_scale and y_scale would be
-        //      set to just 1.0 with no affine transformations.
-        let x_scale = 1.0;
-        let y_scale = 1.0;
-        let is_bitmap_font = self.table_for_tag(COLR).is_some() ||
-            self.table_for_tag(CBDT).is_some() ||
-            self.table_for_tag(SBIX).is_some();
-
-        let (strike_scale, pixel_step) = if is_bitmap_font {
-            (y_scale, 1.0)
-        } else {
-            (x_scale, y_scale / x_scale)
-        };
-        let extra_strikes = self.get_extra_strikes(strike_scale);
-        if advance > 0.0 {
-            advance += extra_strikes as f64 * pixel_step;
-        }
-
+        // Like in Chrome, glyphs do not get wider by synthetic bold.
         Some(advance as FractionalPixel)
     }
 
@@ -270,9 +236,14 @@ impl PlatformFontMethods for PlatformFont {
         let ascent = unsafe { self.ctfont.ascent() };
         let descent = unsafe { self.ctfont.descent() };
         let leading = unsafe { self.ctfont.leading() };
-        let x_height = unsafe { self.ctfont.x_height() };
+        // CoreText includes parts below the baseline, and some fonts have a wrong value.
+        let x_height = self
+            .glyph_index('x')
+            .map(|glyph| self.typographic_bounds(glyph).max_y() as f64)
+            .filter(|height| *height > 0.)
+            .unwrap_or_else(|| unsafe { self.ctfont.x_height() });
+        let cap_height = unsafe { self.ctfont.cap_height() };
         let underline_thickness = unsafe { self.ctfont.underline_thickness() };
-        let line_height = (ascent + descent + leading + 0.5).floor();
 
         let max_advance = Au::from_f64_px(unsafe { self.ctfont.bounding_box().size.width });
         let zero_advance = self
@@ -307,12 +278,16 @@ impl PlatformFontMethods for PlatformFont {
             strikeout_offset: Au::from_f64_px((x_height + underline_thickness) / 2.0),
             leading: Au::from_f64_px(leading),
             x_height: Au::from_f64_px(x_height),
+            cap_height: (cap_height > 0.).then(|| Au::from_f64_px(cap_height)),
             em_size: Au::from_f64_px(pt_size),
-            ascent: Au::from_f64_px(ascent),
-            descent: Au::from_f64_px(descent),
+            // These get rounded to whole pixels, so do not round them up to a half here.
+            ascent: au_rounded_down(ascent),
+            descent: au_rounded_down(descent),
             max_advance,
             average_advance,
-            line_height: Au::from_f64_px(line_height),
+            line_height: au_rounded_down(ascent) +
+                au_rounded_down(descent) +
+                au_rounded_down(leading),
             zero_advance,
             ic_advance,
             space_advance,
@@ -428,6 +403,50 @@ impl Font {
         &self,
         options: &FallbackFontSelectionOptions,
     ) -> Option<FontTemplateRef> {
+        Some(self.find_fallback_family_using_system_font_api(options)?.1)
+    }
+
+    /// If this is the font of the system interface, get it from Core Text with its weight. Only then
+    /// Core Text chooses the other fonts that are made for the interface. It does not for a font
+    /// that is loaded from the same file.
+    fn system_interface_font(&self) -> Option<CFRetained<CTFont>> {
+        let FontIdentifier::Local(identifier) = &*self.identifier() else {
+            return None;
+        };
+        if !identifier.postscript_name.starts_with(".SFNS-") {
+            return None;
+        }
+        unsafe {
+            let size = self.handle.ctfont.size();
+            let font = CTFont::new_ui_font_for_language(CTFontUIFontType::System, size, None)?;
+            let weight = CFNumber::new_f64(map_platform_values_to_style_values(
+                &FONT_WEIGHTS.map(|(platform, style)| (style, platform)),
+                self.descriptor.weight.value() as f64,
+            ));
+            let traits = CFDictionary::<CFString, CFType>::from_slices(
+                &[kCTFontWeightTrait],
+                &[weight.as_ref()],
+            );
+            let attributes = CFDictionary::<CFString, CFType>::from_slices(
+                &[kCTFontTraitsAttribute],
+                &[traits.as_ref()],
+            );
+            let descriptor = font
+                .font_descriptor()
+                .copy_with_attributes(attributes.as_opaque());
+            Some(CTFont::with_font_descriptor(
+                &descriptor,
+                size,
+                ptr::null(),
+            ))
+        }
+    }
+
+    /// Find the name of the fallback family too.
+    pub(crate) fn find_fallback_family_using_system_font_api(
+        &self,
+        options: &FallbackFontSelectionOptions,
+    ) -> Option<(String, FontTemplateRef)> {
         // TODO: The CoreText API is taking a UTS #35 string for the language value, and
         // the value stored in the HTML lang attribute is a BCP 47 language tag. These two
         // formats are generally compatible, but we may need to make refinements here in
@@ -438,19 +457,48 @@ impl Font {
             None
         };
         let string = CFString::from_str(&options.character.to_string());
+        let interface_font = self.system_interface_font();
         let font = unsafe {
-            self.handle.ctfont.for_string_with_language(
+            interface_font
+                .as_ref()
+                .unwrap_or(&self.handle.ctfont)
+                .for_string_with_language(
                 &string,
                 CFRange::new(0, string.length()),
                 language,
             )
         };
 
-        Some(FontTemplateRef::new(unsafe {
-            font_template_for_local_font_descriptor(font.font_descriptor())?
-        }))
+        let family_name = family_name(&font)?;
+        let template = font_template_for_local_font_descriptor(unsafe { font.font_descriptor() })?;
+        Some((family_name, FontTemplateRef::new(template)))
     }
 }
+
+/// The family name of a font. Web fonts do not always have one.
+fn family_name(font: &CTFont) -> Option<String> {
+    Some(unsafe { font.name(kCTFontFamilyNameKey) }?.to_string())
+}
+
+/// From https://developer.apple.com/documentation/coretext/kctfontweighttrait?language=objc
+/// > The value returned is a CFNumberRef representing a float value between -1.0 and
+/// > 1.0 for normalized weight. The value of 0.0 corresponds to the regular or
+/// > medium font weight.
+///
+/// The values between them are the ones of `NSFont.Weight`.
+const FONT_WEIGHTS: [(f64, f64); 11] = [
+    (-1., 0.),
+    (-0.8, 100.),
+    (-0.6, 200.),
+    (-0.4, 300.),
+    (0., 400.),
+    (0.23, 500.),
+    (0.3, 600.),
+    (0.4, 700.),
+    (0.56, 800.),
+    (0.62, 900.),
+    (1., 1000.),
+];
 
 pub(crate) fn font_template_descriptor_from_ctfont_attributes(
     traits: CFRetained<CFDictionary>,
@@ -463,14 +511,9 @@ pub(crate) fn font_template_descriptor_from_ctfont_attributes(
             .and_then(|value| value.downcast::<CFNumber>().ok()?.as_f64())
     };
 
-    // From https://developer.apple.com/documentation/coretext/kctfontweighttrait?language=objc
-    // > The value returned is a CFNumberRef representing a float value between -1.0 and
-    // > 1.0 for normalized weight. The value of 0.0 corresponds to the regular or
-    // > medium font weight.
-    let mapping = [(-1., 0.), (0., 400.), (1., 1000.)];
-    let font_weight = get_f64_trait(unsafe { kCTFontWeightTrait }).unwrap_or(400.);
+    let font_weight = get_f64_trait(unsafe { kCTFontWeightTrait }).unwrap_or(0.);
     let weight =
-        FontWeight::from_float(map_platform_values_to_style_values(&mapping, font_weight) as f32);
+        FontWeight::from_float(map_platform_values_to_style_values(&FONT_WEIGHTS, font_weight) as f32);
 
     let font_slant = get_f64_trait(unsafe { kCTFontSlantTrait }).unwrap_or(0.);
     let style = if font_slant == 0. {

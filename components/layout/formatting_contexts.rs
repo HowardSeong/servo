@@ -112,6 +112,26 @@ impl Baselines {
             last: self.last.map(|last| last + block_offset),
         }
     }
+
+    /// The baselines of a scroll container are limited to its border box, since its contents
+    /// may overflow. These are relative to the content box.
+    /// <https://drafts.csswg.org/css-align-3/#baseline-export>
+    pub(crate) fn clamp_to_border_box(
+        &self,
+        padding_border_start: Au,
+        content_block_size: Au,
+        padding_border_end: Au,
+    ) -> Baselines {
+        let clamp = |baseline: Au| {
+            baseline
+                .min(content_block_size + padding_border_end)
+                .max(-padding_border_start)
+        };
+        Self {
+            first: self.first.map(clamp),
+            last: self.last.map(clamp),
+        }
+    }
 }
 
 impl IndependentFormattingContext {

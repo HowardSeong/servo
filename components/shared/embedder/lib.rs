@@ -34,7 +34,7 @@ use pixels::{Multiply, PixelFormat, SharedRasterImage, transform_inplace};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use servo_base::Epoch;
 use servo_base::generic_channel::{
-    GenericCallback, GenericSender, GenericSharedMemory, SendResult,
+    GenericCallback, GenericReceiver, GenericSender, GenericSharedMemory, SendResult,
 };
 use servo_base::id::{CursorId, PipelineId, WebViewId};
 use servo_geometry::{DeviceIndependentIntRect, DeviceIndependentIntSize};
@@ -495,9 +495,29 @@ pub struct PipelineRect {
     pub pipeline_id: PipelineId,
 }
 
+/// A resource that is saved instead of displayed.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Download {
+    pub url: Url,
+    /// A name for the file, without a folder. It is safe to use.
+    pub file_name: String,
+    /// The size in bytes, if the server tells it.
+    pub length: Option<u64>,
+}
+
+/// The contents of a [`Download`]. A channel that closes before the end is a failure.
+#[derive(Debug, Deserialize, Serialize)]
+pub enum DownloadData {
+    Chunk(Vec<u8>),
+    Finished,
+    Failed(String),
+}
+
 /// Messages towards the embedder.
 #[derive(Deserialize, IntoStaticStr, Serialize)]
 pub enum EmbedderMsg {
+    /// A page or the user saves a resource.
+    StartDownload(WebViewId, Download, GenericReceiver<DownloadData>),
     /// A status message to be displayed by the browser chrome.
     Status(WebViewId, Option<String>),
     /// Alerts the embedder that the current page has changed its title.

@@ -16,6 +16,7 @@ dictionary FontFaceDescriptors {
   CSSOMString ascentOverride = "normal";
   CSSOMString descentOverride = "normal";
   CSSOMString lineGapOverride = "normal";
+  CSSOMString sizeAdjust = "100%";
 };
 
 enum FontFaceLoadStatus { "unloaded", "loading", "loaded", "error" };
@@ -47,6 +48,8 @@ interface FontFace {
   attribute CSSOMString descentOverride;
   [SetterThrows]
   attribute CSSOMString lineGapOverride;
+  [SetterThrows]
+  attribute CSSOMString sizeAdjust;
 
   readonly attribute FontFaceLoadStatus status;
 

@@ -125,7 +125,7 @@ impl WorkerNavigatorMethods<crate::DomTypeHolder> for WorkerNavigator {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-navigator-languages>
     fn Languages(&self, cx: &mut JSContext, retval: MutableHandleValue) {
-        to_frozen_array(cx, &[self.Language()], retval)
+        to_frozen_array(cx, &navigatorinfo::Languages(), retval)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-navigator-online>

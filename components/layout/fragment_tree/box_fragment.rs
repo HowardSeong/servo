@@ -59,6 +59,9 @@ pub(crate) struct ExtraBackground {
 
 #[derive(Clone, Debug, MallocSizeOf)]
 pub(crate) enum SpecificLayoutInfo {
+    /// The area of the block-level boxes that this part of an inline box contains, relative to
+    /// its content box. It is as wide as the line. The fragment itself has no size.
+    BlockInInline(PhysicalRect<Au>),
     // The layout cache and its fragments read the same finalized tracks.
     // Cloning a cache hit must not copy all track, gutter and item vectors.
     Grid(#[conditional_malloc_size_of] Arc<SpecificTaffyGridInfo>),

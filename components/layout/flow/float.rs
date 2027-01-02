@@ -1006,15 +1006,34 @@ pub(crate) struct SequentialLayoutState {
     pub(crate) bfc_relative_block_position: Au,
     /// Any collapsible margins that we've encountered after `bfc_relative_block_position`.
     pub(crate) current_margin: CollapsedMargin,
+    /// Counts the lines of the blocks in this formatting context, for `line-clamp`.
+    pub(crate) line_clamp: Option<LineClamp>,
+}
+
+/// The lines of a block formatting context with `line-clamp`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LineClamp {
+    /// The number of lines to show. More lines than this must follow.
+    pub(crate) max_lines: u32,
+    /// The number of lines so far, without phantom lines.
+    pub(crate) line_count: u32,
 }
 
 impl SequentialLayoutState {
+    pub(crate) fn has_floats_below_current_position(&self) -> bool {
+        self.floats
+            .clear_inline_start_position
+            .max(self.floats.clear_inline_end_position) >
+            self.bfc_relative_block_position
+    }
+
     /// Creates a new empty `SequentialLayoutState`.
     pub(crate) fn new(max_inline_size: Au) -> SequentialLayoutState {
         SequentialLayoutState {
             floats: FloatContext::new(max_inline_size),
             current_margin: CollapsedMargin::zero(),
             bfc_relative_block_position: Au::zero(),
+            line_clamp: None,
         }
     }
 
