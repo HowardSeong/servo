@@ -87,7 +87,7 @@ use crate::cell::{ArcRefCell, WeakRefCell};
 use crate::dom::WeakLayoutBox;
 use crate::flow::{BlockContainer, BlockFormattingContext, BlockFormattingContextKind};
 use crate::formatting_contexts::{
-    IndependentFormattingContext, IndependentFormattingContextContents,
+    InFlowChild, IndependentFormattingContext, IndependentFormattingContextContents,
 };
 use crate::fragment_tree::{BaseFragmentInfo, Fragment};
 use crate::geom::PhysicalVec;
@@ -143,6 +143,23 @@ pub struct Table {
 }
 
 impl Table {
+    pub(crate) fn for_each_in_flow_child(&self, callback: &mut dyn FnMut(InFlowChild)) {
+        for caption in &self.captions {
+            callback(InFlowChild::Independent(&caption.borrow().context));
+        }
+        for row_group in &self.row_groups {
+            callback(InFlowChild::TableTrack(&row_group.borrow().base));
+        }
+        for row in &self.rows {
+            callback(InFlowChild::TableTrack(&row.borrow().base));
+        }
+        for slot in self.slots.iter().flatten() {
+            if let TableSlot::Cell(cell) = slot {
+                callback(InFlowChild::Independent(&cell.borrow().context));
+            }
+        }
+    }
+
     pub(crate) fn new(
         style: Arc<ComputedValues>,
         grid_style: Arc<ComputedValues>,

@@ -25,7 +25,7 @@ use crate::construct_modern::{ModernContainerBuilder, ModernItemKind};
 use crate::context::LayoutContext;
 use crate::dom::{LayoutBox, WeakLayoutBox};
 use crate::dom_traversal::{NodeAndStyleInfo, NonReplacedContents};
-use crate::formatting_contexts::IndependentFormattingContext;
+use crate::formatting_contexts::{InFlowChild, IndependentFormattingContext};
 use crate::fragment_tree::{BoxFragment, FragmentChildren, FragmentFlags};
 use crate::geom::{PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::layout_box_base::LayoutBoxBase;
@@ -41,6 +41,14 @@ pub(crate) struct TaffyContainer {
 }
 
 impl TaffyContainer {
+    pub(crate) fn for_each_item(&self, callback: &mut dyn FnMut(InFlowChild)) {
+        for child in &self.children {
+            if let TaffyItemBoxInner::InFlowBox(item) = &child.borrow().taffy_level_box {
+                callback(InFlowChild::Independent(item));
+            }
+        }
+    }
+
     pub fn construct(
         context: &LayoutContext,
         info: &NodeAndStyleInfo,

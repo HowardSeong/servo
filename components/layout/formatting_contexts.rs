@@ -21,7 +21,9 @@ use crate::dom::{LayoutBox, NodeExt, WeakLayoutBox};
 use crate::dom_traversal::{Contents, NodeAndStyleInfo, NonReplacedContents};
 use crate::flexbox::FlexContainer;
 use crate::flow::inline::InlineFormattingContext;
-use crate::flow::{BlockFormattingContext, BlockFormattingContextKind, ContentAlignment};
+use crate::flow::{
+    BlockContainer, BlockFormattingContext, BlockFormattingContextKind, ContentAlignment,
+};
 use crate::fragment_tree::{BaseFragmentInfo, FragmentFlags};
 use crate::geom::LogicalVec2;
 use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
@@ -65,6 +67,14 @@ pub(crate) enum IndependentFormattingContextContents {
     Grid(TaffyContainer),
     Table(Table),
     // Other layout modes go here
+}
+
+/// See [`IndependentFormattingContext::for_each_in_flow_child`].
+pub(crate) enum InFlowChild<'a> {
+    BlockContainer(&'a BlockContainer),
+    Independent(&'a IndependentFormattingContext),
+    /// A row or a row group of a table.
+    TableTrack(&'a LayoutBoxBase),
 }
 
 impl IndependentFormattingContextContents {
@@ -514,6 +524,25 @@ impl IndependentFormattingContext {
             },
             IndependentFormattingContextContents::Table(table) => {
                 table.repair_style(context, new_style, &self.base)
+            },
+        }
+    }
+
+    /// Visit the in-flow boxes that are directly in this formatting context.
+    pub(crate) fn for_each_in_flow_child(&self, callback: &mut dyn FnMut(InFlowChild)) {
+        match &self.contents {
+            IndependentFormattingContextContents::Replaced(..) => {},
+            IndependentFormattingContextContents::Flow(context) => {
+                callback(InFlowChild::BlockContainer(&context.contents))
+            },
+            IndependentFormattingContextContents::Flex(container) => {
+                container.for_each_item(callback)
+            },
+            IndependentFormattingContextContents::Grid(container) => {
+                container.for_each_item(callback)
+            },
+            IndependentFormattingContextContents::Table(table) => {
+                table.for_each_in_flow_child(callback)
             },
         }
     }

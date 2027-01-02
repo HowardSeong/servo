@@ -219,6 +219,15 @@ pub(crate) struct ContainingBlockSize {
 }
 
 impl ContainingBlockSize {
+    /// Get the size of a containing block that only has another inline size.
+    #[inline]
+    pub fn with_inline_size(&self, inline_size: Au) -> Self {
+        Self {
+            inline_size,
+            ..self.clone()
+        }
+    }
+
     #[inline]
     pub fn new(inline_size: Au, block_size: SizeConstraint) -> Self {
         Self {

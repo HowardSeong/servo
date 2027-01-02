@@ -21,6 +21,9 @@ pub(crate) struct HoistedSharedFragment {
     ///
     /// See <https://drafts.csswg.org/css-position-3/#staticpos-rect>
     pub original_static_position_rect: StaticPositionRect,
+    /// Whether the fragment was moved, because its containing block continues in several columns.
+    /// Then it can't be laid out again without its ancestors.
+    pub moved_to_column: bool,
 }
 
 impl HoistedSharedFragment {
@@ -28,6 +31,7 @@ impl HoistedSharedFragment {
         Self {
             fragment: Default::default(),
             original_static_position_rect,
+            moved_to_column: false,
         }
     }
 }

@@ -72,7 +72,8 @@ use crate::fragment_tree::{
     IFrameFragment, ImageFragment, PositioningFragment, SpecificLayoutInfo, Tag, TextFragment,
 };
 use crate::geom::{
-    AuOrAuto, LengthPercentageOrAuto, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize,
+    AuOrAuto, LengthPercentageOrAuto, LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSides,
+    PhysicalSize,
 };
 use crate::replaced::NaturalSizes;
 use crate::style_ext::{BorderStyleColor, ComputedValuesExt};
@@ -2032,6 +2033,7 @@ impl<'a> BuilderForBoxFragment<'a> {
         if !self.fragment.is_table_grid_with_collapsed_borders() {
             self.build_border(builder, state);
         }
+        self.build_column_rules(builder, state);
 
         let style = &self.fragment.style;
         if style.participates_in_hit_testing(self.fragment.box_fragment.base.flags) {
@@ -2499,6 +2501,74 @@ impl<'a> BuilderForBoxFragment<'a> {
                 row_sum += *row_size;
             }
             column_sum += *column_size;
+        }
+    }
+
+    /// <https://drafts.csswg.org/css-multicol/#column-gaps-and-rules>
+    fn build_column_rules(&self, builder: &mut DisplayListBuilder, state: &TraversalState) {
+        let layout_info = self.fragment.specific_layout_info();
+        let Some(SpecificLayoutInfo::ColumnRules(rules)) = layout_info.as_deref() else {
+            return;
+        };
+        let style = self.fragment.style();
+        let column = style.get_column();
+        let width = column.column_rule_width.0;
+        if width.is_zero() ||
+            matches!(
+                column.column_rule_style,
+                BorderStyle::None | BorderStyle::Hidden
+            )
+        {
+            return;
+        }
+
+        let writing_mode = style.writing_mode;
+        let content_rect = self.fragment.content_rect();
+        let container_size = LogicalVec2::from_physical_size(&content_rect.size, writing_mode);
+        // Each rule is the first side of a box that is as wide as the rule.
+        let side = self.build_border_side(BorderStyleColor {
+            style: column.column_rule_style,
+            color: style.resolve_color(&column.column_rule_color),
+        });
+        let no_side = wr::BorderSide {
+            color: side.color,
+            style: wr::BorderStyle::None,
+        };
+        let is_vertical = writing_mode.is_vertical();
+        let details = wr::BorderDetails::Normal(wr::NormalBorder {
+            left: if is_vertical { no_side } else { side },
+            top: if is_vertical { side } else { no_side },
+            right: no_side,
+            bottom: no_side,
+            radius: wr::BorderRadius::default(),
+            do_aa: true,
+        });
+        let zero = Au::zero();
+        let widths = if is_vertical {
+            PhysicalSides::new(width, zero, zero, zero)
+        } else {
+            PhysicalSides::new(zero, zero, zero, width)
+        };
+        for rule in rules {
+            let mut rect = *rule;
+            rect.start_corner.inline -= width / 2;
+            rect.size.inline = width;
+            let rect = rect
+                .to_physical(writing_mode, container_size)
+                .translate(content_rect.origin.to_vector())
+                .translate(self.containing_block_origin.to_vector())
+                .to_webrender();
+            let mut common = builder.common_properties(state, rect, style);
+            // The rules scroll with the columns.
+            if let Some(spatial_id) = self.fragment.generated_scroll_tree_node_id() {
+                common.spatial_id = builder.spatial_id(spatial_id);
+            }
+            if let Some(clip_id) = self.fragment.generated_clip_id() {
+                common.clip_chain_id = builder.clip_chain_id(clip_id);
+            }
+            builder
+                .wr()
+                .push_border(&common, rect, widths.to_webrender(), details);
         }
     }
 
@@ -3043,7 +3113,11 @@ impl BoxFragment {
             return BorderRadius::zero();
         }
 
-        let border_rect = self.border_rect();
+        let mut border_rect = self.border_rect();
+        let slice = self.slice();
+        if let Some(slice) = &slice {
+            border_rect = border_rect.outer_rect(slice.outside);
+        }
         let resolve =
             |radius: &LengthPercentage, box_size: Au| radius.to_used_value(box_size).to_f32_px();
         let corner = |corner: &style::values::computed::BorderCornerRadius| {
@@ -3061,6 +3135,23 @@ impl BoxFragment {
         };
 
         normalize_radii(&border_rect.to_webrender(), &mut radius);
+        if let Some(slice) = &slice {
+            // There are no corners where the box continues in another column.
+            let outside = slice.outside;
+            let is_cut = |side: Au| side > Au::zero();
+            if is_cut(outside.top) || is_cut(outside.left) {
+                radius.top_left = Size2D::zero();
+            }
+            if is_cut(outside.top) || is_cut(outside.right) {
+                radius.top_right = Size2D::zero();
+            }
+            if is_cut(outside.bottom) || is_cut(outside.right) {
+                radius.bottom_right = Size2D::zero();
+            }
+            if is_cut(outside.bottom) || is_cut(outside.left) {
+                radius.bottom_left = Size2D::zero();
+            }
+        }
         radius
     }
 }

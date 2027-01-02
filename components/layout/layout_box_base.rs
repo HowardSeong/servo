@@ -184,6 +184,14 @@ impl LayoutBoxBase {
         }
     }
 
+    /// Set the fragments of a box that continues in several columns. The layout cache still has
+    /// its original fragment, so the contents have to be visited again to restore theirs.
+    pub(crate) fn set_fragments_of_split_box(&self, fragments: Vec<Fragment>) {
+        *self.fragments.borrow_mut() = fragments;
+        self.cached_layout_result_dirty
+            .store(true, Ordering::Relaxed);
+    }
+
     pub(crate) fn clear_fragments(&self) {
         self.fragments.borrow_mut().clear();
     }

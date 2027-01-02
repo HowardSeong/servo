@@ -59,6 +59,7 @@ use crate::style_ext::{
 mod construct;
 pub mod float;
 pub mod inline;
+mod multicol;
 mod root;
 mod same_formatting_context_block;
 
@@ -555,6 +556,15 @@ impl BlockFormattingContext {
         lazy_block_size: &LazySize,
         base: Option<&LayoutBoxBase>,
     ) -> IndependentFormattingContextLayoutResult {
+        if let Some(base) = base.filter(|base| base.style.get_column().is_multicol()) {
+            return self.layout_multicol(
+                layout_context,
+                positioning_context,
+                containing_block,
+                base,
+            );
+        }
+
         // Float placement depends on document order. Without floats use the
         // same sizing path regardless of the worker count. It already chooses
         // a sequential iterator when no layout pool is available.
@@ -905,9 +915,16 @@ impl ComputeInlineContentSizes for BlockFormattingContext {
                     from_input_size(columns)
                 }
             },
-            _ => self
-                .contents
-                .compute_inline_content_sizes(layout_context, constraint_space),
+            _ => {
+                let mut result = self
+                    .contents
+                    .compute_inline_content_sizes(layout_context, constraint_space);
+                if constraint_space.style.get_column().is_multicol() {
+                    result.sizes =
+                        multicol::inline_content_sizes(constraint_space.style, result.sizes);
+                }
+                result
+            },
         }
     }
 }
@@ -1912,30 +1929,36 @@ impl IndependentFormattingContext {
             // If the inline size doesn't depend on the available inline space, we can just
             // compute it with an available inline space of zero. Then, after layout we can
             // compute the block size, and finally place among floats.
-            let inline_size = inline_size_with_no_available_space;
-            let lazy_block_size = get_lazy_block_size(inline_size);
-            layout = self.layout(
+            let proposed_inline_size = inline_size_with_no_available_space;
+            let lazy_block_size = get_lazy_block_size(proposed_inline_size);
+            let inline_size;
+            let block_size;
+            (layout, inline_size, block_size) = self.layout_independent_contents(
                 layout_context,
                 positioning_context,
+                containing_block,
                 &ContainingBlock {
                     // `cache.tentative_block_size` can only depend on the inline stretch size
                     // for replaced elements, whose layout doesn't use the block size of the
                     // containing block for children.
                     size: if cache.has_quirky_block_size {
-                        ContainingBlockSize::new_quirky(inline_size, cache.tentative_block_size)
+                        ContainingBlockSize::new_quirky(
+                            proposed_inline_size,
+                            cache.tentative_block_size,
+                        )
                     } else {
-                        ContainingBlockSize::new(inline_size, cache.tentative_block_size)
+                        ContainingBlockSize::new(proposed_inline_size, cache.tentative_block_size)
                     },
                     style,
                 },
-                &containing_block.into(),
+                block_stretch_size,
                 preferred_aspect_ratio,
                 &lazy_block_size,
             );
 
             content_size = LogicalVec2 {
-                block: lazy_block_size.resolve(|| layout.content_block_size),
-                inline: layout.content_inline_size_for_table.unwrap_or(inline_size),
+                block: block_size,
+                inline: inline_size,
             };
 
             let mut placement = PlacementAmongFloats::new(
@@ -2013,9 +2036,12 @@ impl IndependentFormattingContext {
                 // placement.
                 let positioning_context_length = positioning_context.len();
                 let lazy_block_size = get_lazy_block_size(proposed_inline_size);
-                layout = self.layout(
+                let inline_size;
+                let block_size;
+                (layout, inline_size, block_size) = self.layout_independent_contents(
                     layout_context,
                     positioning_context,
+                    containing_block,
                     &ContainingBlock {
                         size: if cache.has_quirky_block_size {
                             ContainingBlockSize::new_quirky(
@@ -2030,23 +2056,16 @@ impl IndependentFormattingContext {
                         },
                         style,
                     },
-                    &containing_block.into(),
+                    block_stretch_size,
                     preferred_aspect_ratio,
                     &lazy_block_size,
                 );
 
-                let inline_size = if let Some(inline_size) = layout.content_inline_size_for_table {
-                    // This is a table that ended up being smaller than predicted because of
-                    // collapsed columns. Note we don't backtrack to consider areas that we
-                    // previously thought weren't big enough.
-                    // TODO: Should `minimum_size_of_block.inline` be zero for tables?
-                    debug_assert!(inline_size < proposed_inline_size);
-                    inline_size
-                } else {
-                    proposed_inline_size
-                };
+                // A table with collapsed columns can end up being smaller than predicted. Note we
+                // don't backtrack to consider areas that we previously thought weren't big enough.
+                // TODO: Should `minimum_size_of_block.inline` be zero for tables?
                 content_size = LogicalVec2 {
-                    block: lazy_block_size.resolve(|| layout.content_block_size),
+                    block: block_size,
                     inline: inline_size,
                 };
 

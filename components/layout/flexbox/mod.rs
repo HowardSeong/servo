@@ -24,7 +24,7 @@ use crate::construct_modern::{ModernContainerBuilder, ModernItemKind};
 use crate::context::LayoutContext;
 use crate::dom::{LayoutBox, WeakLayoutBox};
 use crate::dom_traversal::{NodeAndStyleInfo, NonReplacedContents};
-use crate::formatting_contexts::IndependentFormattingContext;
+use crate::formatting_contexts::{InFlowChild, IndependentFormattingContext};
 use crate::fragment_tree::BaseFragmentInfo;
 use crate::layout_box_base::LayoutBoxBase;
 use crate::positioned::AbsolutelyPositionedBox;
@@ -118,6 +118,16 @@ pub(crate) struct FlexContainer {
 }
 
 impl FlexContainer {
+    pub(crate) fn for_each_item(&self, callback: &mut dyn FnMut(InFlowChild)) {
+        for child in &self.children {
+            if let FlexLevelBox::FlexItem(item) = &*child.borrow() {
+                callback(InFlowChild::Independent(
+                    &item.independent_formatting_context,
+                ));
+            }
+        }
+    }
+
     pub fn construct(
         context: &LayoutContext,
         info: &NodeAndStyleInfo<'_>,

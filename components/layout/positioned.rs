@@ -251,6 +251,27 @@ impl PositioningContext {
         }
     }
 
+    /// See documentation for [PositioningContext::adjust_static_position_of_hoisted_fragments].
+    pub(crate) fn adjust_static_position_of_hoisted_fragment(
+        &mut self,
+        index: usize,
+        child_rect: &LogicalRect<Au>,
+        parent_writing_mode: WritingMode,
+    ) {
+        self.absolutes[index].adjust_static_position_rect(child_rect, parent_writing_mode);
+    }
+
+    /// The block position of the static position rectangle of a hoisted box, whose ancestors
+    /// up to now all have the given writing mode.
+    pub(crate) fn static_block_position(&self, index: usize, writing_mode: WritingMode) -> Au {
+        self.absolutes[index]
+            .static_position_rect()
+            .in_writing_mode(LogicalVec2::zero(), writing_mode)
+            .rect
+            .start_corner
+            .block
+    }
+
     /// Given `fragment_layout_fn`, a closure which lays out a fragment in a provided
     /// `PositioningContext`, create a new positioning context if necessary for the fragment and
     /// lay out the fragment and all its children. Returns the newly created `BoxFragment`.
@@ -458,6 +479,13 @@ impl PositioningContext {
 /// A data structure which stores the size of a positioning context.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PositioningContextLength(usize);
+
+impl PositioningContextLength {
+    /// The indices of the boxes that were hoisted between this length and another one.
+    pub(crate) fn indices_until(self, other: Self) -> Range<usize> {
+        self.0..other.0
+    }
+}
 
 impl Zero for PositioningContextLength {
     fn zero() -> Self {
@@ -1312,7 +1340,8 @@ impl LayoutRootLayoutInputs {
     ) -> Result<(), ()> {
         // A new anchor can invalidate siblings outside this layout root.
         if !context.style().get_box().anchor_name.value.0.is_empty() ||
-            anchors::uses_anchor(context.style())
+            anchors::uses_anchor(context.style()) ||
+            shared_fragment.borrow().moved_to_column
         {
             return Err(());
         }

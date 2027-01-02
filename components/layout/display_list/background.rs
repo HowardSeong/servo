@@ -17,7 +17,8 @@ use style::values::specified::background::{
 use webrender_api::{self as wr, units};
 use wr::ClipChainId;
 
-use crate::display_list::{DisplayListBuilder, TraversalState};
+use crate::display_list::{DisplayListBuilder, ToWebRender, TraversalState};
+use crate::geom::PhysicalSides;
 use crate::replaced::NaturalSizes;
 
 pub(super) struct BackgroundLayer {
@@ -157,13 +158,30 @@ impl<'a> BackgroundPainter<'a> {
             &self.style.get_background().background_attachment.0,
             layer_index,
         ) {
-            BackgroundAttachment::Scroll => match get_cyclic(
-                &self.style.get_background().background_origin.0,
-                layer_index,
-            ) {
-                Origin::ContentBox => *fragment_builder.content_rect(),
-                Origin::PaddingBox => *fragment_builder.padding_rect(),
-                Origin::BorderBox => fragment_builder.border_rect,
+            BackgroundAttachment::Scroll => {
+                let origin = get_cyclic(
+                    &self.style.get_background().background_origin.0,
+                    layer_index,
+                );
+                if let Some(slice) = fragment_builder.fragment.slice() {
+                    // The background continues in the fragments of the other columns.
+                    let inside = match origin {
+                        Origin::ContentBox => slice.border + slice.padding,
+                        Origin::PaddingBox => slice.border,
+                        Origin::BorderBox => PhysicalSides::zero(),
+                    };
+                    return fragment_builder
+                        .border_rect
+                        .to_rect()
+                        .outer_rect(slice.outside.to_webrender())
+                        .inner_rect(inside.to_webrender())
+                        .to_box2d();
+                }
+                match origin {
+                    Origin::ContentBox => *fragment_builder.content_rect(),
+                    Origin::PaddingBox => *fragment_builder.padding_rect(),
+                    Origin::BorderBox => fragment_builder.border_rect,
+                }
             },
             BackgroundAttachment::Fixed => builder.paint_info.viewport_details.layout_size().into(),
         }

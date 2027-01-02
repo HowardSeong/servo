@@ -85,6 +85,14 @@ pub fn set(preferences: Preferences) {
         preferences.layout_css_columns_enabled
     );
     stylo_static_prefs::set_pref!(
+        "layout.css.column-rule.enabled",
+        preferences.layout_css_columns_enabled
+    );
+    stylo_static_prefs::set_pref!(
+        "layout.css.break-properties.enabled",
+        preferences.layout_css_columns_enabled
+    );
+    stylo_static_prefs::set_pref!(
         "layout.css.scroll-driven-animations.enabled",
         preferences.layout_css_scroll_driven_animations_enabled
     );

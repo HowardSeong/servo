@@ -30,8 +30,8 @@ use crate::formatting_contexts::Baselines;
 use crate::fragment_tree::debug::{PrintableRect, PrintableSides};
 use crate::fragment_tree::{CumulativeContentRectCalculation, FragmentChildren};
 use crate::geom::{
-    AuOrAuto, LogicalSides, LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize,
-    SyncPhysicalRectAu,
+    AuOrAuto, LogicalRect, LogicalSides, LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSides,
+    PhysicalSize, SyncPhysicalRectAu,
 };
 use crate::style_ext::{ComputedValuesExt, PaddingBorderMargin};
 use crate::table::SpecificTableGridInfo;
@@ -65,6 +65,8 @@ pub(crate) enum SpecificLayoutInfo {
     // The layout cache and its fragments read the same finalized tracks.
     // Cloning a cache hit must not copy all track, gutter and item vectors.
     Grid(#[conditional_malloc_size_of] Arc<SpecificTaffyGridInfo>),
+    /// The centers of the gaps of a multi-column container, relative to its content box.
+    ColumnRules(Box<[LogicalRect<Au>]>),
     TableCellWithCollapsedBorders,
     TableGridWithCollapsedBorders(Box<SpecificTableGridInfo>),
     TableWrapper,
@@ -104,9 +106,23 @@ pub(crate) struct BoxFragmentRareData {
     pub generated_clip_id: Option<ClipId>,
     pub svg_mask: Option<SvgMask>,
 
+    /// If the box continues in another column, this is how the fragment relates to all of it.
+    pub slice: Option<Box<BoxSlice>>,
+
     /// If the associated [`BoxFragment`] establishes a spatial node via CSS this holds the
     /// [`ScrollTreeNodeId`] for the generated node set during stacking context tree construction.
     pub generated_scroll_tree_node_id: Option<ScrollTreeNodeId>,
+}
+
+/// The size and position of a box that was split, relative to one of its fragments.
+#[derive(Clone, MallocSizeOf)]
+pub(crate) struct BoxSlice {
+    /// How far the border box extends past the border box of the fragment on each side.
+    pub outside: PhysicalSides<Au>,
+    /// The border of the box.
+    pub border: PhysicalSides<Au>,
+    /// The padding of the box.
+    pub padding: PhysicalSides<Au>,
 }
 
 impl BoxFragmentRareData {
@@ -120,6 +136,7 @@ impl BoxFragmentRareData {
                     specific_layout_info: Some(info),
                     generated_clip_id: None,
                     svg_mask: None,
+                    slice: None,
                     generated_scroll_tree_node_id: None,
                 })))
             })
@@ -306,6 +323,46 @@ impl BoxFragment {
         }
     }
 
+    /// Create a fragment for the part of this box that is in one column.
+    pub(crate) fn part(
+        &self,
+        children: FragmentChildren,
+        content_size: LogicalVec2<Au>,
+        padding: PhysicalSides<Au>,
+        border: PhysicalSides<Au>,
+        margin: PhysicalSides<Au>,
+        outside: PhysicalSides<Au>,
+    ) -> Self {
+        let style = self.style().clone();
+        let base_fragment_info = BaseFragmentInfo {
+            tag: self.base.tag,
+            anchor_scope: self.base.anchor_scope,
+            flags: self.base.flags,
+        };
+        let content_size = content_size.to_physical_size(style.writing_mode);
+        let sides = PhysicalBoxSides {
+            padding,
+            border,
+            margin,
+        };
+        let mut part = Self::new(
+            base_fragment_info,
+            style,
+            children,
+            content_size,
+            sides,
+            self.specific_layout_info().as_deref().cloned(),
+        );
+        part.ensure_rare_data().slice = Some(Box::new(BoxSlice {
+            outside,
+            border: self.border(),
+            padding: self.padding(),
+        }));
+        part.background_mode = self.background_mode.clone();
+        part.block_level_layout_info = self.block_level_layout_info.clone();
+        part
+    }
+
     pub(crate) fn style<'a>(&'a self) -> AtomicRef<'a, ServoArc<ComputedValues>> {
         self.style.borrow()
     }
@@ -425,6 +482,11 @@ impl BoxFragment {
 
     pub(crate) fn set_resolved_sticky_insets(&self, sticky_insets: PhysicalSides<AuOrAuto>) {
         self.ensure_rare_data().resolved_sticky_insets = Some(sticky_insets.into());
+    }
+
+    pub(crate) fn slice(&self) -> Option<AtomicRef<'_, BoxSlice>> {
+        let rare_data = self.rare_data.get()?.borrow();
+        AtomicRef::filter_map(rare_data, |rare_data| rare_data.slice.as_deref())
     }
 
     pub(crate) fn svg_mask(&self) -> Option<SvgMask> {
