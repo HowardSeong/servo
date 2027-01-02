@@ -384,6 +384,10 @@ pub struct TableTrackGroup {
     /// of drawing backgrounds in individual cells. This allows updating the style in a
     /// single place and having it affect all cell `Fragment`s.
     shared_background_style: SharedStyle,
+
+    /// The column that represents a column group without any `<col>`. It shares the style
+    /// of the group.
+    anonymous_column: Option<ArcRefCell<TableTrack>>,
 }
 
 impl TableTrackGroup {
@@ -395,6 +399,9 @@ impl TableTrackGroup {
         self.base.repair_style(new_style);
         // The cells share this style with the track.
         *self.shared_background_style.borrow_mut() = new_style.clone();
+        if let Some(column) = &self.anonymous_column {
+            column.borrow_mut().repair_style(new_style);
+        }
     }
 }
 

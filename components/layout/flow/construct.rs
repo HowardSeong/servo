@@ -356,8 +356,12 @@ impl<'dom, 'style> BlockContainerBuilder<'dom, 'style> {
         );
 
         if inline_table {
-            self.ensure_inline_formatting_context_builder()
+            // Storing the box lets changes inside of the table invalidate its cached layout.
+            let box_slot = table_info.node.box_slot();
+            let atomic = self
+                .ensure_inline_formatting_context_builder()
                 .push_atomic(|| ArcRefCell::new(ifc), None);
+            box_slot.set(LayoutBox::InlineLevel(atomic));
         } else {
             let table_block = ArcRefCell::new(BlockLevelBox::Independent(ifc));
 

@@ -815,6 +815,7 @@ impl<'dom> TraversalHandler<'dom> for TableBuilderTraversal<'_, 'dom> {
                         group_type: internal.into(),
                         track_range: next_row_index..next_row_index,
                         shared_background_style: SharedStyle::new(info.style.clone()),
+                        anonymous_column: None,
                     });
                     self.builder.table.row_groups.push(row_group.clone());
 
@@ -888,26 +889,28 @@ impl<'dom> TraversalHandler<'dom> for TableBuilderTraversal<'_, 'dom> {
                         .traverse(self.context, info, &mut column_group_builder);
 
                     let first_column = self.builder.table.columns.len();
-                    if column_group_builder.columns.is_empty() {
-                        add_column(
+                    let anonymous_column = if column_group_builder.columns.is_empty() {
+                        Some(add_column(
                             &mut self.builder.table.columns,
                             info,
                             Some(column_group_index),
                             true, /* is_anonymous */
                             None,
-                        );
+                        ))
                     } else {
                         self.builder
                             .table
                             .columns
                             .extend(column_group_builder.columns);
-                    }
+                        None
+                    };
 
                     let column_group = ArcRefCell::new(TableTrackGroup {
                         base: LayoutBoxBase::new(info.into(), info.style.clone()),
                         group_type: internal.into(),
                         track_range: first_column..self.builder.table.columns.len(),
                         shared_background_style: SharedStyle::new(info.style.clone()),
+                        anonymous_column,
                     });
                     self.builder.table.column_groups.push(column_group.clone());
                     box_slot.set(LayoutBox::TableLevelBox(TableLevelBox::TrackGroup(
@@ -1411,7 +1414,12 @@ fn add_column(
 
     let column = match old_column {
         Some(column) => {
-            column.borrow_mut().group_index = group_index;
+            {
+                let mut column = column.borrow_mut();
+                column.group_index = group_index;
+                // A table without any rows does not lay out its columns.
+                column.base.clear_fragments();
+            }
             column
         },
         None => ArcRefCell::new(TableTrack {
