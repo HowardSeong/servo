@@ -395,6 +395,60 @@ where
     })
 }
 
+/// Images without any color table are often used as placeholders. Like in other browsers all of
+/// their colors are black, but the decoder only accepts them with a table.
+fn decode_gif_without_color_table(buffer: &[u8]) -> Option<DecodedRasterImage> {
+    const HEADER_SIZE: usize = 13;
+    const FLAGS_OFFSET: usize = 10;
+    const HAS_COLOR_TABLE: u8 = 0x80;
+    const LARGEST_TABLE: u8 = 0x07;
+
+    let (header, rest) = buffer.split_at_checked(HEADER_SIZE)?;
+    if header[FLAGS_OFFSET] & HAS_COLOR_TABLE != 0 {
+        return None;
+    }
+    let mut with_table = header.to_vec();
+    with_table[FLAGS_OFFSET] |= HAS_COLOR_TABLE | LARGEST_TABLE;
+    with_table.resize(HEADER_SIZE + 3 * 256, 0);
+    with_table.extend_from_slice(rest);
+
+    let decoder = gif::GifDecoder::new(Cursor::new(&with_table[..])).ok()?;
+    decode_animated_image(decoder, &with_table)
+}
+
+/// An image that ends without any valid frame is a transparent one in other browsers. Some of the
+/// smallest placeholders are such images.
+fn empty_gif(buffer: &[u8]) -> Option<DecodedRasterImage> {
+    const TRAILER: u8 = 0x3b;
+    const SIZE_WITH_IMAGE_DESCRIPTOR: usize = 23;
+    const MAXIMUM_SIZE: u32 = 64;
+
+    let size = buffer.get(6..10)?;
+    let width = u32::from(u16::from_le_bytes([size[0], size[1]]));
+    let height = u32::from(u16::from_le_bytes([size[2], size[3]]));
+    let is_placeholder = (1..=MAXIMUM_SIZE).contains(&width) &&
+        (1..=MAXIMUM_SIZE).contains(&height) &&
+        (buffer.last() == Some(&TRAILER) || (SIZE_WITH_IMAGE_DESCRIPTOR..32).contains(&buffer.len()));
+    if !is_placeholder {
+        return None;
+    }
+    let bytes = vec![0; (width * height * 4) as usize];
+    Some(DecodedRasterImage {
+        metadata: ImageMetadata { width, height },
+        frames: vec![ImageFrame {
+            delay: None,
+            byte_range: 0..bytes.len(),
+            width,
+            height,
+        }],
+        format: PixelFormat::RGBA8,
+        bytes,
+        is_opaque: false,
+        loop_count: None,
+        streamed_animation: None,
+    })
+}
+
 #[derive(Default)]
 pub struct DefaultImageCodec;
 
@@ -439,12 +493,19 @@ impl ImageCodec for DefaultImageCodec {
                 None
             },
             Ok(format) => {
+                let is_gif = matches!(format, ImageFormat::Gif);
                 let Ok(image_decoder) = Self::make_decoder(format, buffer) else {
-                    return None;
+                    return is_gif.then(|| empty_gif(buffer)).flatten();
                 };
 
                 if image_decoder.is_animated() {
-                    decode_animated_image(image_decoder, buffer)
+                    decode_animated_image(image_decoder, buffer).or_else(|| {
+                        is_gif
+                            .then(|| {
+                                decode_gif_without_color_table(buffer).or_else(|| empty_gif(buffer))
+                            })
+                            .flatten()
+                    })
                 } else {
                     decode_static_image(image_decoder)
                 }
